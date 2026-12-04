@@ -89,16 +89,25 @@ impl From<&DeviceError> for Failure {
             DeviceError::Busy => Self::new("busy"),
             DeviceError::Timeout(_) => Self::new("timeout"),
             DeviceError::Protocol(_) => Self::new("protocol"),
-            // The hub's `detail` stays out.
+            // The hub's `detail` stays out, and its `code` crosses only if it is one.
             DeviceError::Api { status, code, .. } => Self {
                 status: Some(*status),
-                api_code: Some(code.clone()),
+                api_code: Some(api_code(code)),
                 ..Self::new("api")
             },
             DeviceError::TooLarge { .. } => Self::new("too_large"),
             _ => Self::new("other"),
         }
     }
+}
+
+/// The hub's error `code` if it is one (`^[a-z0-9_]{1,64}$`), else `other`: a hostile hub writes that text.
+fn api_code(code: &str) -> String {
+    let is_code = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    String::from(if is_code { code } else { "other" })
 }
 
 /// [`Paired`] as the web app reads it (`pairedOf` in `wasm.ts`).
@@ -344,6 +353,34 @@ mod tests {
         ];
         for (error, expected) in cases {
             assert_eq!(parsed(&Failure::from(&error).to_json()), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn the_hubs_api_code_crosses_only_if_it_is_a_code() {
+        let crossed = |code: &str| {
+            let error = DeviceError::Api {
+                status: 400,
+                code: code.into(),
+                detail: None,
+            };
+            parsed(&Failure::from(&error).to_json())["api_code"].clone()
+        };
+        let longest = "a".repeat(64);
+        for code in ["not_found", "last_admin_device", "e2", &longest] {
+            assert_eq!(crossed(code), json!(code), "{code}");
+        }
+        let too_long = "a".repeat(65);
+        for code in [
+            "",
+            "Not_Found",
+            "not-found",
+            "not found",
+            "<b>x</b>",
+            "código",
+            &too_long,
+        ] {
+            assert_eq!(crossed(code), json!("other"), "{code}");
         }
     }
 
