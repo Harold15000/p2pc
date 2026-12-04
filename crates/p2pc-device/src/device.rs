@@ -13,9 +13,10 @@
 //! - **Losing the connection.** The next request dials again. After a failed attempt, requests fail at once with the
 //!   last error until a wait has passed (250 ms, doubling to 10 s), so that an unreachable hub is not dialled by
 //!   every request and a hub over its limits is not hammered.
-//! - **Limits.** A request waits for the response's headers only while bytes move on its stream; the reader of a
-//!   body waits a bounded time for each piece; the first request of a connection, which the others wait for, has a
-//!   limit as a whole; a device runs a bounded number of exchanges at once, under the hub's own cap.
+//! - **Limits.** A request waits for the response's headers only while bytes move on its stream, and the request
+//!   for a port waits longer, as the hub may take longer over it; the reader of a body waits a bounded time for
+//!   each piece; the first request of a connection, which the others wait for, has a limit as a whole; a device
+//!   runs a bounded number of exchanges at once, under the hub's own cap.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -54,8 +55,18 @@ pub const DEVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEVICE_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long a request may wait for the response's headers while no byte moves on its stream. The hub answers a
-/// request within 30 s, and `wait_ready` (§7.4) holds one for up to 30 s more than its own work: this is above both.
+/// request within 30 s (H1 §10): this is above it. The request for a port is not under that limit of the hub, and
+/// has the two limits below instead.
 pub const DEVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// How long the request for a port may wait for the hub's answer while no byte moves on its stream. The hub answers
+/// once the service's node has answered it, and gives that node up to 45 s: this is above it. The 45 s are the
+/// hub's own number: the spec names none for that wait (§7.4).
+pub const DEVICE_PORT_OPEN_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// The same for a port that is opened with `wait_ready`: the hub first waits up to 30 s for a service that is still
+/// starting (§7.4), which makes 75 s. This is above it.
+pub const DEVICE_PORT_WAIT_READY_TIMEOUT: Duration = Duration::from_secs(80);
 
 /// How long the reader of a response body waits for its next piece. The hub ends a streaming answer that has
 /// nothing to send after 60 s (H1 §10): this is above it.
@@ -95,6 +106,12 @@ pub struct DeviceOptions {
     /// direction. An upload that keeps moving is not cut. It is also the limit of the whole first request of a
     /// connection (`GET /v1/server`), which every other request waits for.
     pub response_timeout: Duration,
+    /// How long the request for a port ([`DeviceClient::open_port`]) may wait for the hub's answer while no byte
+    /// moves on its stream. It stands in for `response_timeout` there, because the hub may take longer over a port
+    /// than over a request: see [`DEVICE_PORT_OPEN_TIMEOUT`].
+    pub port_open_timeout: Duration,
+    /// The same for a port that is opened with `wait_ready`, where the hub first waits for the service to start.
+    pub port_wait_ready_timeout: Duration,
     /// How long the reader of a response body waits for its next piece.
     pub body_idle_timeout: Duration,
     /// How many exchanges run at once on the connection. A request beyond that waits for one to end.
@@ -111,6 +128,8 @@ impl Default for DeviceOptions {
             connect_timeout: DEVICE_CONNECT_TIMEOUT,
             stream_timeout: DEVICE_STREAM_TIMEOUT,
             response_timeout: DEVICE_RESPONSE_TIMEOUT,
+            port_open_timeout: DEVICE_PORT_OPEN_TIMEOUT,
+            port_wait_ready_timeout: DEVICE_PORT_WAIT_READY_TIMEOUT,
             body_idle_timeout: DEVICE_BODY_IDLE_TIMEOUT,
             max_streams: DEVICE_MAX_STREAMS,
             reconnect_base: DEVICE_RECONNECT_BASE,
@@ -428,6 +447,11 @@ impl DeviceClient {
     /// `502 node_unreachable` or, for a template service, `403 route_not_allowed`. An answer that is neither a
     /// refusal nor the switch to `p2pc-port/1` is never a stream: it is [`DeviceError::Protocol`].
     ///
+    /// The hub may take longer to answer this request than the 30 s it has for others: it gives the service's node
+    /// up to 45 s to answer, after the wait of `wait_ready`. The wait for its answer therefore has limits of its
+    /// own, [`DeviceOptions::port_open_timeout`] and, with `wait_ready`,
+    /// [`DeviceOptions::port_wait_ready_timeout`]. Past them the call fails with [`DeviceError::Timeout`].
+    ///
     /// An open port is one of the device's streams (§6.3) and is under none of the time limits of a request: the
     /// hub closes a port after `port_idle_s` (600 s by default) with no byte in either direction.
     pub async fn open_port(&self, job: &JobId, port: u16, wait_ready: bool) -> Result<PortStream, DeviceError> {
@@ -441,7 +465,13 @@ impl DeviceClient {
         headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         headers.insert(UPGRADE, HeaderValue::from_static(PORT_UPGRADE_PROTOCOL));
         let link = self.live().await?;
-        let result = switch_to_port(&link, request, &self.inner.options).await;
+        let options = &self.inner.options;
+        let answer_timeout = if wait_ready {
+            options.port_wait_ready_timeout
+        } else {
+            options.port_open_timeout
+        };
+        let result = switch_to_port(&link, request, answer_timeout, options).await;
         if matches!(result, Err(DeviceError::NotPaired)) {
             self.inner.set_status(Status::NotPaired);
         }
@@ -611,13 +641,23 @@ fn check_request<B>(request: &Request<B>) -> Result<(), DeviceError> {
     Ok(())
 }
 
-/// Asks the hub to switch the stream of `request` to a port connection (§7.4).
+/// Asks the hub to switch the stream of `request` to a port connection (§7.4). The stream may be still for
+/// `answer_timeout` while the hub has not answered.
 async fn switch_to_port(
     link: &Link,
     request: Request<Empty<Bytes>>,
+    answer_timeout: Duration,
     options: &DeviceOptions,
 ) -> Result<PortStream, DeviceError> {
-    let (response, exchange) = send(&link.conn, &link.streams, request, options, Mode::Upgrade).await?;
+    let (response, exchange) = send(
+        &link.conn,
+        &link.streams,
+        request,
+        options,
+        Mode::Upgrade,
+        answer_timeout,
+    )
+    .await?;
     let status = response.status();
     if status != StatusCode::SWITCHING_PROTOCOLS {
         // A refusal is in the hub's error format.
@@ -678,17 +718,19 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let (response, exchange) = send(conn, streams, request, options, Mode::Request).await?;
+    let (response, exchange) = send(conn, streams, request, options, Mode::Request, options.response_timeout).await?;
     Ok(Response::new(response, exchange))
 }
 
-/// Sends `request` on a stream of its own, and gives the hub's answer once its headers are in.
+/// Sends `request` on a stream of its own, and gives the hub's answer once its headers are in. Until then the
+/// stream may be still for `answer_timeout`.
 async fn send<B>(
     conn: &Connection,
     streams: &Arc<Semaphore>,
     mut request: Request<B>,
     options: &DeviceOptions,
     mode: Mode,
+    answer_timeout: Duration,
 ) -> Result<(hyper::Response<Incoming>, Exchange), DeviceError>
 where
     B: Body + Send + 'static,
@@ -714,7 +756,7 @@ where
         Err(_) => return Err(DeviceError::Timeout("the hub accepted no new stream in time")),
     };
     let fault = Arc::new(FaultSlot::default());
-    let limit = StallLimit::new(options.response_timeout);
+    let limit = StallLimit::new(answer_timeout);
     let io = StreamIo::new(stream, Arc::clone(&fault), Arc::clone(&limit), permit);
     // hyper reports a body that fails only as "an error of the user": the stream keeps the reason.
     let request = request.map(|body| {

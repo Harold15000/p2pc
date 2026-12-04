@@ -12,6 +12,7 @@
 
 mod common;
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,6 +22,7 @@ use p2pc_device::device::{DeviceError, DeviceOptions, Status};
 use p2pc_proto::api::Problem;
 use p2pc_proto::ids::JobId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 /// The route that opens port 8080 of `job`.
 fn connect_route(job: &JobId) -> String {
@@ -329,6 +331,8 @@ async fn an_open_port_is_under_none_of_the_limits_of_a_request() {
     echo_port(&hub, &job);
     let options = DeviceOptions {
         response_timeout: Duration::from_millis(300),
+        port_open_timeout: Duration::from_millis(300),
+        port_wait_ready_timeout: Duration::from_millis(300),
         body_idle_timeout: Duration::from_millis(300),
         ..DeviceOptions::default()
     };
@@ -337,7 +341,7 @@ async fn an_open_port_is_under_none_of_the_limits_of_a_request() {
         .await
         .expect("the port opens");
 
-    // Real time on purpose: the port is silent for longer than both limits, as an idle terminal is. Only the hub's
+    // Real time on purpose: the port is silent for longer than every limit, as an idle terminal is. Only the hub's
     // own `port_idle_s` ends a silent port (§7.4).
     tokio::time::sleep(Duration::from_millis(900)).await;
 
@@ -345,4 +349,87 @@ async fn an_open_port_is_under_none_of_the_limits_of_a_request() {
     let mut answer = [0u8; 10];
     bounded(port.read_exact(&mut answer)).await.expect("echoed");
     assert_eq!(&answer, b"still here");
+}
+
+#[tokio::test]
+async fn the_hub_may_take_longer_over_a_port_than_over_a_request() {
+    let hub = FakeHub::start().await;
+    let job = JobId::generate();
+    let route = connect_route(&job);
+    let (answer, gate) = oneshot::channel();
+    let gate = Mutex::new(Some(gate));
+    hub.on_request({
+        let route = route.clone();
+        move |request| {
+            (request.route() == route)
+                .then(|| gate.lock().expect("lock").take().map(Reply::UpgradeEchoAfter))
+                .flatten()
+        }
+    });
+    let options = DeviceOptions {
+        response_timeout: Duration::from_millis(200),
+        ..DeviceOptions::default()
+    };
+    let (_key, client) = paired_client(&hub, options).await;
+    let opening = tokio::spawn({
+        let client = client.clone();
+        async move { client.open_port(&job, 8080, false).await }
+    });
+    bounded(hub.received(&route, 1)).await;
+
+    // Real time on purpose: the hub holds its answer for longer than `response_timeout`, as it does while the
+    // service's node has not answered it yet (§7.4).
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!opening.is_finished(), "the device still waits for the hub's answer");
+    answer.send(()).expect("the hub is holding its answer");
+
+    let mut port = bounded(opening).await.expect("the task ran").expect("the port opens");
+    bounded(port.write_all(b"hello")).await.expect("written");
+    let mut echoed = [0u8; 5];
+    bounded(port.read_exact(&mut echoed)).await.expect("echoed");
+    assert_eq!(&echoed, b"hello");
+}
+
+#[tokio::test]
+async fn a_hub_that_never_answers_the_request_for_a_port_ends_at_the_limit_of_a_port() {
+    let hub = FakeHub::start().await;
+    let job = JobId::generate();
+    let route = connect_route(&job);
+    hub.on_request(move |request| (request.route() == route).then(|| Reply::Hang));
+    // In each case only the limit of that kind of request is short: no other limit ends it within the test's.
+    let plain = DeviceOptions {
+        port_open_timeout: Duration::from_millis(300),
+        ..DeviceOptions::default()
+    };
+    let waiting = DeviceOptions {
+        port_wait_ready_timeout: Duration::from_millis(300),
+        ..DeviceOptions::default()
+    };
+
+    for (wait_ready, options) in [(false, plain), (true, waiting)] {
+        let (_key, client) = paired_client(&hub, options).await;
+        bounded(client.connect()).await.expect("the device connects");
+
+        let error = bounded(client.open_port(&job, 8080, wait_ready))
+            .await
+            .expect_err("no answer");
+
+        assert!(
+            matches!(error, DeviceError::Timeout(_)),
+            "wait_ready {wait_ready}: {error:?}"
+        );
+        assert_eq!(client.status(), Status::Connected, "only that request failed");
+    }
+}
+
+#[test]
+fn by_default_the_request_for_a_port_outwaits_the_hub() {
+    let options = DeviceOptions::default();
+    // The hub gives the service's node up to 45 s to answer (the hub's own number), after it waited up to 30 s for
+    // the service if `wait_ready` asks for that (§7.4).
+    assert!(options.port_open_timeout > Duration::from_secs(45), "{options:?}");
+    assert!(
+        options.port_wait_ready_timeout > Duration::from_secs(45 + 30),
+        "{options:?}"
+    );
 }

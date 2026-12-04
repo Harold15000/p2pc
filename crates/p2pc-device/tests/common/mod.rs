@@ -195,6 +195,8 @@ pub enum Reply {
     Wait(oneshot::Receiver<()>),
     /// `101 Switching Protocols`, and then every byte the device sends comes back.
     UpgradeEcho,
+    /// The same, but only once the test opens the gate: a hub that takes its time over a port.
+    UpgradeEchoAfter(oneshot::Receiver<()>),
 }
 
 impl Reply {
@@ -660,6 +662,10 @@ async fn answer(
         let _ = gate.await;
         reply = own_reply(&recorded, shared, hub);
     }
+    if let Reply::UpgradeEchoAfter(gate) = reply {
+        let _ = gate.await;
+        reply = Reply::UpgradeEcho;
+    }
     if take_one(&shared.lose_answers) {
         // The request did what it does on the hub; its answer never reaches the device.
         reply = Reply::Hang;
@@ -678,7 +684,7 @@ async fn answer(
             .status(status)
             .body(ChannelBody(chunks).boxed())
             .expect("a valid response"),
-        Reply::Hang | Reply::Wait(_) => std::future::pending().await,
+        Reply::Hang | Reply::Wait(_) | Reply::UpgradeEchoAfter(_) => std::future::pending().await,
         Reply::UpgradeEcho => {
             tokio::spawn(async move {
                 let Ok(upgraded) = on_upgrade.await else { return };
