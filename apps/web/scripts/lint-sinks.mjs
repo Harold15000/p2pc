@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The lint rule of SI-H2-12: the web app never turns text into HTML or into code. It reports every use of
-// `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` and `new Function` (the spec's list), and of
-// the other ways to the same place: Preact's `dangerouslySetInnerHTML` (and an `innerHTML` prop, which Preact sets as
-// a property), `srcdoc`, `createContextualFragment`, `parseFromString`, the `*HTMLUnsafe` methods, `Function(...)`
-// and a timer given a string. `eval` and `Function` are found by name wherever they appear but as a type
-// (`f: Function`), and as strings, so `window["eval"]` and an alias (`const F = Function`) are found too. It reads the
-// code with TypeScript's checker, so `const d = document; d.write()` is found and a stream's `write()` is not. The CSP
-// (no 'unsafe-eval', Trusted Types) refuses most of these at run time too.
+// The lint rule of SI-H2-12: the web app never turns text into HTML or into code. The spec's list is `innerHTML`,
+// `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` and `new Function`; the other ways to the same place are
+// Preact's `dangerouslySetInnerHTML` (and an `innerHTML` prop, which Preact sets as a property), `srcdoc`,
+// `createContextualFragment`, `parseFromString`, the `*HTMLUnsafe` methods, `Function(...)` and a timer given a string.
+// It reads the code with TypeScript's checker, and reports exactly:
+// - an HTML sink's name wherever it appears: a property, a JSX prop, an object key or a string;
+// - `eval` and `Function` by name or as a string, wherever they appear but as a type (`f: Function`), so
+//   `window["eval"]` and an alias (`const F = Function`) are found too;
+// - the Function constructor reached without its name: a call or `new` of a value whose type is `Function`, and a
+//   `constructor` read by a fixed key (`f.constructor`, `f["constructor"]`, `const { constructor } = f`) from a
+//   function, a class or a value typed `any`, which is the Function constructor or its async or generator form;
+// - `write` and `writeln` on a value whose type is `Document`, so `const d = document; d.write()` is found and a
+//   stream's `write()` is not;
+// - `setTimeout` and `setInterval` given a string.
+// It does not follow a key computed at run time (`f[key]`, `Reflect.get(f, key)`). The CSP refuses all of these at
+// run time too: the code sinks for want of 'unsafe-eval', and the HTML sinks through Trusted Types where the browser
+// has them.
 //
 // Usage: node scripts/lint-sinks.mjs [dir...]   (from apps/web; default: src)
 
@@ -29,7 +38,7 @@ const HTML_SINKS = new Set([
   "setHTMLUnsafe",
   "parseHTMLUnsafe",
 ]);
-/** Names that turn text into code, under any name they are reached by: as a value or a string, not as a type. */
+/** Names that turn text into code, found as a value or a string, not as a type. */
 const CODE_SINKS = new Set(["eval", "Function"]);
 const DOCUMENT_WRITERS = new Set(["write", "writeln"]);
 const TIMERS = new Set(["setTimeout", "setInterval"]);
@@ -57,30 +66,119 @@ function isDocument(checker, receiver) {
 }
 
 /**
- * The sink at `node`, if it is one.
- * @param {ts.TypeChecker} checker
- * @param {ts.Node} node
+ * @typedef {{ checker: ts.TypeChecker; program: ts.Program }} Lint
+ */
+
+/**
+ * Whether `type` is the global type `name` that TypeScript's own lib files declare (`Function`), and not a type of
+ * this code base that happens to have the same name.
+ * @param {Lint} lint
+ * @param {ts.Type} type
+ * @param {string} name
+ */
+function isLibType(lint, type, name) {
+  const symbol = type.getSymbol();
+  if (symbol === undefined || symbol.getName() !== name) return false;
+  return (symbol.getDeclarations() ?? []).some((declaration) =>
+    lint.program.isSourceFileDefaultLibrary(declaration.getSourceFile()),
+  );
+}
+
+/**
+ * Whether a value of `type` may be a function or a class, whose `constructor` is the Function constructor (or its
+ * async or generator form). A value typed `any` may be anything, so it may be one too.
+ * @param {Lint} lint
+ * @param {ts.Type} type
+ */
+function isFunctionLike(lint, type) {
+  const types = type.isUnion() ? type.types : [type];
+  return types.some(
+    (member) =>
+      (member.flags & ts.TypeFlags.Any) !== 0 ||
+      member.getCallSignatures().length > 0 ||
+      member.getConstructSignatures().length > 0 ||
+      isLibType(lint, member, "Function"),
+  );
+}
+
+/**
+ * The text of a property key, when it is a fixed name: `constructor`, `"constructor"`, `["constructor"]`.
+ * @param {ts.Node | undefined} key
  * @returns {string | null}
  */
-function sinkAt(checker, node) {
+function keyText(key) {
+  if (key === undefined) return null;
+  if (ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) return key.text;
+  if (ts.isComputedPropertyName(key)) return keyText(key.expression);
+  return null;
+}
+
+/**
+ * Where a call's callee is named: the property of `a.b`, the key of `a[b]`, or the callee itself.
+ * @param {ts.Expression} callee
+ * @returns {ts.Node}
+ */
+function calleeAnchor(callee) {
+  if (ts.isPropertyAccessExpression(callee)) return callee.name;
+  if (ts.isElementAccessExpression(callee)) return callee.argumentExpression;
+  return callee;
+}
+
+/**
+ * `node` reads `constructor` from a function or a class: `f.constructor`, `f["constructor"]`, or
+ * `const { constructor } = f`. Returns where, or `null`.
+ * @param {Lint} lint
+ * @param {ts.Node} node
+ * @returns {ts.Node | null}
+ */
+function functionConstructorRead(lint, node) {
+  const typeOf = (/** @type {ts.Node} */ at) => lint.checker.getTypeAtLocation(at);
+  if (ts.isPropertyAccessExpression(node) && node.name.text === "constructor") {
+    return isFunctionLike(lint, typeOf(node.expression)) ? node.name : null;
+  }
+  if (ts.isElementAccessExpression(node) && keyText(node.argumentExpression) === "constructor") {
+    return isFunctionLike(lint, typeOf(node.expression)) ? node.argumentExpression : null;
+  }
+  if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+    const key = node.propertyName ?? node.name;
+    if (keyText(key) === "constructor" && isFunctionLike(lint, typeOf(node.parent))) return key;
+  }
+  return null;
+}
+
+/**
+ * The sink at `node`, if it is one, and where to report it.
+ * @param {Lint} lint
+ * @param {ts.Node} node
+ * @returns {{ sink: string; at: ts.Node } | null}
+ */
+function sinkAt(lint, node) {
+  const { checker } = lint;
   if (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    if (HTML_SINKS.has(node.text)) return node.text;
+    if (HTML_SINKS.has(node.text)) return { sink: node.text, at: node };
     // `f: Function` names a type, which runs nothing.
     const isType = node.parent !== undefined && ts.isTypeReferenceNode(node.parent);
-    if (CODE_SINKS.has(node.text) && !isType) return node.text;
+    if (CODE_SINKS.has(node.text) && !isType) return { sink: node.text, at: node };
     return null;
   }
   if (ts.isPropertyAccessExpression(node) && DOCUMENT_WRITERS.has(node.name.text)) {
-    return isDocument(checker, node.expression) ? `document.${node.name.text}` : null;
+    return isDocument(checker, node.expression) ? { sink: `document.${node.name.text}`, at: node.name } : null;
+  }
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+    // TypeScript lets a value of type `Function` be called with anything: it may be the Function constructor.
+    if (isLibType(lint, checker.getTypeAtLocation(node.expression), "Function")) {
+      return { sink: "Function", at: calleeAnchor(node.expression) };
+    }
   }
   if (ts.isCallExpression(node)) {
     const name = calleeName(node.expression);
     const first = node.arguments[0];
     if (name !== null && TIMERS.has(name) && first !== undefined) {
-      if (checker.getTypeAtLocation(first).flags & ts.TypeFlags.StringLike) return name;
+      if (checker.getTypeAtLocation(first).flags & ts.TypeFlags.StringLike) return { sink: name, at: node };
     }
   }
-  return null;
+  const read = functionConstructorRead(lint, node);
+  return read === null ? null : { sink: "Function", at: read };
 }
 
 /**
@@ -89,7 +187,8 @@ function sinkAt(checker, node) {
  * @returns {Finding[]}
  */
 function lintProgram(program, nameOf) {
-  const checker = program.getTypeChecker();
+  /** @type {Lint} */
+  const lint = { checker: program.getTypeChecker(), program };
   /** @type {Finding[]} */
   const findings = [];
   for (const sourceFile of program.getSourceFiles()) {
@@ -97,13 +196,18 @@ function lintProgram(program, nameOf) {
     if (sourceFile.isDeclarationFile || sourceFile.fileName.includes("/node_modules/")) continue;
     const file = nameOf(sourceFile.fileName);
     if (file === null) continue;
+    // One finding per place: `f.constructor("…")` is both a call of a `Function` and a read of a constructor.
+    const reported = new Set();
     /** @param {ts.Node} node */
     const visit = (node) => {
-      const sink = sinkAt(checker, node);
-      if (sink !== null) {
-        const at = ts.isPropertyAccessExpression(node) ? node.name : node;
-        const { line, character } = sourceFile.getLineAndCharacterOfPosition(at.getStart(sourceFile));
-        findings.push({ file, line: line + 1, column: character + 1, sink });
+      const found = sinkAt(lint, node);
+      if (found !== null) {
+        const start = found.at.getStart(sourceFile);
+        if (!reported.has(start)) {
+          reported.add(start);
+          const { line, character } = sourceFile.getLineAndCharacterOfPosition(start);
+          findings.push({ file, line: line + 1, column: character + 1, sink: found.sink });
+        }
       }
       ts.forEachChild(node, visit);
     };

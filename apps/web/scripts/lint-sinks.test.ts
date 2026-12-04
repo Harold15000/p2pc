@@ -26,6 +26,19 @@ const CASES: Record<string, string | null> = {
   "window['eval']('1');": "eval",
   "new globalThis['Function']('return 1');": "Function",
   "const F = Function; new F('return 1');": "Function",
+  // Without the name: a function's (or a class's) `constructor` is the Function constructor, or its async or
+  // generator form, and TypeScript lets a value of type `Function` be called.
+  "(() => 0).constructor('return 1');": "Function",
+  "(async () => 0).constructor('return 1');": "Function",
+  "(function* () {}).constructor('yield 1');": "Function",
+  "new (async function () {}).constructor('return 1');": "Function",
+  "(() => 0)['constructor']('return 1');": "Function",
+  "class A {}\nA.constructor('return 1');": "Function",
+  "const { constructor: C } = () => 0; void C;": "Function",
+  "declare const f: Function; f('return 1');": "Function",
+  // A value typed `any` may be a function too.
+  "Object.getPrototypeOf(async function () {}).constructor('return 1');": "Function",
+  "declare const x: any; x['constructor']('return 1');": "Function",
   "setTimeout('alert(1)', 1);": "setTimeout",
   "const s: string = 'x'; setInterval(s, 1);": "setInterval",
   "const x = 'y'; export const a = <div dangerouslySetInnerHTML={{ __html: x }} />;": "dangerouslySetInnerHTML",
@@ -42,6 +55,10 @@ const CASES: Record<string, string | null> = {
   "declare const w: WritableStreamDefaultWriter<Uint8Array>; void w.write(new Uint8Array());": null,
   "const csp = \"script-src 'self' 'wasm-unsafe-eval'\"; const evaluate = csp;": null,
   "// el.innerHTML = x is banned\nconst f: Function = () => undefined; void f;": null,
+  // A class's own constructor, an object's `constructor`, and a call of a typed function are fine.
+  "class B { constructor(readonly x: number) {} }\nexport const b = new B(1);": null,
+  "const o: object = {}; export const same = o.constructor === Object;": null,
+  "declare const g: () => number; g();": null,
 };
 
 describe("findSinks (SI-H2-12)", () => {
