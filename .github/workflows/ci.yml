@@ -63,6 +63,17 @@ jobs:
           persist-credentials: false
       - run: scripts/check-iroh-features.sh
 
+  # H2 spec §4.1 and §9.1: `p2pc-device` is one code base for the desktop app (native) and the web app (WebAssembly).
+  # No other job compiles it for wasm32. The C parts of `ring` need clang for that target: ubuntu-latest ships it.
+  device:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup target add wasm32-unknown-unknown
+      - run: scripts/check-device-builds.sh
+
   # deploy/ and scripts/: shellcheck, bash -n, SPDX, the PowerShell parse of the Windows installer (pwsh ships on
   # ubuntu-latest), systemd-analyze on the server unit, and the unit tests of the image builder, boot script, node
   # test, host setup helpers, server installer and release script.

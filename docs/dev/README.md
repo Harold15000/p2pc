@@ -95,6 +95,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo deny check          # licenses and advisories; needed when dependencies change
 scripts/check-spdx.sh     # every .rs and .sh file starts with an SPDX header
+# p2pc-device builds natively and for the browser (needs: rustup target add wasm32-unknown-unknown, and clang)
+scripts/check-device-builds.sh
 ```
 
 ## Layout

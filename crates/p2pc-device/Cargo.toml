@@ -7,8 +7,54 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Empty scaffold (T2-00): no dependencies yet. Later tasks add theirs here.
+[features]
+default = []
+# The native test client, `p2pc-device-test-client`: a test device for the revocation check of H2 §16 (AC-H2-7).
+# Native only (it binds sockets and reads its standard input), and never part of an app.
+test-client = ["dep:p2pc-net", "tokio/macros", "tokio/rt", "tokio/time"]
+
+[[bin]]
+name = "p2pc-device-test-client"
+path = "src/bin/test_client.rs"
+required-features = ["test-client"]
+
+# Every dependency must build for `wasm32-unknown-unknown` too (the web app, H2 §9.1): no tokio networking, no
+# filesystem. `scripts/check-device-builds.sh` builds both targets. The one exception is behind `test-client`.
 [dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+# The HTTP/1.1 client connection that runs over each `p2pc/device/1` stream (H2 §6.3).
+hyper = { workspace = true, features = ["client", "http1"] }
+# No default features (H2 §4.1, §9.1): in a browser iroh is relay-only. Never `portmapper` (H1 §10).
+iroh.workspace = true
+# Timers and task spawning that work natively (tokio) and in a browser: the abstraction iroh itself uses, already in
+# the lock file through it. MIT OR Apache-2.0.
+n0-future = "0.3.2"
+# The §10 endpoint plumbing (address selection, bind), for the test client only. Apache-2.0.
+p2pc-net = { version = "0.1.0", path = "../p2pc-net", optional = true }
+p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+# Only the I/O traits (iroh's streams implement them) and the synchronisation types: both exist in a browser.
+tokio = { workspace = true, features = ["io-util", "sync"] }
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# SI-H2-1 (`tests/no_secrets.rs`): the forms in which the bytes of a secret get written.
+data-encoding.workspace = true
+# The fake hub of the integration tests serves HTTP/1.1 on its streams.
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+# The test client, built for the tests that run it as a child process (`tests/test_client.rs`).
+p2pc-device = { version = "0.1.0", path = ".", features = ["test-client"] }
+# `process`: those child processes.
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
+# SI-H2-1: captures every log line (all crates, TRACE) to check that no secret appears in one.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
