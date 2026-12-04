@@ -4,8 +4,10 @@
 // `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` and `new Function` (the spec's list), and of
 // the other ways to the same place: Preact's `dangerouslySetInnerHTML` (and an `innerHTML` prop, which Preact sets as
 // a property), `srcdoc`, `createContextualFragment`, `parseFromString`, the `*HTMLUnsafe` methods, `Function(...)`
-// and a timer given a string. It reads the code with TypeScript's checker, so `const d = document; d.write()` is found
-// and a stream's `write()` is not. The CSP (no 'unsafe-eval', Trusted Types) refuses most of these at run time too.
+// and a timer given a string. `eval` and `Function` are found by name wherever they appear but as a type
+// (`f: Function`), and as strings, so `window["eval"]` and an alias (`const F = Function`) are found too. It reads the
+// code with TypeScript's checker, so `const d = document; d.write()` is found and a stream's `write()` is not. The CSP
+// (no 'unsafe-eval', Trusted Types) refuses most of these at run time too.
 //
 // Usage: node scripts/lint-sinks.mjs [dir...]   (from apps/web; default: src)
 
@@ -27,6 +29,8 @@ const HTML_SINKS = new Set([
   "setHTMLUnsafe",
   "parseHTMLUnsafe",
 ]);
+/** Names that turn text into code, under any name they are reached by: as a value or a string, not as a type. */
+const CODE_SINKS = new Set(["eval", "Function"]);
 const DOCUMENT_WRITERS = new Set(["write", "writeln"]);
 const TIMERS = new Set(["setTimeout", "setInterval"]);
 const SOURCE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
@@ -61,17 +65,18 @@ function isDocument(checker, receiver) {
 function sinkAt(checker, node) {
   if (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     if (HTML_SINKS.has(node.text)) return node.text;
-    if (ts.isIdentifier(node) && node.text === "eval") return "eval";
+    // `f: Function` names a type, which runs nothing.
+    const isType = node.parent !== undefined && ts.isTypeReferenceNode(node.parent);
+    if (CODE_SINKS.has(node.text) && !isType) return node.text;
     return null;
   }
   if (ts.isPropertyAccessExpression(node) && DOCUMENT_WRITERS.has(node.name.text)) {
     return isDocument(checker, node.expression) ? `document.${node.name.text}` : null;
   }
-  if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+  if (ts.isCallExpression(node)) {
     const name = calleeName(node.expression);
-    if (name === "Function") return "Function";
-    const first = node.arguments?.[0];
-    if (ts.isCallExpression(node) && name !== null && TIMERS.has(name) && first !== undefined) {
+    const first = node.arguments[0];
+    if (name !== null && TIMERS.has(name) && first !== undefined) {
       if (checker.getTypeAtLocation(first).flags & ts.TypeFlags.StringLike) return name;
     }
   }

@@ -22,6 +22,10 @@ const CASES: Record<string, string | null> = {
   "new Function('return 1');": "Function",
   "Function('return 1');": "Function",
   "globalThis.Function('return 1');": "Function",
+  // By a computed name, or under another name.
+  "window['eval']('1');": "eval",
+  "new globalThis['Function']('return 1');": "Function",
+  "const F = Function; new F('return 1');": "Function",
   "setTimeout('alert(1)', 1);": "setTimeout",
   "const s: string = 'x'; setInterval(s, 1);": "setInterval",
   "const x = 'y'; export const a = <div dangerouslySetInnerHTML={{ __html: x }} />;": "dangerouslySetInnerHTML",
