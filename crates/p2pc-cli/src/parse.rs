@@ -58,10 +58,90 @@ pub fn parse_duration_secs(text: &str) -> Result<u32, String> {
     }
 }
 
-/// Parses a duration such as `15m` or `30d` (humantime).
+/// Parses a duration such as `15m`, `30d`, `1h30m` or `1.5h`.
+///
+/// One or more `<number><unit>` parts, added up, with optional spaces between the parts and between a number and its
+/// unit. A number is decimal digits with an optional fraction of at most nine digits. Units are case-sensitive (`M` is
+/// a month, `m` a minute) and keep the spellings and values of the `humantime` crate this replaced (RUSTSEC-2026-0542):
+/// `ns`, `us`/`µs`, `ms`, `s`, `m`, `h`, `d`, `w`, `M` (30.44 days) and `y` (365.25 days), with their long forms.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
-    humantime::parse_duration(text)
-        .map_err(|_| format!("{text:?} is not a duration: use for example 90s, 15m, 2h or 30d"))
+    duration_parts(text).ok_or_else(|| format!("{text:?} is not a duration: use for example 90s, 15m, 2h or 30d"))
+}
+
+/// The most fraction digits a duration number may have: nanosecond precision.
+const MAX_FRACTION_DIGITS: usize = 9;
+
+fn duration_parts(text: &str) -> Option<Duration> {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total_nanos: u128 = 0;
+    while !rest.is_empty() {
+        let (whole, after) = split_digits(rest);
+        if whole.is_empty() {
+            return None;
+        }
+        let (fraction, after) = match after.strip_prefix('.') {
+            Some(after) => match split_digits(after) {
+                ("", _) => return None,
+                split => split,
+            },
+            None => ("", after),
+        };
+        let after = after.trim_start();
+        let unit_len = after
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == 'µ'))
+            .unwrap_or(after.len());
+        let (unit, after) = after.split_at(unit_len);
+        total_nanos = total_nanos.checked_add(part_nanos(whole, fraction, unit_nanos(unit)?)?)?;
+        rest = after.trim_start();
+    }
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
+    // The remainder is below 10^9.
+    let nanos = u32::try_from(total_nanos % 1_000_000_000).ok()?;
+    Some(Duration::new(secs, nanos))
+}
+
+/// Splits `text` after its leading ASCII digits.
+fn split_digits(text: &str) -> (&str, &str) {
+    text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()))
+}
+
+/// `whole.fraction` units of `unit_nanos` nanoseconds each, truncated to a whole nanosecond.
+fn part_nanos(whole: &str, fraction: &str, unit_nanos: u128) -> Option<u128> {
+    if fraction.len() > MAX_FRACTION_DIGITS {
+        return None;
+    }
+    // `whole` fits in u64 (as `humantime` required), so the product fits in u128: u64::MAX * 3.2e16 < 3.4e38.
+    let whole = u128::from(whole.parse::<u64>().ok()?);
+    let scale = 10u128.pow(u32::try_from(fraction.len()).ok()?);
+    let fraction = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u128>().ok()?
+    };
+    whole
+        .checked_mul(unit_nanos)?
+        .checked_add(fraction.checked_mul(unit_nanos)? / scale)
+}
+
+/// The length of one `unit`, in nanoseconds, or `None` for an unknown unit (an empty one included).
+fn unit_nanos(unit: &str) -> Option<u128> {
+    const SEC: u128 = 1_000_000_000;
+    Some(match unit {
+        "nanos" | "nsec" | "ns" => 1,
+        "usec" | "us" | "µs" => 1_000,
+        "millis" | "msec" | "ms" => 1_000_000,
+        "seconds" | "second" | "secs" | "sec" | "s" => SEC,
+        "minutes" | "minute" | "mins" | "min" | "m" => 60 * SEC,
+        "hours" | "hour" | "hrs" | "hr" | "h" => 3_600 * SEC,
+        "days" | "day" | "d" => 86_400 * SEC,
+        "weeks" | "week" | "w" => 604_800 * SEC,
+        "months" | "month" | "M" => 2_630_016 * SEC,
+        "years" | "year" | "y" => 31_557_600 * SEC,
+        _ => return None,
+    })
 }
 
 /// Parses `--from` and `--to`: a date (`2026-11-06`, midnight UTC) or an RFC 3339 instant (`2026-11-06T10:00:00Z`, or
@@ -326,6 +406,129 @@ mod tests {
         assert_eq!(parse_duration("15m"), Ok(Duration::from_secs(900)));
         assert_eq!(parse_duration("30d"), Ok(Duration::from_secs(30 * 86_400)));
         assert!(parse_duration("soon").is_err());
+    }
+
+    /// Every unit spelling `humantime` 2.x accepted is still accepted, with the same value, so no command line that
+    /// worked before the switch to the std-only parser (RUSTSEC-2026-0542) stops working.
+    #[test]
+    fn durations_keep_every_unit_spelling() {
+        const MINUTE: u64 = 60;
+        const HOUR: u64 = 3600;
+        const DAY: u64 = 86_400;
+        const WEEK: u64 = 7 * DAY;
+        const MONTH: u64 = 2_630_016; // 30.44 days
+        const YEAR: u64 = 31_557_600; // 365.25 days
+        let cases: &[(&str, u64)] = &[
+            ("1s", 1),
+            ("1sec", 1),
+            ("2secs", 2),
+            ("1second", 1),
+            ("2seconds", 2),
+            ("1m", MINUTE),
+            ("1min", MINUTE),
+            ("2mins", 2 * MINUTE),
+            ("1minute", MINUTE),
+            ("2minutes", 2 * MINUTE),
+            ("1h", HOUR),
+            ("1hr", HOUR),
+            ("2hrs", 2 * HOUR),
+            ("1hour", HOUR),
+            ("2hours", 2 * HOUR),
+            ("1d", DAY),
+            ("1day", DAY),
+            ("2days", 2 * DAY),
+            ("1w", WEEK),
+            ("1week", WEEK),
+            ("2weeks", 2 * WEEK),
+            ("1M", MONTH),
+            ("1month", MONTH),
+            ("2months", 2 * MONTH),
+            ("1y", YEAR),
+            ("1year", YEAR),
+            ("2years", 2 * YEAR),
+            // Components add up, with or without spaces, and a space may separate a number from its unit.
+            ("1h30m", HOUR + 30 * MINUTE),
+            ("1h 30m", HOUR + 30 * MINUTE),
+            ("1 h", HOUR),
+            ("1d 2h 3m 4s", DAY + 2 * HOUR + 3 * MINUTE + 4),
+            ("2h2h", 4 * HOUR),
+            (" 15m ", 15 * MINUTE),
+            ("0s", 0),
+            ("007s", 7),
+            // Beyond what fits in u64 nanoseconds (about 584 years).
+            ("1000y", 1000 * YEAR),
+        ];
+        for &(text, secs) in cases {
+            assert_eq!(parse_duration(text), Ok(Duration::from_secs(secs)), "{text:?}");
+        }
+        let sub_second: &[(&str, Duration)] = &[
+            ("1500ms", Duration::from_millis(1500)),
+            ("1msec", Duration::from_millis(1)),
+            ("1millis", Duration::from_millis(1)),
+            ("1us", Duration::from_micros(1)),
+            ("1usec", Duration::from_micros(1)),
+            ("1ns", Duration::from_nanos(1)),
+            ("1nsec", Duration::from_nanos(1)),
+            ("1nanos", Duration::from_nanos(1)),
+            ("1µs", Duration::from_micros(1)),
+            ("1s 500ms", Duration::from_millis(1500)),
+            // A decimal number, up to nanosecond precision.
+            ("1.5h", Duration::from_secs(5400)),
+            ("1.5 h", Duration::from_secs(5400)),
+            ("1.5d", Duration::from_secs(129_600)),
+            ("2.25m", Duration::from_secs(135)),
+            ("0.5s", Duration::from_millis(500)),
+            ("0.1ms", Duration::from_micros(100)),
+            ("1.123456789s", Duration::new(1, 123_456_789)),
+            ("1.5h30m", Duration::from_secs(7200)),
+        ];
+        for &(text, want) in sub_second {
+            assert_eq!(parse_duration(text), Ok(want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_durations_are_refused() {
+        for bad in [
+            "",
+            "   ",
+            "5",
+            "h",
+            "1x",
+            "1H",
+            "1S",
+            "-5s",
+            "+5s",
+            "1h30",
+            "1hh",
+            "1h-30m",
+            "1h,30m",
+            "s1",
+            "1sec1",
+            "1 1",
+            "1e3s",
+            "1,5h",
+            ".5s",
+            "1.s",
+            "1.5",
+            "1.2.3s",
+            // More than nanosecond precision.
+            "0.0000000001s",
+            // u64 overflow in the number, in the product and in the sum.
+            "18446744073709551616s",
+            "18446744073709551615m",
+            "18446744073709551615s 1s",
+        ] {
+            assert!(parse_duration(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    /// Stricter than `humantime`, which skipped spaces inside a number and read `1 0s` as ten seconds.
+    #[test]
+    fn a_space_inside_a_number_is_refused() {
+        assert!(parse_duration("1 0s").is_err());
+        assert!(parse_duration("1h 3 0m").is_err());
+        assert!(parse_duration("1. 5h").is_err());
     }
 
     fn lookup(name: &str) -> Option<String> {

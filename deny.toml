@@ -25,6 +25,13 @@ ignore = [
   # fix (libsqlite3-sys >= 0.39) needs a sqlx-sqlite release that allows it; 0.9.0, the latest, caps it below 0.38.
   # Remove this entry and upgrade as soon as sqlx releases it. Do not restore a backup from an untrusted source.
   { id = "RUSTSEC-2026-0459", reason = "bundled SQLite WAL page-size bug; server opens only its own DB; fix blocked on a sqlx release" },
+  # chrono 0.4.45: unmaintained, with no known vulnerability. Our crates do not use it (rmcp >= 3.12 dropped it, T2-56).
+  # The only path left is Windows-only: iroh 1.4 -> netwatch 0.19 -> wmi 0.18, whose default `chrono` feature netwatch
+  # enables (netwatch 0.20.3 and iroh 1.6.0, the latest, still do). netwatch queries WMI once, for the default route's
+  # interface name (`Win32_IP4RouteTable.Name`, a string): wmi's chrono-backed datetime decoding never runs, and the
+  # input comes from the local OS, not the network. Remove this entry when netwatch builds wmi with its `time` feature
+  # or without wmi. Review by 2027-03-04.
+  { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no vulnerability; Windows-only via iroh -> netwatch -> wmi, datetime decoding unused; review 2027-03-04" },
 ]
 
 [licenses]
