@@ -59,9 +59,9 @@ pub const DEVICE_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 /// has the two limits below instead.
 pub const DEVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// How long the request for a port may wait for the hub's answer while no byte moves on its stream. The hub answers
-/// once the service's node has answered it, and gives that node up to 45 s: this is above it. The 45 s are the
-/// hub's own number: the spec names none for that wait (§7.4).
+/// How long the request for a port may wait for the hub's answer while no byte moves on its stream. For a raw port
+/// the hub answers only once the service's node has answered it, and gives that node up to 45 s: this is above it.
+/// The 45 s are the hub's own number: the spec names none for that wait (§7.4).
 pub const DEVICE_PORT_OPEN_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// The same for a port that is opened with `wait_ready`: the hub first waits up to 30 s for a service that is still
@@ -447,9 +447,9 @@ impl DeviceClient {
     /// `502 node_unreachable` or, for a template service, `403 route_not_allowed`. An answer that is neither a
     /// refusal nor the switch to `p2pc-port/1` is never a stream: it is [`DeviceError::Protocol`].
     ///
-    /// The hub may take longer to answer this request than the 30 s it has for others: it gives the service's node
-    /// up to 45 s to answer, after the wait of `wait_ready`. The wait for its answer therefore has limits of its
-    /// own, [`DeviceOptions::port_open_timeout`] and, with `wait_ready`,
+    /// The hub may take longer to answer this request than the 30 s it has for others: for a raw port it gives the
+    /// service's node up to 45 s to answer, after the wait of `wait_ready`. The wait for its answer therefore has
+    /// limits of its own, [`DeviceOptions::port_open_timeout`] and, with `wait_ready`,
     /// [`DeviceOptions::port_wait_ready_timeout`]. Past them the call fails with [`DeviceError::Timeout`].
     ///
     /// An open port is one of the device's streams (§6.3) and is under none of the time limits of a request: the
