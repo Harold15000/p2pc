@@ -90,6 +90,7 @@ describe("forgetMessage", () => {
   it("offers to forget on this device only when the hub could not be told", () => {
     expect(forgetMessage("unreachable")).toMatchObject({ offerLocal: true });
     expect(forgetMessage("blocked")).toMatchObject({ offerLocal: true });
+    expect(forgetMessage("failed")).toMatchObject({ offerLocal: true });
     expect(forgetMessage("refused")).toMatchObject({ offerLocal: false });
   });
 });

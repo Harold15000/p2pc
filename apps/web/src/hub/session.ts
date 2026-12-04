@@ -69,8 +69,24 @@ export type ForgetOutcome =
   | "unreachable"
   /** The hub or this web app is too old to be asked (§14.3). */
   | "blocked"
-  /** The hub refused, such as for the last device that can manage it (`409 last_admin_device`). */
-  | "refused";
+  /** The hub keeps the last device that can manage it (`409 last_admin_device`, §5.5). */
+  | "refused"
+  /** The hub answered with another error: it did not revoke the device. */
+  | "failed";
+
+/** At most this much of an error body is read for its `code`, as p2pc-device reads it. */
+const PROBLEM_LIMIT = 64 * 1024;
+
+/** The `code` of the hub's error body (RFC 9457 `application/problem+json`), if it has one. */
+async function problemCode(response: HttpResponse): Promise<string | null> {
+  try {
+    const problem: unknown = JSON.parse(new TextDecoder().decode(await response.bytes(PROBLEM_LIMIT)));
+    const code = typeof problem === "object" && problem !== null ? (problem as { code?: unknown }).code : null;
+    return typeof code === "string" ? code : null;
+  } catch {
+    return null;
+  }
+}
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, i) => value === b[i]);
@@ -193,15 +209,20 @@ export class HubSession {
     if (state.kind === "hub_too_old" || state.kind === "web_too_old") return "blocked";
     if (state.kind === "online") {
       const id = this.#device.paired?.deviceId ?? "";
-      let status: number;
+      let response: HttpResponse | null;
       try {
-        status = (await this.request({ method: "DELETE", path: `/v1/devices/${encodeURIComponent(id)}` })).status;
+        response = await this.request({ method: "DELETE", path: `/v1/devices/${encodeURIComponent(id)}` });
       } catch (error) {
         if (!(error instanceof DeviceError && error.code === "not_paired")) return "unreachable";
-        status = 404;
+        // The hub closed the connection as not paired: it does not know this device any more.
+        response = null;
       }
-      // 404: the hub does not know this device any more, which is what forgetting asks for.
-      if (status !== 200 && status !== 204 && status !== 404) return "refused";
+      if (response !== null && response.status !== 200 && response.status !== 204) {
+        const code = await problemCode(response);
+        if (response.status === 409 && code === "last_admin_device") return "refused";
+        // 404 not_found: the hub does not know this device any more, which is what forgetting asks for.
+        if (response.status !== 404 || code !== "not_found") return "failed";
+      }
     }
     await this.forgetLocally();
     return "forgotten";

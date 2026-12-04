@@ -137,6 +137,8 @@ export function forgetMessage(outcome: Exclude<ForgetOutcome, "forgotten">): For
       return { text: "Your hub could not be reached, so it still lists this device.", offerLocal: true };
     case "blocked":
       return { text: "Your hub cannot be asked until it is updated, so it still lists this device.", offerLocal: true };
+    case "failed":
+      return { text: "Your hub did not revoke this device, so it still lists it.", offerLocal: true };
     case "refused":
       return {
         text: "Your hub refused: this may be the last device that can manage it. Revoke it from the hub PC instead.",

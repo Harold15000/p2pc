@@ -151,11 +151,30 @@ describe("HubSession.forget ('Forget this cloud', §9.2)", () => {
     expect(paths().every((p) => p === "GET /v1/server")).toBe(true);
   });
 
-  it("says when the hub refuses, and wipes nothing", async () => {
+  it("says when the hub keeps its last admin device (409 last_admin_device), and wipes nothing", async () => {
     const s = await session();
-    hub.refuseRevoke = true;
+    hub.revokeProblem = { status: 409, code: "last_admin_device" };
     expect(await s.forget()).toBe("refused");
     expect((await store.load()).kind).toBe("device");
+  });
+
+  it.each([
+    [500, "internal"],
+    [401, "unauthorized"],
+    [409, "conflict"],
+    [404, "unknown_route"],
+  ])("wipes nothing when the hub answers %i %s, and says it failed", async (status, code) => {
+    const s = await session();
+    hub.revokeProblem = { status, code };
+    expect(await s.forget()).toBe("failed");
+    expect((await store.load()).kind).toBe("device");
+  });
+
+  it("counts 404 not_found as forgotten: the hub no longer knows this device", async () => {
+    const s = await session();
+    hub.revokeProblem = { status: 404, code: "not_found" };
+    expect(await s.forget()).toBe("forgotten");
+    expect((await idb.databases()).map((db) => db.name)).not.toContain("p2pc");
   });
 
   it("only wipes a device the hub no longer knows", async () => {

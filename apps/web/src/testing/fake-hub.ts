@@ -32,12 +32,12 @@ export function ticketFor(hub: string, relays: string[], expiresAt = 4_000_000_0
   return `p2pc_pair_${base32Encode(new TextEncoder().encode(JSON.stringify(payload)))}`;
 }
 
-function response(status: number, body: unknown): HttpResponse {
+function response(status: number, body: unknown, contentType = "application/json"): HttpResponse {
   const bytes = body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
   let sent = false;
   return {
     status,
-    headers: [["content-type", "application/json"]],
+    headers: [["content-type", contentType]],
     async chunk() {
       if (sent || bytes.length === 0) return null;
       sent = true;
@@ -49,6 +49,11 @@ function response(status: number, body: unknown): HttpResponse {
       return bytes;
     },
   };
+}
+
+/** An error as the hub answers it: an RFC 9457 problem (p2pc-proto `Problem`), its `code` at the top level. */
+function problem(status: number, code: string): HttpResponse {
+  return response(status, { type: "about:blank", title: code, status, code }, "application/problem+json");
 }
 
 interface Device {
@@ -67,8 +72,8 @@ export class FakeHub implements DeviceTransport {
   reachable = true;
   /** Set: every `pair` fails with it. */
   failPairWith: PairFailure | null = null;
-  /** True: a device's own revocation gets `409 last_admin_device` (§5.5). */
-  refuseRevoke = false;
+  /** Set: a device's own revocation gets this error, such as `409 last_admin_device` (§5.5). */
+  revokeProblem: { status: number; code: string } | null = null;
   /** Runs inside `pair`, before the hub answers: to look at the device's state while it dials. */
   duringPair: (() => Promise<void>) | null = null;
   /** Every `Pair` received, with a copy of the key. */
@@ -130,13 +135,11 @@ export class FakeHub implements DeviceTransport {
     if (request.method === "GET" && request.path === "/v1/server") return response(200, this.serverInfoJson());
     const revoke = /^\/v1\/devices\/([A-Za-z0-9_]+)$/.exec(request.path);
     if (request.method === "DELETE" && revoke !== null && self !== undefined && revoke[1] === self.deviceId) {
-      if (this.refuseRevoke) {
-        return response(409, { error: { code: "last_admin_device", message: "the last admin device" } });
-      }
+      if (this.revokeProblem !== null) return problem(this.revokeProblem.status, this.revokeProblem.code);
       self.revoked = true;
       return response(204, undefined);
     }
-    return response(404, { error: { code: "not_found", message: "not found" } });
+    return problem(404, "not_found");
   }
 
   /** `GET /v1/server` as the hub sends it (snake case). */
