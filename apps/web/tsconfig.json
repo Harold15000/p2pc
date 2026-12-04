@@ -21,8 +21,10 @@
     "checkJs": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "paths": {
-      "p2pc-device-wasm": ["./src/transport/wasm-missing.ts"]
+      "p2pc-device-wasm": ["./src/transport/wasm-missing.ts"],
+      "p2pc-desktop-pages": ["./src/shell/desktop-pages.ts"]
     }
   },
   "include": ["src", "build", "scripts", "test", "vite.config.ts"]
