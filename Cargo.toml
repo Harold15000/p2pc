@@ -28,7 +28,6 @@ anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 clap_complete = "4.6.11"
 data-encoding = "2.11.1"
-humantime = "2.4.0"
 # HTTP/1.1 over the `p2pc/http/1` tunnel streams (`p2pc-client`, feature `tunnel`). The same versions reqwest already
 # pulls in; no default features, each crate enables what it needs.
 bytes = "1.12.1"
