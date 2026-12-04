@@ -667,7 +667,7 @@ async fn switch_to_port(
         )));
     }
     // After a switch to anything else, the bytes of the stream are not those of the port.
-    if !switches_to_port(response.headers()) {
+    if !is_port_upgrade(response.headers()) {
         return Err(DeviceError::Protocol(format!(
             "the hub's 101 does not switch the stream to {PORT_UPGRADE_PROTOCOL}"
         )));
@@ -686,7 +686,7 @@ async fn switch_to_port(
 
 /// Whether a `101` of the hub switches the stream to the port protocol and to nothing else: it has one `Upgrade`
 /// header, which names that protocol. The name is matched whatever its case (RFC 9110 §7.8).
-fn switches_to_port(headers: &HeaderMap) -> bool {
+fn is_port_upgrade(headers: &HeaderMap) -> bool {
     let mut protocols = headers.get_all(UPGRADE).iter();
     let first = protocols.next();
     protocols.next().is_none()
