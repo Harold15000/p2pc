@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
@@ -11,6 +12,7 @@ use hyper::body::Incoming;
 use hyper::{HeaderMap, StatusCode};
 use iroh::endpoint::Connection;
 use n0_future::task::AbortOnDropHandle;
+use n0_future::time::timeout;
 use p2pc_proto::api::Problem;
 use serde::de::DeserializeOwned;
 
@@ -86,6 +88,8 @@ impl Response {
 pub(crate) struct Exchange {
     pub(crate) conn: Connection,
     pub(crate) fault: Arc<FaultSlot>,
+    /// How long the reader of the body waits for its next piece.
+    pub(crate) idle: Duration,
     /// The task that moves the bytes of the stream. It ends with the exchange.
     pub(crate) _driver: AbortOnDropHandle<()>,
 }
@@ -100,9 +104,15 @@ pub struct ResponseBody {
 
 impl ResponseBody {
     /// The next piece of the body, or `None` at its end.
+    ///
+    /// A wait over the idle limit of the client ends with [`DeviceError::Timeout`]: the hub ends a streaming answer
+    /// that has nothing to send after 60 s (H1 §10), so a body that is silent for longer has stalled.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, DeviceError> {
         loop {
-            match self.incoming.frame().await {
+            let Ok(frame) = timeout(self.exchange.idle, self.incoming.frame()).await else {
+                return Err(DeviceError::Timeout("the hub sent nothing more in time"));
+            };
+            match frame {
                 None => return Ok(None),
                 Some(Ok(frame)) => {
                     // Trailers carry nothing the API uses.
@@ -120,7 +130,7 @@ impl ResponseBody {
     }
 
     /// The whole body. A body over `limit` bytes is refused with [`DeviceError::TooLarge`], and nothing beyond the
-    /// limit is kept in memory.
+    /// limit is kept in memory. Every piece is waited for as in [`ResponseBody::chunk`].
     pub async fn collect(mut self, limit: usize) -> Result<Bytes, DeviceError> {
         let mut body = BytesMut::new();
         while let Some(chunk) = self.chunk().await? {

@@ -541,8 +541,9 @@ fn own_reply(recorded: &Recorded, shared: &Shared, hub: EndpointKey) -> Reply {
     }
 }
 
-/// A response body fed by a channel.
-struct ChannelBody(mpsc::Receiver<Bytes>);
+/// A body fed by a channel: the fake hub's streamed responses, and a test's slow upload. It ends when the sender is
+/// dropped.
+pub struct ChannelBody(pub mpsc::Receiver<Bytes>);
 
 impl Body for ChannelBody {
     type Data = Bytes;
