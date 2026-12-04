@@ -2615,6 +2615,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2pc-device-wasm"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "iroh",
+ "js-sys",
+ "n0-future",
+ "p2pc-device",
+ "p2pc-proto",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "zeroize",
+]
+
+[[package]]
 name = "p2pc-net"
 version = "0.1.0"
 dependencies = [

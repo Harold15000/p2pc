@@ -1,0 +1,40 @@
+[package]
+name = "p2pc-device-wasm"
+description = "P2PC web app's binding to p2pc-device, for wasm-bindgen (H2 §9.1)."
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# `cdylib`: the WebAssembly module that wasm-bindgen wraps (scripts/build-web.sh). `rlib`: the native tests of the
+# conversions, and the workspace's lints.
+crate-type = ["cdylib", "rlib"]
+
+# Every dependency must build for `wasm32-unknown-unknown`, as p2pc-device's do. The JavaScript side (wasm-bindgen,
+# its futures and js-sys) is at the versions already in Cargo.lock through iroh; MIT OR Apache-2.0.
+[dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+iroh.workspace = true
+js-sys = "0.3.107"
+# Timers that work in a browser, as in p2pc-device.
+n0-future = "0.3.2"
+p2pc-device = { version = "0.1.0", path = "../p2pc-device" }
+p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "sync"] }
+url.workspace = true
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+zeroize.workspace = true
+
+[dev-dependencies]
+time.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
+
+[lints]
+workspace = true

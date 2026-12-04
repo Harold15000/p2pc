@@ -9,6 +9,7 @@ members = [
   "crates/p2pc-cli",
   "crates/p2pc-shim",
   "crates/p2pc-device",
+  "crates/p2pc-device-wasm",
   "crates/p2pc-wsl",
   "scripts/templates-bundle",
 ]
