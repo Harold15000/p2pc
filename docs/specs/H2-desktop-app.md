@@ -1464,7 +1464,9 @@ covers the hub PC's own token.
 - **Hosting.** The official build is deployed to a static host (Cloudflare Pages or Vercel) with the headers of §9.5.
   The same build runs from any static web server (a sample nginx config ships in `deploy/web/`). The host serves files
   only: no functions, no API, no database, no analytics.
-- **Stack.** TypeScript, a small UI framework chosen in T2-20 (Svelte or Preact), bundled. No CDN, no remote fonts, no
+- **Stack.** TypeScript and Preact (MIT, about 4 KB at runtime), bundled with Vite. The router is a small in-house
+  hash router, with no router dependency. *Decision of 04-12-2026:* Preact over Svelte for its smaller runtime and
+  because it needs no compiler plugin. No CDN, no remote fonts, no
   third-party script. `npm ci --ignore-scripts` with a lockfile; dependency licenses checked like `deny.toml`.
 - **Shared with the desktop app** (D3): the same components and pages; the desktop build swaps the WASM transport for
   Tauri commands into the native `p2pc-device`.
