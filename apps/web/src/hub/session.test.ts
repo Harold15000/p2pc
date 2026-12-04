@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { DeviceStore } from "../storage/keystore";
 import { FakeHub } from "../testing/fake-hub";
+import { type AssistedJoin, DeviceError, JoinError } from "../transport/types";
 import { HubSession, SessionBlocked, type SessionEnv, serverOf } from "./session";
 
 const BUILD = { webVersion: "0.2.0", minHubVersion: "0.2.0" };
@@ -196,5 +197,76 @@ describe("serverOf", () => {
     expect(serverOf({ kind: "offline", reason: "timeout" })).toBeNull();
     expect(serverOf({ kind: "not_paired" })).toBeNull();
     expect(serverOf(null)).toBeNull();
+  });
+});
+
+describe("HubSession.join (the phone's side of an invite, §5.4)", () => {
+  const INVITE = "p2pc_inv_made_up"; // gitleaks:allow
+
+  /** A hub whose joins the test decides. */
+  class JoiningHub extends FakeHub {
+    readonly joins: string[] = [];
+    failJoinWith: Error | null = null;
+
+    override async join(_device: string, invite: string): Promise<AssistedJoin> {
+      this.joins.push(invite);
+      if (this.failJoinWith !== null) throw this.failJoinWith;
+      const step = async (): Promise<void> => {};
+      return {
+        id: "jr_1",
+        hubPhrase: ["abandon", "ability", "able", "about", "above", "absent"],
+        reveal: step,
+        approved: step,
+        deliver: step,
+        withdraw: step,
+        close: () => {},
+      };
+    }
+  }
+
+  let joining: JoiningHub;
+
+  beforeEach(() => {
+    joining = new JoiningHub();
+    hub = joining;
+    env = { ...env, transport: joining };
+  });
+
+  it("starts a join on the device connection once the hub is one this build may talk to", async () => {
+    const s = await session();
+    const join = await s.join(INVITE);
+    expect(join.id).toBe("jr_1");
+    expect(joining.joins).toEqual([INVITE]);
+    expect(s.state.kind).toBe("online");
+  });
+
+  it("starts no join with a hub that is too old, or that wants a newer web app (§14.3)", async () => {
+    joining.version = "0.1.0";
+    const old = await session();
+    await expect(old.join(INVITE)).rejects.toBeInstanceOf(SessionBlocked);
+    joining.version = "0.2.0";
+    joining.minWebVersion = "0.3.0";
+    await expect(old.join(INVITE)).rejects.toBeInstanceOf(SessionBlocked);
+    expect(joining.joins).toEqual([]);
+  });
+
+  it("stays online when the hub refuses the join request: a refusal is an answer", async () => {
+    const s = await session();
+    joining.failJoinWith = new DeviceError("api", 429, "too_many_join_requests");
+    await expect(s.join(INVITE)).rejects.toBe(joining.failJoinWith);
+    expect(s.state.kind).toBe("online");
+    joining.failJoinWith = new JoinError("invalid_input", { field: "invite" });
+    await expect(s.join(INVITE)).rejects.toBe(joining.failJoinWith);
+    expect(s.state.kind).toBe("online");
+  });
+
+  it("is offline when the join request did not reach the hub, and not paired when the hub says so", async () => {
+    const s = await session();
+    joining.failJoinWith = new DeviceError("timeout");
+    await expect(s.join(INVITE)).rejects.toBe(joining.failJoinWith);
+    expect(s.state).toEqual({ kind: "offline", reason: "timeout" });
+    joining.failJoinWith = new DeviceError("not_paired");
+    await expect(s.join(INVITE)).rejects.toBe(joining.failJoinWith);
+    expect(s.state).toEqual({ kind: "not_paired" });
   });
 });

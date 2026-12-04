@@ -6,6 +6,7 @@
 
 import { base32Encode } from "../pairing/base32";
 import {
+  type AssistedJoin,
   type ConnectionStatus,
   type DeviceConnection,
   DeviceError,
@@ -142,6 +143,14 @@ export class FakeHub implements DeviceTransport {
     return problem(404, "not_found");
   }
 
+  /**
+   * Starts a phone-assisted join for a live device (§5.4). This hub knows no new PC: a test that has one overrides
+   * this (src/invite/testing.ts).
+   */
+  async join(_device: string, _invite: string): Promise<AssistedJoin> {
+    throw new DeviceError("other");
+  }
+
   /** `GET /v1/server` as the hub sends it (snake case). */
   serverInfoJson(): unknown {
     return {
@@ -229,5 +238,10 @@ class FakeConnection implements DeviceConnection {
   async close(): Promise<void> {
     this.#info = null;
     this.#set("closed");
+  }
+
+  async join(invite: string): Promise<AssistedJoin> {
+    await this.connect();
+    return this.#hub.join(this.#device, invite);
   }
 }

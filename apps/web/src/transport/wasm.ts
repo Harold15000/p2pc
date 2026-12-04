@@ -2,10 +2,12 @@
 //
 // The browser's DeviceTransport: p2pc-device compiled to WebAssembly (crates/p2pc-device-wasm). The binding passes
 // bytes as Uint8Array, and everything else as JSON text: the hub's answers in snake case, and failures as
-// `{"code": "...", "field"?, "status"?, "api_code"?}`. This module turns both into the transport's types, and checks
-// every value it reads, since a module from another build could answer anything.
+// `{"code": "...", "field"?, "status"?, "api_code"?}`, or for a phone-assisted join as
+// `{"code": "...", "field"?, "state"?, "reason"?, "hub"?: <a failure>}`. This module turns both into the transport's
+// types, and checks every value it reads, since a module from another build could answer anything.
 
 import {
+  type AssistedJoin,
   type ConnectionStatus,
   type DeviceConnection,
   DeviceError,
@@ -14,6 +16,10 @@ import {
   type HttpRequest,
   type HttpResponse,
   type HubAddress,
+  type InviteRefusal,
+  JoinError,
+  type JoinFailure,
+  type JoinRequestState,
   PairError,
   type PairFailure,
   type PairRequest,
@@ -42,6 +48,20 @@ export interface WasmConnection {
   relay(): string | undefined;
   status(): string;
   statusChanged(current: string): Promise<string>;
+  close(): void;
+  /** Starts a phone-assisted join with the invite `p2pc_inv_…` (§5.4 step 3). */
+  join(invite: string): Promise<WasmJoin>;
+}
+
+/** The binding's `Join`: a phone-assisted join, from its join request on. */
+export interface WasmJoin {
+  id(): string;
+  /** The six words of the hub phrase. */
+  hubPhrase(): string[];
+  reveal(): Promise<void>;
+  approved(): Promise<void>;
+  deliver(): Promise<void>;
+  withdraw(): Promise<void>;
   close(): void;
 }
 
@@ -170,6 +190,32 @@ const DEVICE_FAILURES: ReadonlySet<string> = new Set<DeviceFailure>([
 
 const STATUSES: ReadonlySet<string> = new Set<ConnectionStatus>(["disconnected", "connected", "not_paired", "closed"]);
 
+const JOIN_FAILURES: ReadonlySet<string> = new Set<JoinFailure>([
+  "invalid_input",
+  "request",
+  "refused",
+  "unreachable",
+  "protocol",
+  "closed",
+]);
+
+const JOIN_STATES: ReadonlySet<string> = new Set<JoinRequestState>([
+  "awaiting_reveal",
+  "pending",
+  "approved",
+  "rejected",
+  "expired",
+  "delivered",
+]);
+
+const INVITE_REFUSALS: ReadonlySet<string> = new Set<InviteRefusal>([
+  "invalid_code",
+  "expired",
+  "already_open",
+  "hub_mismatch",
+  "unknown",
+]);
+
 /** The binding's failure, or `null` when `reason` is not one (a broken module, a bug). */
 function failureOf(reason: unknown): Record<string, unknown> | null {
   try {
@@ -190,15 +236,66 @@ function pairErrorOf(reason: unknown): PairError {
   return new PairError(code as PairFailure, code === "invalid_input" ? field : undefined);
 }
 
-function deviceErrorOf(reason: unknown): DeviceError {
-  if (reason instanceof Malformed) return new DeviceError("protocol");
-  const failure = failureOf(reason);
+/** The DeviceError of a failure the binding sent; one that is not the binding's is `other`. */
+function deviceErrorFrom(failure: Record<string, unknown> | null): DeviceError {
   const code = failure?.code;
   if (typeof code !== "string" || !DEVICE_FAILURES.has(code)) return new DeviceError("other");
   if (code !== "api") return new DeviceError(code as DeviceFailure);
   const status = typeof failure?.status === "number" ? failure.status : undefined;
   const apiCode = typeof failure?.api_code === "string" ? failure.api_code : undefined;
   return new DeviceError("api", status, apiCode);
+}
+
+function deviceErrorOf(reason: unknown): DeviceError {
+  if (reason instanceof Malformed) return new DeviceError("protocol");
+  return deviceErrorFrom(failureOf(reason));
+}
+
+/**
+ * Why a step of a join failed. A call of the hub that failed (`hub`) is the DeviceError that a request would give,
+ * and so is anything that is not the binding's failure; the rest is a JoinError.
+ */
+function joinErrorOf(reason: unknown): JoinError | DeviceError {
+  if (reason instanceof Malformed) return new DeviceError("protocol");
+  const failure = failureOf(reason);
+  const code = failure?.code;
+  if (code === "hub") {
+    const hub = failure?.hub;
+    return deviceErrorFrom(typeof hub === "object" && hub !== null ? (hub as Record<string, unknown>) : null);
+  }
+  if (typeof code !== "string" || !JOIN_FAILURES.has(code)) return new DeviceError("other");
+  switch (code as JoinFailure) {
+    case "invalid_input":
+      return new JoinError("invalid_input", { field: typeof failure?.field === "string" ? failure.field : undefined });
+    case "request": {
+      const state = failure?.state;
+      if (typeof state !== "string" || !JOIN_STATES.has(state)) return new DeviceError("other");
+      return new JoinError("request", { state: state as JoinRequestState });
+    }
+    case "refused": {
+      const reason = failure?.reason;
+      const known = typeof reason === "string" && INVITE_REFUSALS.has(reason);
+      return new JoinError("refused", { reason: known ? (reason as InviteRefusal) : "unknown" });
+    }
+    default:
+      return new JoinError(code as JoinFailure);
+  }
+}
+
+/** Runs a step of a join, turning whatever it throws into a JoinError or a DeviceError. */
+async function joining<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw error instanceof JoinError || error instanceof DeviceError ? error : joinErrorOf(error);
+  }
+}
+
+/** A check phrase as the binding gives it (§5.4 step 7): six words of the fixed list, which is lowercase letters. */
+function phraseOf(value: unknown): string[] {
+  const words = strings(value);
+  if (words.length !== 6 || !words.every((word) => /^[a-z]{1,16}$/.test(word))) throw new Malformed();
+  return words;
 }
 
 /** Runs `call`, turning whatever it throws into a DeviceError. */
@@ -270,6 +367,45 @@ class WasmPortStream implements PortStream {
   }
 }
 
+class WasmAssistedJoin implements AssistedJoin {
+  readonly id: string;
+  readonly hubPhrase: readonly string[];
+  readonly #inner: WasmJoin;
+
+  constructor(inner: WasmJoin) {
+    this.#inner = inner;
+    this.id = string(inner.id());
+    this.hubPhrase = phraseOf(inner.hubPhrase());
+  }
+
+  /** Runs one step. Whatever the binding resolves with stays here: a step gives nothing. */
+  #step(step: () => Promise<unknown>): Promise<void> {
+    return joining(async () => {
+      await step();
+    });
+  }
+
+  reveal(): Promise<void> {
+    return this.#step(() => this.#inner.reveal());
+  }
+
+  approved(): Promise<void> {
+    return this.#step(() => this.#inner.approved());
+  }
+
+  deliver(): Promise<void> {
+    return this.#step(() => this.#inner.deliver());
+  }
+
+  withdraw(): Promise<void> {
+    return this.#step(() => this.#inner.withdraw());
+  }
+
+  close(): void {
+    this.#inner.close();
+  }
+}
+
 class WasmDeviceConnection implements DeviceConnection {
   readonly #inner: WasmConnection;
 
@@ -315,6 +451,10 @@ class WasmDeviceConnection implements DeviceConnection {
 
   async close(): Promise<void> {
     this.#inner.close();
+  }
+
+  join(invite: string): Promise<AssistedJoin> {
+    return joining(async () => new WasmAssistedJoin(await this.#inner.join(invite)));
   }
 }
 

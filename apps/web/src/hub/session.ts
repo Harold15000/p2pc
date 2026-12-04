@@ -8,6 +8,7 @@
 import { relaysAllowed } from "../pairing/relays";
 import type { DeviceRecord, DeviceStore } from "../storage/keystore";
 import {
+  type AssistedJoin,
   type DeviceConnection,
   DeviceError,
   type DeviceFailure,
@@ -193,6 +194,22 @@ export class HubSession {
       return await this.#connection.openPort(jobId, port, waitReady);
     } catch (error) {
       this.#failed(error);
+      throw error;
+    }
+  }
+
+  /**
+   * Starts the phone-assisted join of a PC with its invite (§5.4 step 3), under the same rule as `request`. The steps
+   * that follow run on the join itself.
+   */
+  async join(invite: string): Promise<AssistedJoin> {
+    const state = await this.refresh();
+    if (state.kind !== "online") throw new SessionBlocked(state.kind);
+    try {
+      return await this.#connection.join(invite);
+    } catch (error) {
+      // A refusal of the hub (`api`) is an answer, and an invite that is not one never left: the hub is still there.
+      if (error instanceof DeviceError && error.code !== "api") this.#failed(error);
       throw error;
     }
   }
