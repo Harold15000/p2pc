@@ -11,9 +11,11 @@ use hyper::{HeaderMap, Method, Request};
 use iroh::{RelayMode, RelayUrl};
 use p2pc_device::HubAddr;
 use p2pc_device::device::{DeviceError, Status};
+use p2pc_device::invite::JoinError;
 use p2pc_device::pair::{PairError, Paired};
-use p2pc_proto::api::{Scope, ServerInfo};
+use p2pc_proto::api::{JoinRequestState, Scope, ServerInfo};
 use p2pc_proto::ids::AccountId;
+use p2pc_proto::invite::{CheckPhrase, Invite, InviteErrorCode};
 use p2pc_proto::pair::{EndpointKey, PairErrorCode, PairingTicket};
 use serde::Serialize;
 use url::Url;
@@ -108,6 +110,98 @@ fn api_code(code: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     String::from(if is_code { code } else { "other" })
+}
+
+/// Why a step of a phone-assisted join failed (§5.4), as the web app reads it (`joinFailureOf` in `wasm.ts`). It says
+/// which side failed: `hub` is a call of the hub, with the failure of that call, and the other codes are the new PC's
+/// or the join's own. Like [`JoinError`], it never carries the invite's code, a nonce or the join token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct JoinFailure {
+    code: &'static str,
+    /// For `invalid_input`: which input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'static str>,
+    /// For `request`: the state of the join request on the hub, from which it cannot go on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<JoinRequestState>,
+    /// For `refused`: the new PC's reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<InviteErrorCode>,
+    /// For `hub`: why the call failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hub: Option<Failure>,
+}
+
+impl JoinFailure {
+    pub(crate) const fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            field: None,
+            state: None,
+            reason: None,
+            hub: None,
+        }
+    }
+
+    /// `invalid_input` of `field`.
+    pub(crate) const fn invalid_input(field: &'static str) -> Self {
+        Self {
+            code: "invalid_input",
+            field: Some(field),
+            state: None,
+            reason: None,
+            hub: None,
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        // Words and a number only, so it cannot fail; if it ever did, the web app would read an unknown failure.
+        serde_json::to_string(self).unwrap_or_else(|_| String::from(r#"{"code":"other"}"#))
+    }
+}
+
+impl From<&JoinError> for JoinFailure {
+    fn from(error: &JoinError) -> Self {
+        match error {
+            JoinError::InvalidInput { field, .. } => Self::invalid_input(field),
+            JoinError::Hub(error) => Self {
+                hub: Some(Failure::from(error)),
+                ..Self::new("hub")
+            },
+            JoinError::Request(state) => Self {
+                state: Some(*state),
+                ..Self::new("request")
+            },
+            JoinError::Refused(reason) => Self {
+                reason: Some(*reason),
+                ..Self::new("refused")
+            },
+            // p2pc-device asks the new PC again after both, within its limit; the last attempt may end on either.
+            JoinError::Timeout | JoinError::Unreachable(_) => Self::new("unreachable"),
+            JoinError::Protocol(_) => Self::new("protocol"),
+            _ => Self::new("other"),
+        }
+    }
+}
+
+/// How a step of a join ended, for the web app. `None` is a step that the closing of the join cut short.
+pub(crate) fn join_step(ended: Option<Result<(), JoinError>>) -> Result<(), JoinFailure> {
+    match ended {
+        Some(result) => result.map_err(|error| JoinFailure::from(&error)),
+        None => Err(JoinFailure::new("closed")),
+    }
+}
+
+/// The invite of a new PC's QR code (§5.4 step 2), without the link around it. The text is wiped: it holds the
+/// invite's code, a secret until the new PC has used it.
+pub(crate) fn decode_invite(text: String) -> Result<Invite, JoinFailure> {
+    let text = Zeroizing::new(text);
+    Invite::decode(&text).map_err(|_| JoinFailure::invalid_input("invite"))
+}
+
+/// The six words of a check phrase, as the web app shows them.
+pub(crate) fn phrase_words(phrase: &CheckPhrase) -> Vec<String> {
+    phrase.words().iter().map(|&word| word.to_owned()).collect()
 }
 
 /// [`Paired`] as the web app reads it (`pairedOf` in `wasm.ts`).
@@ -270,9 +364,10 @@ mod tests {
     use hyper::body::Body;
     use hyper::header::HeaderValue;
     use iroh::RelayUrl;
-    use p2pc_proto::api::Scope;
+    use p2pc_proto::api::{JoinRequestState, Scope};
     use p2pc_proto::auth::ServerAddress;
     use p2pc_proto::ids::AccountId;
+    use p2pc_proto::invite::{InviteCode, InviteErrorCode, ListenerCommitment};
     use p2pc_proto::pair::{EndpointKey, PairErrorCode};
     use serde_json::{Value, json};
     use time::OffsetDateTime;
@@ -467,6 +562,160 @@ mod tests {
         assert_eq!(
             decode_ticket("p2pc_pair_broken".to_owned()).map(|_| ()),
             Err(Failure::invalid_input("ticket"))
+        );
+    }
+
+    /// The invite that `apps/web/src/invite/invite.test.ts` decodes too, so that the two decoders agree on the format.
+    /// Its NodeIds are public test vectors of Ed25519, and its code and commitment are fixed bytes.
+    const INVITE: &str = "p2pc_inv_pmrhmir2gewce3bchirdgyrwmezdoytdmnswentbgqzginrsmezwcodegazgcntggbsdomzwguztemjvg43tczdfgi2dgyjwgnqwgmbuhbqtcodcgu4wiyjshercyitbei5cezbxgvqtsobqge4deyrrgbqwen3egu2geztfmqzwgojwgqydom3bgbswkmjxgjtdgzdbme3demzsgvqwmmbsgfqtmodgg4ydonjrgfqselbcoirduwzcnb2hi4dthixs64tfnrqxsltfpbqw24dmmuxgg33nf4rf2lbcmmrduitbgrshc33cpfugcndeofxwe6lime2gi4lpmj4wqyjueiwce3jchirdaojqheydsmbzga4taojqheydsmbzga4taojqheydsmbzga4taojqheydsmbzga4taojqheydsmbzga4taojqheydsmbzga4taojqhercyitfei5dcojqgaydambqgayh2"; // gitleaks:allow
+    const LISTENER: &str = "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"; // gitleaks:allow
+    const AGENT: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"; // gitleaks:allow
+
+    fn invite() -> Invite {
+        Invite {
+            listener: EndpointKey::from_str(LISTENER).unwrap(),
+            agent: EndpointKey::from_str(AGENT).unwrap(),
+            relays: vec![Url::parse(RELAY).unwrap()],
+            code: InviteCode::from_bytes([7; 16]),
+            commitment: ListenerCommitment::from_bytes([9; 32]),
+            expires_at: OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_invite_is_decoded_and_a_broken_one_is_invalid_input() {
+        assert_eq!(invite().encode().unwrap(), INVITE, "the vector the web app shares");
+        assert_eq!(decode_invite(INVITE.to_owned()), Ok(invite()));
+        let refused = Err(JoinFailure::invalid_input("invite"));
+        for broken in [
+            String::new(),
+            "p2pc_inv_broken".to_owned(),
+            // The QR's link is the web app's to take apart: the binding takes the invite itself.
+            format!("https://app.example.com/invite#{INVITE}"),
+            INVITE.to_uppercase(),
+            INVITE.replacen("p2pc_inv_", "p2pc_pair_", 1),
+            format!("{INVITE} "),
+        ] {
+            assert_eq!(decode_invite(broken.clone()).map(|_| ()), refused, "{broken}");
+        }
+    }
+
+    #[test]
+    fn join_failures_say_which_side_failed_and_never_what_was_sent() {
+        let cases = [
+            (
+                JoinError::InvalidInput {
+                    field: "invite",
+                    reason: "not a valid invite",
+                },
+                json!({"code": "invalid_input", "field": "invite"}),
+            ),
+            (
+                JoinError::Hub(DeviceError::Api {
+                    status: 422,
+                    code: "invalid_join_request".into(),
+                    detail: Some("words of the hub".into()),
+                }),
+                json!({"code": "hub", "hub": {"code": "api", "status": 422, "api_code": "invalid_join_request"}}),
+            ),
+            (
+                JoinError::Hub(DeviceError::Api {
+                    status: 409,
+                    code: "<b>join_request_closed</b>".into(),
+                    detail: None,
+                }),
+                json!({"code": "hub", "hub": {"code": "api", "status": 409, "api_code": "other"}}),
+            ),
+            (
+                JoinError::Hub(DeviceError::NotPaired),
+                json!({"code": "hub", "hub": {"code": "not_paired"}}),
+            ),
+            (
+                JoinError::Hub(DeviceError::Unreachable("lost".into())),
+                json!({"code": "hub", "hub": {"code": "unreachable"}}),
+            ),
+            (
+                JoinError::Hub(DeviceError::Protocol("the hub's nonce is not 32 bytes".into())),
+                json!({"code": "hub", "hub": {"code": "protocol"}}),
+            ),
+            (
+                JoinError::Request(JoinRequestState::Rejected),
+                json!({"code": "request", "state": "rejected"}),
+            ),
+            (
+                JoinError::Refused(InviteErrorCode::AlreadyOpen),
+                json!({"code": "refused", "reason": "already_open"}),
+            ),
+            // p2pc-device asks the new PC again after both, within its limit; the last attempt may end on either.
+            (JoinError::Timeout, json!({"code": "unreachable"})),
+            (
+                JoinError::Unreachable("the relay is down".into()),
+                json!({"code": "unreachable"}),
+            ),
+            (
+                JoinError::Protocol("not an answer to InviteOpen"),
+                json!({"code": "protocol"}),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(parsed(&JoinFailure::from(&error).to_json()), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn the_state_of_a_join_request_and_the_new_pcs_reason_cross_in_the_specs_words() {
+        let states = [
+            (JoinRequestState::AwaitingReveal, "awaiting_reveal"),
+            (JoinRequestState::Pending, "pending"),
+            (JoinRequestState::Approved, "approved"),
+            (JoinRequestState::Rejected, "rejected"),
+            (JoinRequestState::Expired, "expired"),
+            (JoinRequestState::Delivered, "delivered"),
+        ];
+        for (state, name) in states {
+            assert_eq!(
+                parsed(&JoinFailure::from(&JoinError::Request(state)).to_json()),
+                json!({"code": "request", "state": name})
+            );
+        }
+        let reasons = [
+            (InviteErrorCode::InvalidCode, "invalid_code"),
+            (InviteErrorCode::Expired, "expired"),
+            (InviteErrorCode::AlreadyOpen, "already_open"),
+            (InviteErrorCode::HubMismatch, "hub_mismatch"),
+            // A reason of a newer app: the web app words it as a refusal it does not know.
+            (InviteErrorCode::Unknown, "unknown"),
+        ];
+        for (reason, name) in reasons {
+            assert_eq!(
+                parsed(&JoinFailure::from(&JoinError::Refused(reason)).to_json()),
+                json!({"code": "refused", "reason": name})
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_that_the_closing_of_the_join_cut_short_is_closed() {
+        assert_eq!(join_step(Some(Ok(()))), Ok(()));
+        assert_eq!(
+            join_step(Some(Err(JoinError::Request(JoinRequestState::Expired)))),
+            Err(JoinFailure::from(&JoinError::Request(JoinRequestState::Expired)))
+        );
+        let closed = join_step(None).unwrap_err();
+        assert_eq!(parsed(&closed.to_json()), json!({"code": "closed"}));
+    }
+
+    #[test]
+    fn the_hub_phrase_crosses_as_its_six_words() {
+        let hub = EndpointKey::from_str(HUB).unwrap();
+        let words = phrase_words(&invite().hub_phrase(&hub));
+        assert_eq!(words.len(), 6);
+        assert_eq!(words.join(" "), invite().hub_phrase(&hub).to_string());
+        assert!(
+            words
+                .iter()
+                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())),
+            "{words:?}"
         );
     }
 

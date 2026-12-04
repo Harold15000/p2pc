@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The exports that `apps/web/src/transport/wasm.ts` calls (its `WasmExports`): `pair`, and the classes
-//! `Connection`, `HttpResponse` and `ServicePort`. Each call that waits returns a `Promise`; a rejection is a
-//! [`Failure`] as JSON. The class names avoid the browser's own (`Response`, `Request`), which the glue uses.
+//! `Connection`, `HttpResponse`, `ServicePort` and `Join`. Each call that waits returns a `Promise`; a rejection is a
+//! [`Failure`] as JSON, or a [`JoinFailure`] for a phone-assisted join. The class names avoid the browser's own
+//! (`Response`, `Request`), which the glue uses.
 
 use std::fmt;
 use std::rc::Rc;
@@ -15,10 +16,11 @@ use js_sys::{Promise, Uint8Array};
 use n0_future::time::timeout;
 use p2pc_device::SystemClock;
 use p2pc_device::device::{DeviceClient, DeviceError, DeviceOptions, PortStream, Response, ResponseBody};
+use p2pc_device::invite::{AssistedJoin, JoinError, JoinOptions, JoinParams};
 use p2pc_device::pair::{PairOptions, PairParams, pair as pair_with_hub};
 use p2pc_proto::ids::JobId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 use url::Url;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
@@ -26,8 +28,8 @@ use zeroize::Zeroizing;
 
 use crate::closing::unless_closed;
 use crate::convert::{
-    Failure, decode_ticket, header_list, http_request, hub_addr, hub_json, key_bytes, paired_json, relay_mode,
-    server_info_json, status_name, status_of,
+    Failure, JoinFailure, decode_invite, decode_ticket, header_list, http_request, hub_addr, hub_json, join_step,
+    key_bytes, paired_json, phrase_words, relay_mode, server_info_json, status_name, status_of,
 };
 
 /// How long closing an endpoint may take; iroh waits about 3 s at most for its peers, and a drop ends it too.
@@ -42,6 +44,17 @@ fn rejection(failure: &Failure) -> JsValue {
 
 fn device_rejection(error: &DeviceError) -> JsValue {
     rejection(&Failure::from(error))
+}
+
+fn join_rejection(failure: &JoinFailure) -> JsValue {
+    JsValue::from_str(&failure.to_json())
+}
+
+/// How a step of a join ended, as its `Promise` settles. `None` is a step that the closing of the join cut short.
+fn join_settled(ended: Option<Result<(), JoinError>>) -> Result<JsValue, JsValue> {
+    join_step(ended)
+        .map(|()| JsValue::UNDEFINED)
+        .map_err(|failure| join_rejection(&failure))
 }
 
 /// Binds the device's endpoint: its key, and exactly the hub's relays.
@@ -158,6 +171,20 @@ impl Connection {
                 .await
                 .map_err(|error| device_rejection(&error))?;
             Ok(ServicePort::new(stream).into())
+        })
+    }
+
+    /// Relays the invite of a new PC's QR code to the hub as a join request (§5.4 step 3), and resolves with a
+    /// `Join`. `invite` is the invite itself (`p2pc_inv_…`), without the link around it. Nothing is sent to the new
+    /// PC yet. A rejection is a `JoinFailure` as JSON, as for every step of the join.
+    pub fn join(&self, invite: String) -> Promise {
+        let client = self.client.clone();
+        future_to_promise(async move {
+            let invite = decode_invite(invite).map_err(|failure| join_rejection(&failure))?;
+            let join = AssistedJoin::request(&client, JoinParams::new(invite), JoinOptions::default())
+                .await
+                .map_err(|error| join_rejection(&JoinFailure::from(&error)))?;
+            Ok(Join::new(join).into())
         })
     }
 
@@ -400,5 +427,101 @@ impl ServicePort {
         if let Ok(mut writer) = self.writer.try_lock() {
             *writer = None;
         }
+    }
+}
+
+/// A phone-assisted join of one PC (§5.4), from its join request on (`AssistedJoin`). The listener nonce and the join
+/// token stay in here: the web app never holds them, and no failure carries them.
+#[wasm_bindgen]
+pub struct Join {
+    id: String,
+    hub_phrase: Vec<String>,
+    /// `reveal` and `deliver` change the join, so each has it to itself; `approved` and `withdraw` only read it, so
+    /// a request can be withdrawn while its approval is waited for.
+    join: Rc<RwLock<AssistedJoin>>,
+    closed: watch::Sender<bool>,
+}
+
+impl fmt::Debug for Join {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Join")
+            .field("id", &self.id)
+            .field("closed", &*self.closed.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Join {
+    fn new(join: AssistedJoin) -> Self {
+        Self {
+            id: join.id().to_string(),
+            hub_phrase: phrase_words(&join.hub_phrase()),
+            join: Rc::new(RwLock::new(join)),
+            closed: watch::Sender::new(false),
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl Join {
+    /// The id of the join request on the hub.
+    pub fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    /// The hub phrase (§5.4 step 7): the six words that the new PC shows too.
+    #[wasm_bindgen(js_name = hubPhrase)]
+    pub fn hub_phrase(&self) -> Vec<String> {
+        self.hub_phrase.clone()
+    }
+
+    /// Exchanges the nonces (§5.4 step 4): opens the invite on the new PC and gives the hub the nonce that the PC
+    /// reveals. The request is then `pending` on the hub. It can be called again after a failure.
+    pub fn reveal(&self) -> Promise {
+        let join = Rc::clone(&self.join);
+        let closed = self.closed.subscribe();
+        future_to_promise(async move {
+            let step = async { join.write().await.reveal().await };
+            join_settled(unless_closed(&closed, step).await)
+        })
+    }
+
+    /// Resolves once the hub PC approved the request (§5.4 steps 5 and 6). It waits for as long as the request can
+    /// still be approved, 15 minutes at most; `close` ends the wait.
+    pub fn approved(&self) -> Promise {
+        let join = Rc::clone(&self.join);
+        let closed = self.closed.subscribe();
+        future_to_promise(async move {
+            let step = async { join.read().await.approved().await };
+            join_settled(unless_closed(&closed, step).await)
+        })
+    }
+
+    /// Fetches the join token of the approved request and hands it to the new PC (§5.4 step 6). It can be called
+    /// again after a failure: the token the hub gave once is kept in here until the PC has taken it.
+    pub fn deliver(&self) -> Promise {
+        let join = Rc::clone(&self.join);
+        let closed = self.closed.subscribe();
+        future_to_promise(async move {
+            let step = async { join.write().await.deliver().await };
+            join_settled(unless_closed(&closed, step).await)
+        })
+    }
+
+    /// Withdraws the join request on the hub (§7.3), so that it no longer counts as one of the device's open
+    /// requests. It works on a closed join too, and that is its use: `close` first ends a `reveal` or a `deliver`
+    /// that is under way, which this would otherwise wait for.
+    pub fn withdraw(&self) -> Promise {
+        let join = Rc::clone(&self.join);
+        future_to_promise(async move {
+            let result = join.read().await.withdraw().await;
+            join_settled(Some(result))
+        })
+    }
+
+    /// Closes the join: every step that waits ends with `closed`, and so does a later one. The request stays on the
+    /// hub until it is withdrawn or expires.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
     }
 }
