@@ -7,8 +7,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# The native test client, `p2pc-device-test-client`: a test device for the revocation check of H2 §16 (AC-H2-7).
+# Native only (it binds sockets and reads its standard input), and never part of an app.
+test-client = ["dep:p2pc-net", "tokio/macros", "tokio/rt", "tokio/time"]
+
+[[bin]]
+name = "p2pc-device-test-client"
+path = "src/bin/test_client.rs"
+required-features = ["test-client"]
+
 # Every dependency must build for `wasm32-unknown-unknown` too (the web app, H2 §9.1): no tokio networking, no
-# filesystem. `scripts/check-device-builds.sh` builds both targets.
+# filesystem. `scripts/check-device-builds.sh` builds both targets. The one exception is behind `test-client`.
 [dependencies]
 bytes.workspace = true
 http-body-util.workspace = true
@@ -19,6 +30,8 @@ iroh.workspace = true
 # Timers and task spawning that work natively (tokio) and in a browser: the abstraction iroh itself uses, already in
 # the lock file through it. MIT OR Apache-2.0.
 n0-future = "0.3.2"
+# The §10 endpoint plumbing (address selection, bind), for the test client only. Apache-2.0.
+p2pc-net = { version = "0.1.0", path = "../p2pc-net", optional = true }
 p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
 serde.workspace = true
 serde_json.workspace = true
@@ -34,7 +47,10 @@ zeroize.workspace = true
 # The fake hub of the integration tests serves HTTP/1.1 on its streams.
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+# The test client, built for the tests that run it as a child process (`tests/test_client.rs`).
+p2pc-device = { version = "0.1.0", path = ".", features = ["test-client"] }
+# `process`: those child processes.
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
 
 [lints]
 workspace = true

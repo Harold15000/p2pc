@@ -39,11 +39,11 @@ use p2pc_device::device::{DeviceClient, DeviceOptions};
 use p2pc_device::{DeviceKey, HubAddr};
 use p2pc_proto::api::{
     CreateJoinRequest, JoinRequestCreated, JoinRequestInfo, JoinRequestState, JoinRequestToken, Principal, Problem,
-    ServerInfo,
+    Scope, ServerInfo,
 };
 use p2pc_proto::auth::{JoinToken, ServerAddress};
 use p2pc_proto::device::{CLOSE_NOT_PAIRED, NOT_PAIRED};
-use p2pc_proto::ids::{DeviceId, JoinRequestId};
+use p2pc_proto::ids::{AccountId, DeviceId, JoinRequestId};
 use p2pc_proto::invite::{HubNonce, INVITE_TTL, ListenerCommitment, ListenerNonce};
 use p2pc_proto::pair::{EndpointKey, PAIR_MAX_FRAME_LEN, PairRequest, PairResponse, PairingTicket};
 use p2pc_proto::protocol::{read_frame_with_limit, write_frame};
@@ -119,6 +119,9 @@ pub fn not_a_key() -> EndpointKey {
 /// What the fake hub does with one `p2pc/pair/1` connection.
 #[derive(Debug, Clone)]
 pub enum PairStep {
+    /// Reads the `Pair`, makes the NodeId that sent it a live device and answers `Paired`, as the hub does with a
+    /// valid ticket.
+    Accept,
     /// Reads the `Pair` and answers with this message, then closes, as the hub does.
     Answer(PairResponse),
     /// Closes the connection at once with no detail, as a hub over its connection limits does.
@@ -266,7 +269,8 @@ impl JoinRecord {
 struct Shared {
     pair_script: Mutex<VecDeque<PairStep>>,
     pair_seen: Mutex<Vec<SeenPair>>,
-    pair_connections: AtomicUsize,
+    /// How many `p2pc/pair/1` connections were accepted: what a test waits on.
+    pair_connections: watch::Sender<usize>,
     /// The NodeIds that are live devices.
     paired: Mutex<HashSet<EndpointKey>>,
     /// The device connections that passed the check.
@@ -370,7 +374,16 @@ impl FakeHub {
 
     /// How many `p2pc/pair/1` connections were accepted.
     pub fn pair_connections(&self) -> usize {
-        self.shared.pair_connections.load(Ordering::SeqCst)
+        *self.shared.pair_connections.borrow()
+    }
+
+    /// Waits until at least `n` `p2pc/pair/1` connections were accepted.
+    pub async fn pair_connected(&self, n: usize) {
+        let mut connections = self.shared.pair_connections.subscribe();
+        connections
+            .wait_for(|count| *count >= n)
+            .await
+            .expect("the hub is running");
     }
 
     /// Stops the hub and closes its endpoint: from then on nothing answers on its addresses.
@@ -812,7 +825,7 @@ impl Body for ChannelBody {
 const FINAL_MESSAGE_GRACE: Duration = Duration::from_secs(2);
 
 async fn serve_pair(conn: Connection, shared: &Shared) {
-    shared.pair_connections.fetch_add(1, Ordering::SeqCst);
+    shared.pair_connections.send_modify(|count| *count += 1);
     let step = shared.next_pair_step();
     if matches!(step, PairStep::CloseNoDetail) {
         conn.close(0u32.into(), b"");
@@ -830,6 +843,19 @@ async fn serve_pair(conn: Connection, shared: &Shared) {
         request,
     });
     match step {
+        PairStep::Accept => {
+            let device = EndpointKey::from_bytes(*conn.remote_id().as_bytes());
+            shared.paired.lock().expect("lock").insert(device);
+            let response = PairResponse::Paired {
+                device_id: DeviceId::generate().to_string(),
+                hub_name: "Test cloud".to_string(),
+                account_id: AccountId::generate(),
+                scopes: vec![Scope::NodesInvite],
+                server_version: "0.2.0".to_string(),
+                api_version: 2,
+            };
+            let _ = write_frame(&mut send, &response).await;
+        }
         PairStep::Answer(response) => {
             let _ = write_frame(&mut send, &response).await;
         }

@@ -2571,6 +2571,8 @@ dependencies = [
  "hyper-util",
  "iroh",
  "n0-future",
+ "p2pc-device",
+ "p2pc-net",
  "p2pc-proto",
  "serde",
  "serde_json",
