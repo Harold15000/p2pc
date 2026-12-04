@@ -7,7 +7,7 @@
 
 import type { HubAddress } from "../transport/types";
 import { RECORD_KEY, STORE_DEVICE, deleteDb, requestResult, transactionDone } from "./db";
-import { type CryptoEnv, type Sealed, Vault } from "./vault";
+import { type CryptoEnv, type Sealed, Vault, VaultError } from "./vault";
 
 const KEY_PURPOSE = "device-key/1";
 const DEVICE_KEY_LEN = 32;
@@ -45,7 +45,7 @@ export type Loaded =
   | {
       kind: "device";
       record: DeviceRecord;
-      /** The device key. It throws a `VaultError` if it no longer decrypts. Overwrite the bytes after use. */
+      /** The device key. It throws a `VaultError` if it no longer decrypts or is not a key. Overwrite the bytes after use. */
       deviceKey(): Promise<Uint8Array<ArrayBuffer>>;
     };
 
@@ -104,7 +104,10 @@ export class DeviceStore {
       record: publicPart(stored),
       deviceKey: async () => {
         const key = await vault.unseal(KEY_PURPOSE, stored.sealedKey);
-        if (key.length !== DEVICE_KEY_LEN) throw new Error("the stored device key has the wrong length");
+        if (key.length !== DEVICE_KEY_LEN) {
+          key.fill(0);
+          throw new VaultError("the stored device key has the wrong length");
+        }
         return key;
       },
     };

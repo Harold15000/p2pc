@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { DB_NAME, RECORD_KEY, STORE_DEVICE } from "./db";
 import { DeviceStore, type PairedFields } from "./keystore";
-import { Vault } from "./vault";
+import { Vault, VaultError } from "./vault";
 
 const HUB = { nodeId: "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6", relays: ["https://relay.example.com/"] };
 
@@ -160,6 +160,19 @@ describe("DeviceStore (H2 §9.3)", () => {
     const loaded = await store.load();
     if (loaded.kind !== "device") throw new Error(loaded.kind);
     await expect(loaded.deviceKey()).rejects.toThrow("cannot be decrypted");
+  });
+
+  it("treats a stored key of the wrong length as unreadable too", async () => {
+    const idb = new IDBFactory();
+    const store = await open(idb);
+    await store.savePending(key(), HUB, { label: "l", platform: "p" });
+    const vault = await Vault.open({ indexedDB: idb, crypto: globalThis.crypto });
+    const short = await vault.seal("device-key/1", new Uint8Array(16));
+    vault.close();
+    await rewriteRecord(idb, (record) => ({ ...(record as object), sealedKey: short }));
+    const loaded = await store.load();
+    if (loaded.kind !== "device") throw new Error(loaded.kind);
+    await expect(loaded.deviceKey()).rejects.toThrow(VaultError);
   });
 
   it("forgets everything on wipe, wrapping key included", async () => {
