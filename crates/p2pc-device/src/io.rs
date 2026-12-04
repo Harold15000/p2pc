@@ -92,8 +92,8 @@ impl StallLimit {
 
 /// One bidirectional stream of a `p2pc/device/1` connection.
 pub(crate) struct StreamIo {
-    send: SendStream,
-    recv: RecvStream,
+    pub(crate) send: SendStream,
+    pub(crate) recv: RecvStream,
     fault: Arc<FaultSlot>,
     limit: Arc<StallLimit>,
     /// When a byte last moved.
@@ -128,6 +128,13 @@ impl StreamIo {
             finished: false,
             _permit: permit,
         }
+    }
+
+    /// Closes the sending side in order: the hub reads the end of the stream.
+    pub(crate) fn finish(&mut self) {
+        self.finished = true;
+        // A stream that the hub already stopped has nothing left to close.
+        let _ = self.send.finish();
     }
 
     /// Called when the stream has nothing to give or can take nothing: whether it has been still for too long. If
@@ -224,10 +231,7 @@ impl Write for StreamIo {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.finished = true;
-        // A stream that the hub already stopped has nothing left to close.
-        let _ = this.send.finish();
+        self.get_mut().finish();
         Poll::Ready(Ok(()))
     }
 }

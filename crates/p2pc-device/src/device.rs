@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
-use hyper::body::Body;
-use hyper::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue};
-use hyper::{Request, Uri, Version};
+use hyper::body::{Body, Incoming};
+use hyper::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue, UPGRADE};
+use hyper::{Method, Request, StatusCode, Uri, Version};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr};
 use n0_future::task::{AbortOnDropHandle, spawn};
@@ -33,12 +33,14 @@ use n0_future::time::{Instant, timeout};
 use p2pc_proto::PROTOCOL_ALPN_DEVICE;
 use p2pc_proto::api::ServerInfo;
 use p2pc_proto::device::{CLOSE_NOT_PAIRED, DEFAULT_STREAMS_PER_DEVICE};
+use p2pc_proto::ids::JobId;
 use p2pc_proto::pair::EndpointKey;
 use tokio::sync::{Semaphore, watch};
 
 use crate::backoff::retry_delay;
 use crate::hub::HubAddr;
 use crate::io::{Fault, FaultSlot, StallLimit, StreamIo};
+pub use crate::port::PortStream;
 use crate::response::Exchange;
 pub use crate::response::{Response, ResponseBody};
 
@@ -71,6 +73,9 @@ pub const DEVICE_RECONNECT_MAX: Duration = Duration::from_secs(10);
 /// QUIC reset code of a stream that the hub refuses because it is over its stream budget (§6.3). The connection
 /// stays.
 pub const STREAM_REFUSED: u64 = 1;
+
+/// The protocol that the stream of a port request switches to (§7.4).
+pub const PORT_UPGRADE_PROTOCOL: &str = "p2pc-port/1";
 
 /// The most that `GET /v1/server` may answer.
 const SERVER_INFO_LIMIT: usize = 64 * 1024;
@@ -168,6 +173,9 @@ pub enum DeviceError {
         status: u16,
         /// The `code` of the hub's error body. Empty when the body is not in the hub's error format.
         code: String,
+        /// The `detail` of the hub's error body, for a person to read: with `502 node_unreachable`, the agent's
+        /// reason (§7.4).
+        detail: Option<String>,
     },
     /// The answer is over the caller's limit.
     #[error("the hub's answer is over {limit} bytes")]
@@ -402,6 +410,38 @@ impl DeviceClient {
         result
     }
 
+    /// Opens a connection to `port` of the service `job` (§7.4).
+    ///
+    /// The stream is raw bytes both ways to the port inside the service's container. For a template service and a
+    /// device that is not `admin`, the hub instead reads one HTTP/1.1 request from it, forwards that request only if
+    /// the template allows its route, and relays the answer until the service closes.
+    ///
+    /// `wait_ready` asks the hub to wait up to 30 s for a service that is still starting, instead of answering
+    /// `409 service_not_ready`. A refusal is [`DeviceError::Api`] with the hub's status and code: `404`,
+    /// `409 service_not_running`, `409 service_not_ready`, `422 port_not_exposed`, `429 too_many_connections`,
+    /// `502 node_unreachable` or, for a template service, `403 route_not_allowed`. An answer that is neither a
+    /// refusal nor the switch of protocols is never a stream.
+    ///
+    /// An open port is one of the device's streams (§6.3) and is under none of the time limits of a request: the
+    /// hub closes a port after `port_idle_s` (600 s by default) with no byte in either direction.
+    pub async fn open_port(&self, job: &JobId, port: u16, wait_ready: bool) -> Result<PortStream, DeviceError> {
+        let wait = if wait_ready { "?wait_ready=true" } else { "" };
+        let uri = Uri::try_from(format!("/v1/jobs/{job}/ports/{port}/connect{wait}"))
+            .map_err(|_| DeviceError::InvalidRequest("the job id does not make a path"))?;
+        let mut request = Request::new(Empty::<Bytes>::new());
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = uri;
+        let headers = request.headers_mut();
+        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static(PORT_UPGRADE_PROTOCOL));
+        let link = self.live().await?;
+        let result = switch_to_port(&link, request, &self.inner.options).await;
+        if matches!(result, Err(DeviceError::NotPaired)) {
+            self.inner.set_status(Status::NotPaired);
+        }
+        result
+    }
+
     /// Closes the client: its connection ends, what waits on it fails, and nothing dials again. It is final.
     pub fn close(&self) {
         let (live, attempt) = {
@@ -559,13 +599,66 @@ fn check_request<B>(request: &Request<B>) -> Result<(), DeviceError> {
     Ok(())
 }
 
+/// Asks the hub to switch the stream of `request` to a port connection (§7.4).
+async fn switch_to_port(
+    link: &Link,
+    request: Request<Empty<Bytes>>,
+    options: &DeviceOptions,
+) -> Result<PortStream, DeviceError> {
+    let (response, exchange) = send(&link.conn, &link.streams, request, options, Mode::Upgrade).await?;
+    let status = response.status();
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        // A refusal is in the hub's error format.
+        Response::new(response, exchange).error_for_status().await?;
+        return Err(DeviceError::Protocol(format!(
+            "the hub answered {status} to the request for a port"
+        )));
+    }
+    let upgraded = hyper::upgrade::on(response)
+        .await
+        .map_err(|error| stream_failure(&exchange.conn, &exchange.fault, &error))?;
+    match upgraded.downcast::<StreamIo>() {
+        Ok(parts) => Ok(PortStream::new(parts.io, parts.read_buf)),
+        // hyper hands over the stream that it was given.
+        Err(_) => Err(DeviceError::Protocol(
+            "the stream of the port is not the stream of its request".to_string(),
+        )),
+    }
+}
+
+/// What the stream of an exchange is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// One request and its response. The stream is then closed in order.
+    Request,
+    /// A request that asks the hub to switch protocols: on `101` the stream is handed over open.
+    Upgrade,
+}
+
 /// One exchange on a stream of its own.
 async fn exchange<B>(
     conn: &Connection,
     streams: &Arc<Semaphore>,
-    mut request: Request<B>,
+    request: Request<B>,
     options: &DeviceOptions,
 ) -> Result<Response, DeviceError>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (response, exchange) = send(conn, streams, request, options, Mode::Request).await?;
+    Ok(Response::new(response, exchange))
+}
+
+/// Sends `request` on a stream of its own, and gives the hub's answer once its headers are in.
+async fn send<B>(
+    conn: &Connection,
+    streams: &Arc<Semaphore>,
+    mut request: Request<B>,
+    options: &DeviceOptions,
+    mode: Mode,
+) -> Result<(hyper::Response<Incoming>, Exchange), DeviceError>
 where
     B: Body + Send + 'static,
     B::Data: Send,
@@ -574,8 +667,10 @@ where
     *request.version_mut() = Version::HTTP_11;
     let headers = request.headers_mut();
     headers.insert(HOST, HeaderValue::from_static(DEVICE_HOST));
-    // One exchange per stream: the hub ends the stream when the response is out.
-    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    if mode == Mode::Request {
+        // One exchange per stream: the hub ends the stream when the response is out.
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    }
     let permit = match timeout(options.stream_timeout, Arc::clone(streams).acquire_owned()).await {
         Ok(Ok(permit)) => permit,
         // Only a closed client closes its streams.
@@ -603,30 +698,28 @@ where
         .handshake(io)
         .await
         .map_err(|error| stream_failure(conn, &fault, &error))?;
-    let driver = AbortOnDropHandle::new(spawn(async move {
-        // A failure reaches the request through its own future: this task only moves the bytes.
-        let _ = connection.await;
-    }));
+    // A failure reaches the request through its own future: the task only moves the bytes.
+    let driver = AbortOnDropHandle::new(match mode {
+        Mode::Request => spawn(async move {
+            let _ = connection.await;
+        }),
+        Mode::Upgrade => spawn(async move {
+            let _ = connection.with_upgrades().await;
+        }),
+    });
     let response = sender
         .send_request(request)
         .await
         .map_err(|error| stream_failure(conn, &fault, &error))?;
-    // From here on the reader of the body sets the pace.
+    // From here on the reader of the body, or of the port, sets the pace.
     limit.lift();
-    let (parts, incoming) = response.into_parts();
-    Ok(Response {
-        status: parts.status,
-        headers: parts.headers,
-        body: ResponseBody {
-            incoming,
-            exchange: Exchange {
-                conn: conn.clone(),
-                fault,
-                idle: options.body_idle_timeout,
-                _driver: driver,
-            },
-        },
-    })
+    let exchange = Exchange {
+        conn: conn.clone(),
+        fault,
+        idle: options.body_idle_timeout,
+        _driver: driver,
+    };
+    Ok((response, exchange))
 }
 
 /// Why an exchange failed: its own request body if that failed, else the end of its connection if it ended, else
@@ -667,7 +760,7 @@ fn status_after(reason: &ConnectionError) -> Status {
 }
 
 /// Why a connection ended, as the error of a request.
-fn connection_failure(reason: &ConnectionError) -> DeviceError {
+pub(crate) fn connection_failure(reason: &ConnectionError) -> DeviceError {
     match reason {
         reason if is_not_paired(reason) => DeviceError::NotPaired,
         // Only closing the client ends its connection from this side.

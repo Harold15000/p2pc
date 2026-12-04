@@ -16,7 +16,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{ChannelBody, FakeHub, Recorded, Reply, bounded, device_endpoint, test_relay};
+use common::{ChannelBody, FakeHub, Recorded, Reply, bounded, device_endpoint, paired_client, test_relay};
 use http_body_util::{Empty, Full};
 use hyper::body::{Body, Frame};
 use iroh::endpoint::ConnectionError;
@@ -36,14 +36,6 @@ fn get(path: &str) -> hyper::Request<Empty<Bytes>> {
 /// The fake hub's answer to `GET /v1/jobs`: an empty list.
 fn no_jobs(request: &Recorded) -> Option<Reply> {
     (request.route() == "GET /v1/jobs").then(|| Reply::json(200, &serde_json::json!({"items": []})))
-}
-
-/// A device that the hub knows, and its client.
-async fn paired_client(hub: &FakeHub, options: DeviceOptions) -> (DeviceKey, DeviceClient) {
-    let key = DeviceKey::generate();
-    hub.pair_device(key.node_id());
-    let client = DeviceClient::new(device_endpoint(&key).await, hub.hub_addr(), options);
-    (key, client)
 }
 
 #[tokio::test]
@@ -385,7 +377,8 @@ async fn a_hub_that_cannot_answer_the_server_info_fails_the_connection() {
         error,
         DeviceError::Api {
             status: 503,
-            code: "unavailable".to_string()
+            code: "unavailable".to_string(),
+            detail: None,
         }
     );
     assert_eq!(client.status(), Status::Disconnected);

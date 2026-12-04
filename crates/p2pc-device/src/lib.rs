@@ -14,6 +14,7 @@ mod clock;
 mod hub;
 mod io;
 mod key;
+mod port;
 mod response;
 
 pub use clock::{Clock, SystemClock};

@@ -32,6 +32,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use iroh::endpoint::{Connection, ConnectionError, PortmapperConfig, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
+use p2pc_device::device::{DeviceClient, DeviceOptions};
 use p2pc_device::{DeviceKey, HubAddr};
 use p2pc_proto::api::{Problem, ServerInfo};
 use p2pc_proto::auth::ServerAddress;
@@ -83,6 +84,14 @@ pub async fn loopback_endpoint(secret: SecretKey, alpns: Vec<Vec<u8>>) -> Endpoi
 /// The loopback endpoint of a test device with `key`. It serves no ALPN: a device only dials.
 pub async fn device_endpoint(key: &DeviceKey) -> Endpoint {
     loopback_endpoint(SecretKey::from_bytes(&key.expose_bytes()), Vec::new()).await
+}
+
+/// A device that the fake hub knows, and its client.
+pub async fn paired_client(hub: &FakeHub, options: DeviceOptions) -> (DeviceKey, DeviceClient) {
+    let key = DeviceKey::generate();
+    hub.pair_device(key.node_id());
+    let client = DeviceClient::new(device_endpoint(&key).await, hub.hub_addr(), options);
+    (key, client)
 }
 
 /// The NodeId of `endpoint` as the protocol type.
@@ -219,6 +228,8 @@ struct Shared {
     requests: Mutex<Vec<Recorded>>,
     /// The relay list that `GET /v1/server` reports.
     relays: Mutex<Vec<Url>>,
+    /// What the service behind the next device stream says first, if that stream is to be a port that speaks first.
+    greeting: Mutex<Option<Vec<u8>>>,
 }
 
 impl Shared {
@@ -367,6 +378,13 @@ impl FakeHub {
         self.requests().into_iter().filter(|r| r.route() == route).collect()
     }
 
+    /// Makes the next device stream a port whose service speaks first: the hub answers the request on it with `101`
+    /// and `greeting` in one write, as a hub does when the service's first bytes are already there, and then every
+    /// byte the device sends comes back.
+    pub fn next_stream_is_a_port_that_greets(&self, greeting: &[u8]) {
+        *self.shared.greeting.lock().expect("lock") = Some(greeting.to_vec());
+    }
+
     /// How many `p2pc/device/1` connections completed their handshake, whatever the hub then did with them.
     pub fn device_connections(&self) -> usize {
         self.shared.device_connections.load(Ordering::SeqCst)
@@ -438,6 +456,10 @@ async fn serve_device(conn: Connection, shared: Arc<Shared>, hub: EndpointKey) {
 
 /// One stream: an HTTP/1.1 connection that the device may half-close, as the hub's.
 async fn serve_stream(send: SendStream, recv: RecvStream, shared: Arc<Shared>, device: EndpointKey, hub: EndpointKey) {
+    let greeting = shared.greeting.lock().expect("lock").take();
+    if let Some(greeting) = greeting {
+        return serve_greeting_port(send, recv, &greeting).await;
+    }
     let io = TokioIo::new(tokio::io::join(recv, send));
     let service = hyper::service::service_fn(move |request| {
         let shared = Arc::clone(&shared);
@@ -448,6 +470,31 @@ async fn serve_stream(send: SendStream, recv: RecvStream, shared: Arc<Shared>, d
         .serve_connection(io, service)
         .with_upgrades()
         .await;
+}
+
+/// A port whose service speaks first, served without an HTTP library so that the `101` and the service's first
+/// bytes leave in one write and reach the device together.
+async fn serve_greeting_port(mut send: SendStream, mut recv: RecvStream, greeting: &[u8]) {
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match recv.read(&mut buffer).await {
+            Ok(Some(n)) if head.len() + n <= 16 * 1024 => head.extend_from_slice(&buffer[..n]),
+            _ => return,
+        }
+    }
+    let mut answer =
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: p2pc-port/1\r\n\r\n".to_vec();
+    answer.extend_from_slice(greeting);
+    if send.write_all(&answer).await.is_err() {
+        return;
+    }
+    while let Ok(Some(n)) = recv.read(&mut buffer).await {
+        if send.write_all(&buffer[..n]).await.is_err() {
+            return;
+        }
+    }
+    let _ = send.finish();
 }
 
 type ReplyBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;

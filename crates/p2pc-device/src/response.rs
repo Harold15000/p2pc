@@ -31,6 +31,16 @@ pub struct Response {
 }
 
 impl Response {
+    /// The response of an exchange, once its headers are in.
+    pub(crate) fn new(response: hyper::Response<Incoming>, exchange: Exchange) -> Self {
+        let (parts, incoming) = response.into_parts();
+        Self {
+            status: parts.status,
+            headers: parts.headers,
+            body: ResponseBody { incoming, exchange },
+        }
+    }
+
     /// The status code.
     #[must_use]
     pub fn status(&self) -> StatusCode {
@@ -54,20 +64,20 @@ impl Response {
         self.body.collect(limit).await
     }
 
-    /// Turns an answer that is not a success (`2xx`) into [`DeviceError::Api`], with the `code` of the hub's error
-    /// body (`application/problem+json`).
+    /// Turns an answer that is not a success (`2xx`) into [`DeviceError::Api`], with the `code` and the `detail` of
+    /// the hub's error body (`application/problem+json`).
     pub async fn error_for_status(self) -> Result<Self, DeviceError> {
         if self.status.is_success() {
             return Ok(self);
         }
         let status = self.status.as_u16();
         // The body only explains the status: if it cannot be read, the status alone stands.
-        let code = self
+        let (code, detail) = self
             .json::<Problem>(PROBLEM_LIMIT)
             .await
-            .map(|problem| problem.code)
+            .map(|problem| (problem.code, problem.detail))
             .unwrap_or_default();
-        Err(DeviceError::Api { status, code })
+        Err(DeviceError::Api { status, code, detail })
     }
 
     /// The whole body, at most `limit` bytes, parsed as JSON.
