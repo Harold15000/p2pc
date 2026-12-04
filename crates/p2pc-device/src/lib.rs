@@ -7,6 +7,7 @@
 //! `open_port` (§7.4). No tokio networking and no filesystem.
 
 pub mod device;
+pub mod invite;
 pub mod pair;
 
 mod ask;

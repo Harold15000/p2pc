@@ -4,7 +4,8 @@
 //!
 //! It is an iroh endpoint on loopback with relays disabled, so no test touches the network or a relay. It speaks just
 //! enough of `p2pc/pair/1` (H2 §5.3) and of `p2pc/device/1` (§6.3) to exercise the device side, and each test scripts
-//! what it answers. It never depends on the server crate.
+//! what it answers. It also keeps join requests as the hub's routes of §7.3 do. It never depends on the server
+//! crate.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,6 +16,8 @@
     dead_code,
     reason = "each integration test file compiles this module on its own and uses a different part of it"
 )]
+
+pub mod listener;
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
@@ -34,15 +37,20 @@ use iroh::endpoint::{Connection, ConnectionError, PortmapperConfig, RecvStream, 
 use iroh::{Endpoint, RelayMode, SecretKey};
 use p2pc_device::device::{DeviceClient, DeviceOptions};
 use p2pc_device::{DeviceKey, HubAddr};
-use p2pc_proto::api::{Problem, ServerInfo};
-use p2pc_proto::auth::ServerAddress;
+use p2pc_proto::api::{
+    CreateJoinRequest, JoinRequestCreated, JoinRequestInfo, JoinRequestState, JoinRequestToken, Principal, Problem,
+    ServerInfo,
+};
+use p2pc_proto::auth::{JoinToken, ServerAddress};
 use p2pc_proto::device::{CLOSE_NOT_PAIRED, NOT_PAIRED};
+use p2pc_proto::ids::{DeviceId, JoinRequestId};
+use p2pc_proto::invite::{HubNonce, INVITE_TTL, ListenerCommitment, ListenerNonce};
 use p2pc_proto::pair::{EndpointKey, PAIR_MAX_FRAME_LEN, PairRequest, PairResponse, PairingTicket};
 use p2pc_proto::protocol::{read_frame_with_limit, write_frame};
 use p2pc_proto::{PROTOCOL_ALPN_DEVICE, PROTOCOL_ALPN_PAIR};
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 /// QUIC close code of a connection the hub closes with no detail (H1's "closed by the server").
@@ -97,6 +105,15 @@ pub async fn paired_client(hub: &FakeHub, options: DeviceOptions) -> (DeviceKey,
 /// The NodeId of `endpoint` as the protocol type.
 pub fn node_id(endpoint: &Endpoint) -> EndpointKey {
     EndpointKey::from_bytes(*endpoint.id().as_bytes())
+}
+
+/// 32 bytes that are not the encoding of a curve point, and so no NodeId: about half of all byte strings are not.
+pub fn not_a_key() -> EndpointKey {
+    let bytes = (0u8..=255)
+        .map(|byte| [byte; 32])
+        .find(|bytes| iroh::PublicKey::from_bytes(bytes).is_err())
+        .expect("some repeated byte is not a curve point");
+    EndpointKey::from_bytes(bytes)
 }
 
 /// What the fake hub does with one `p2pc/pair/1` connection.
@@ -206,9 +223,44 @@ impl Reply {
     }
 }
 
-/// Decides the answer to a request. `None` leaves it to the fake hub's own routes: `GET /v1/server`, and `404`
-/// for everything else.
+/// Decides the answer to a request. `None` leaves it to the fake hub's own routes: `GET /v1/server`, the join
+/// requests, and `404` for everything else.
 type Handler = dyn Fn(&Recorded) -> Option<Reply> + Send + Sync;
+
+/// A join request as the fake hub keeps it (§5.4 steps 3 to 6).
+#[derive(Debug, Clone)]
+pub struct JoinRecord {
+    /// Its ID.
+    pub id: JoinRequestId,
+    /// The NodeId of the device that opened it.
+    pub requested_by: EndpointKey,
+    /// What that device sent.
+    pub request: CreateJoinRequest,
+    /// The nonce the hub drew for it.
+    pub hub_nonce: HubNonce,
+    /// Its state.
+    pub state: JoinRequestState,
+    /// The join token the hub minted for it, once it is delivered.
+    pub join_token: Option<JoinToken>,
+    device: DeviceId,
+    created_at: OffsetDateTime,
+}
+
+impl JoinRecord {
+    /// The request as `GET /v1/nodes/join-requests/{id}` shows it.
+    fn info(&self) -> JoinRequestInfo {
+        JoinRequestInfo {
+            id: self.id,
+            requested_by: Principal::Device(self.device),
+            listener_node_id: self.request.listener_node_id.clone(),
+            iroh_node_id: self.request.iroh_node_id.clone(),
+            approval_phrase: None,
+            state: self.state,
+            created_at: self.created_at,
+            expires_at: self.created_at + INVITE_TTL,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Shared {
@@ -226,10 +278,19 @@ struct Shared {
     refuse_streams: AtomicUsize,
     handler: Mutex<Option<Arc<Handler>>>,
     requests: Mutex<Vec<Recorded>>,
+    /// How many requests were received: what a test waits on.
+    received: watch::Sender<usize>,
+    /// How many of the next requests the hub handles and then never answers.
+    lose_answers: AtomicUsize,
     /// The relay list that `GET /v1/server` reports.
     relays: Mutex<Vec<Url>>,
+    /// The name that `GET /v1/server` reports.
+    hub_name: Mutex<Option<String>>,
     /// What the service behind the next device stream says first, if that stream is to be a port that speaks first.
     greeting: Mutex<Option<Vec<u8>>>,
+    join_requests: Mutex<Vec<JoinRecord>>,
+    /// The join token the hub hands out instead of one of its own, if a test set one.
+    forced_token: Mutex<Option<JoinToken>>,
 }
 
 impl Shared {
@@ -267,6 +328,7 @@ impl FakeHub {
         .await;
         let shared = Arc::new(Shared::default());
         *shared.relays.lock().expect("lock") = vec![test_relay()];
+        *shared.hub_name.lock().expect("lock") = Some("Test cloud".to_string());
         let accept = tokio::spawn(accept_loop(endpoint.clone(), Arc::clone(&shared)));
         Self {
             endpoint,
@@ -376,6 +438,52 @@ impl FakeHub {
     /// The requests received so far for `route`, for example `GET /v1/server`.
     pub fn requests_to(&self, route: &str) -> Vec<Recorded> {
         self.requests().into_iter().filter(|r| r.route() == route).collect()
+    }
+
+    /// Waits until at least `n` requests for `route` were received.
+    pub async fn received(&self, route: &str, n: usize) {
+        let mut received = self.shared.received.subscribe();
+        while self.requests_to(route).len() < n {
+            received.changed().await.expect("the hub is running");
+        }
+    }
+
+    /// Makes the hub handle the next `n` requests and never answer them: answers that are lost on their way.
+    pub fn lose_answers(&self, n: usize) {
+        self.shared.lose_answers.store(n, Ordering::SeqCst);
+    }
+
+    /// The name that `GET /v1/server` reports from now on. `None` is a hub that was never named.
+    pub fn set_hub_name(&self, name: Option<&str>) {
+        *self.shared.hub_name.lock().expect("lock") = name.map(str::to_string);
+    }
+
+    /// Every join request opened so far, oldest first.
+    pub fn join_requests(&self) -> Vec<JoinRecord> {
+        self.shared.join_requests.lock().expect("lock").clone()
+    }
+
+    /// The join request `id`.
+    pub fn join_request(&self, id: JoinRequestId) -> JoinRecord {
+        self.join_requests()
+            .into_iter()
+            .find(|record| record.id == id)
+            .expect("a join request with that ID")
+    }
+
+    /// Puts the join request `id` in `state`, as an approval or a rejection on the hub PC, or the expiry sweep, does.
+    pub fn set_join_request_state(&self, id: JoinRequestId, state: JoinRequestState) {
+        let mut requests = self.shared.join_requests.lock().expect("lock");
+        let record = requests
+            .iter_mut()
+            .find(|record| record.id == id)
+            .expect("a join request with that ID");
+        record.state = state;
+    }
+
+    /// Makes the hub hand out `token` for the next approved join request instead of one of its own.
+    pub fn hand_out_join_token(&self, token: JoinToken) {
+        *self.shared.forced_token.lock().expect("lock") = Some(token);
     }
 
     /// Makes the next device stream a port whose service speaks first: the hub answers the request on it with `101`
@@ -530,6 +638,7 @@ async fn answer(
         body,
     };
     shared.requests.lock().expect("lock").push(recorded.clone());
+    shared.received.send_modify(|count| *count += 1);
     let handler = shared.handler.lock().expect("lock").clone();
     let mut reply = handler
         .and_then(|handler| handler(&recorded))
@@ -537,6 +646,10 @@ async fn answer(
     if let Reply::Wait(gate) = reply {
         let _ = gate.await;
         reply = own_reply(&recorded, shared, hub);
+    }
+    if take_one(&shared.lose_answers) {
+        // The request did what it does on the hub; its answer never reaches the device.
+        reply = Reply::Hang;
     }
     match reply {
         Reply::Full { status, headers, body } => {
@@ -581,11 +694,103 @@ fn own_reply(recorded: &Recorded, shared: &Shared, hub: EndpointKey) -> Reply {
         let relays = shared.relays.lock().expect("lock").clone();
         let mut info = ServerInfo::new(ServerAddress::new(hub.to_string(), relays), "0.2.0");
         info.api_version = 2;
-        info.hub_name = Some("Test cloud".to_string());
+        info.hub_name = shared.hub_name.lock().expect("lock").clone();
         Reply::json(200, &info)
     } else {
-        Reply::problem(404, "not_found")
+        join_request_reply(recorded, shared, hub).unwrap_or_else(|| Reply::problem(404, "not_found"))
     }
+}
+
+/// The body of `POST /v1/nodes/join-requests/{id}/reveal`, with the nonce as the type that checks its form.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reveal {
+    listener_nonce: ListenerNonce,
+}
+
+/// The join request routes (§7.3), as the hub answers the device that opened the request.
+fn join_request_reply(recorded: &Recorded, shared: &Shared, hub: EndpointKey) -> Option<Reply> {
+    let rest = recorded.path.strip_prefix("/v1/nodes/join-requests")?;
+    let closed = || Reply::problem(409, "join_request_closed");
+    let now = OffsetDateTime::now_utc();
+    let mut requests = shared.join_requests.lock().expect("lock");
+    if rest.is_empty() {
+        if recorded.method != "POST" {
+            return None;
+        }
+        let Ok(request) = serde_json::from_slice::<CreateJoinRequest>(&recorded.body) else {
+            return Some(Reply::problem(422, "invalid_join_request"));
+        };
+        let record = JoinRecord {
+            id: JoinRequestId::generate(),
+            requested_by: recorded.node_id,
+            request,
+            hub_nonce: HubNonce::generate(),
+            state: JoinRequestState::AwaitingReveal,
+            join_token: None,
+            device: DeviceId::generate(),
+            created_at: now,
+        };
+        let created = JoinRequestCreated {
+            id: record.id,
+            expires_at: now + INVITE_TTL,
+            hub_nonce: record.hub_nonce.to_string(),
+        };
+        requests.push(record);
+        return Some(Reply::json(201, &created));
+    }
+    let (id, action) = match rest.strip_prefix('/')?.split_once('/') {
+        Some((id, action)) => (id, Some(action)),
+        None => (rest.strip_prefix('/')?, None),
+    };
+    // Only the device that opened a request sees it.
+    let Some(record) = requests
+        .iter_mut()
+        .find(|record| record.id.to_string() == id && record.requested_by == recorded.node_id)
+    else {
+        return Some(Reply::problem(404, "not_found"));
+    };
+    Some(match (recorded.method.as_str(), action) {
+        ("GET", None) => Reply::json(200, &record.info()),
+        ("DELETE", None) => match record.state {
+            JoinRequestState::AwaitingReveal | JoinRequestState::Pending | JoinRequestState::Rejected => {
+                record.state = JoinRequestState::Rejected;
+                Reply::bytes(204, Vec::new())
+            }
+            _ => closed(),
+        },
+        ("POST", Some("reveal")) => {
+            let Ok(reveal) = serde_json::from_slice::<Reveal>(&recorded.body) else {
+                return Some(Reply::problem(422, "invalid_request"));
+            };
+            let commitment: ListenerCommitment =
+                serde_json::from_value(serde_json::Value::String(record.request.listener_commitment.clone()))
+                    .expect("a commitment the hub accepted");
+            if record.state != JoinRequestState::AwaitingReveal {
+                closed()
+            } else if commitment.verify(&reveal.listener_nonce) {
+                record.state = JoinRequestState::Pending;
+                Reply::json(200, &record.info())
+            } else {
+                record.state = JoinRequestState::Rejected;
+                closed()
+            }
+        }
+        ("POST", Some("token")) => {
+            if record.state != JoinRequestState::Approved {
+                return Some(closed());
+            }
+            let join_token = shared.forced_token.lock().expect("lock").take().unwrap_or_else(|| {
+                let relays = shared.relays.lock().expect("lock").clone();
+                JoinToken::generate(hub.to_string(), relays, INVITE_TTL, now).expect("a valid test token")
+            });
+            record.state = JoinRequestState::Delivered;
+            record.join_token = Some(join_token.clone());
+            let expires_at = join_token.expires_at;
+            Reply::json(200, &JoinRequestToken { join_token, expires_at })
+        }
+        _ => return None,
+    })
 }
 
 /// A body fed by a channel: the fake hub's streamed responses, and a test's slow upload. It ends when the sender is

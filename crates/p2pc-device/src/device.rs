@@ -385,6 +385,11 @@ impl DeviceClient {
         self.inner.state().dial_attempts
     }
 
+    /// The device's endpoint: what it dials an invite listener with (§5.4 step 4).
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.inner.endpoint
+    }
+
     /// Connects, if there is no live connection, and gives the hub's answer to `GET /v1/server` on that connection.
     pub async fn connect(&self) -> Result<ServerInfo, DeviceError> {
         self.live().await.map(|link| ServerInfo::clone(&link.info))

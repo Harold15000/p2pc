@@ -47,14 +47,19 @@ impl HubAddr {
 
     /// The address iroh dials.
     pub(crate) fn endpoint_addr(&self) -> Result<EndpointAddr, InvalidHubKey> {
-        let id = EndpointId::from_bytes(self.node_id.as_bytes()).map_err(|_| InvalidHubKey)?;
-        let mut addr = EndpointAddr::new(id);
-        for relay in &self.relays {
-            addr = addr.with_relay_url(RelayUrl::from(relay.clone()));
-        }
-        for direct in &self.direct_addrs {
-            addr = addr.with_ip_addr(*direct);
-        }
-        Ok(addr)
+        peer_addr(&self.node_id, &self.relays, &self.direct_addrs).ok_or(InvalidHubKey)
     }
+}
+
+/// The address iroh dials for the peer `node_id`, or `None` when that is not a valid Ed25519 public key.
+pub(crate) fn peer_addr(node_id: &EndpointKey, relays: &[Url], direct_addrs: &[SocketAddr]) -> Option<EndpointAddr> {
+    let id = EndpointId::from_bytes(node_id.as_bytes()).ok()?;
+    let mut addr = EndpointAddr::new(id);
+    for relay in relays {
+        addr = addr.with_relay_url(RelayUrl::from(relay.clone()));
+    }
+    for direct in direct_addrs {
+        addr = addr.with_ip_addr(*direct);
+    }
+    Some(addr)
 }
