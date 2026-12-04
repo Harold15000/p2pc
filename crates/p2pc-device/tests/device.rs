@@ -385,6 +385,34 @@ async fn a_hub_that_cannot_answer_the_server_info_fails_the_connection() {
 }
 
 #[tokio::test]
+async fn a_server_info_that_comes_a_byte_at_a_time_fails_the_connection_in_time() {
+    let hub = FakeHub::start().await;
+    // The body never ends, and no wait for its next piece is long: no limit of a single wait ends this answer.
+    hub.on_request(|request| {
+        (request.route() == "GET /v1/server").then(|| {
+            let (pieces, chunks) = mpsc::channel(1);
+            tokio::spawn(async move {
+                // The pace is the scenario itself, not a way to wait for something.
+                while pieces.send(Bytes::from_static(b" ")).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            Reply::Stream { status: 200, chunks }
+        })
+    });
+    let options = DeviceOptions {
+        response_timeout: Duration::from_millis(400),
+        ..DeviceOptions::default()
+    };
+    let (_key, client) = paired_client(&hub, options).await;
+
+    let error = bounded(client.connect()).await.expect_err("the answer never ends");
+
+    assert!(matches!(error, DeviceError::Timeout(_)), "{error:?}");
+    assert_eq!(client.status(), Status::Disconnected);
+}
+
+#[tokio::test]
 async fn an_answer_that_is_not_the_expected_json_is_reported_without_its_content() {
     let hub = FakeHub::start().await;
     hub.on_request(|request| {

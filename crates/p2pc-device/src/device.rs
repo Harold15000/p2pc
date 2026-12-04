@@ -14,8 +14,8 @@
 //!   last error until a wait has passed (250 ms, doubling to 10 s), so that an unreachable hub is not dialled by
 //!   every request and a hub over its limits is not hammered.
 //! - **Limits.** A request waits for the response's headers only while bytes move on its stream; the reader of a
-//!   body waits a bounded time for each piece; a device runs a bounded number of exchanges at once, under the hub's
-//!   own cap.
+//!   body waits a bounded time for each piece; the first request of a connection, which the others wait for, has a
+//!   limit as a whole; a device runs a bounded number of exchanges at once, under the hub's own cap.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -92,7 +92,8 @@ pub struct DeviceOptions {
     /// for the hub to accept it.
     pub stream_timeout: Duration,
     /// How long a request may wait for the response's headers while no byte moves on its stream in either
-    /// direction. An upload that keeps moving is not cut.
+    /// direction. An upload that keeps moving is not cut. It is also the limit of the whole first request of a
+    /// connection (`GET /v1/server`), which every other request waits for.
     pub response_timeout: Duration,
     /// How long the reader of a response body waits for its next piece.
     pub body_idle_timeout: Duration,
@@ -543,7 +544,13 @@ async fn attempt(
         Err(_) => return Err(DeviceError::Timeout("the hub did not answer the dial in time")),
     };
     let streams = Arc::new(Semaphore::new(options.max_streams.min(Semaphore::MAX_PERMITS)));
-    match server_info(&conn, &streams, hub, options).await {
+    // Every request of the client waits for this one, and its answer is small: the whole of it has one limit, so
+    // that an answer that comes a byte at a time, each within the limit of a single wait, cannot hold them all.
+    let info = match timeout(options.response_timeout, server_info(&conn, &streams, hub, options)).await {
+        Ok(info) => info,
+        Err(_) => Err(DeviceError::Timeout("the hub did not answer the first request in time")),
+    };
+    match info {
         Ok(info) => Ok(Link {
             conn,
             streams,
