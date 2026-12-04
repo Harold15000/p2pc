@@ -2564,6 +2564,20 @@ dependencies = [
 [[package]]
 name = "p2pc-device"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "n0-future",
+ "p2pc-proto",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "p2pc-net"
