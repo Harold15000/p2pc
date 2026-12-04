@@ -1,0 +1,31 @@
+{
+  "name": "p2pc-web",
+  "version": "0.1.0",
+  "description": "The P2PC web app: pairing, device key storage and the device connection to the hub (H2 spec §9).",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "node scripts/lint-sinks.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "licenses": "node scripts/check-licenses.mjs"
+  },
+  "dependencies": {
+    "jsqr": "1.4.0",
+    "preact": "11.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "fake-indexeddb": "6.2.9",
+    "happy-dom": "21.0.4",
+    "typescript": "6.0.3",
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
+  }
+}

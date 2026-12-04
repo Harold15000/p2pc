@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Installed by `npm ci --ignore-scripts`, built by `npm run build` and `scripts/build-web.sh`: never committed.
+/node_modules/
+/dist/
+# The WebAssembly module and its JavaScript glue, written by `scripts/build-web.sh` (wasm-bindgen).
+/wasm-pkg/
