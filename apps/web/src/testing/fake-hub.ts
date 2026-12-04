@@ -2,7 +2,8 @@
 //
 // An in-memory hub behind the DeviceTransport interface, for tests: it pairs (with H2 §5.2's idempotent retry from
 // the same key), answers `GET /v1/server`, revokes a device on `DELETE /v1/devices/{id}`, and closes a device that is
-// not live with `not_paired`. A device's "NodeId" here is the hex of its key: this is a fake, not iroh.
+// not live with `not_paired`. A device's "NodeId" here is the hex of its key: this is a fake, not iroh. Tests that
+// need more of the API add routes (`routes`) and a service port opener (`ports`), as fake-cloud.ts does.
 
 import { base32Encode } from "../pairing/base32";
 import {
@@ -32,7 +33,7 @@ export function ticketFor(hub: string, relays: string[], expiresAt = 4_000_000_0
   return `p2pc_pair_${base32Encode(new TextEncoder().encode(JSON.stringify(payload)))}`;
 }
 
-function response(status: number, body: unknown, contentType = "application/json"): HttpResponse {
+export function response(status: number, body: unknown, contentType = "application/json"): HttpResponse {
   const bytes = body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
   let sent = false;
   return {
@@ -52,9 +53,16 @@ function response(status: number, body: unknown, contentType = "application/json
 }
 
 /** An error as the hub answers it: an RFC 9457 problem (p2pc-proto `Problem`), its `code` at the top level. */
-function problem(status: number, code: string): HttpResponse {
-  return response(status, { type: "about:blank", title: code, status, code }, "application/problem+json");
+export function problem(status: number, code: string, detail?: string): HttpResponse {
+  const body = { type: "about:blank", title: code, status, code, ...(detail === undefined ? {} : { detail }) };
+  return response(status, body, "application/problem+json");
 }
+
+/** More of the hub's API, for the tests that need it (fake-cloud.ts): an answer, or `null` to let the next one try. */
+export type FakeRoute = (request: HttpRequest, device: string) => HttpResponse | null;
+
+/** What opens a service port (§7.4) on the fake hub; without one, `openPort` fails with `other`. */
+export type FakePorts = (jobId: string, port: number, waitReady: boolean) => Promise<PortStream>;
 
 interface Device {
   deviceId: string;
@@ -81,6 +89,9 @@ export class FakeHub implements DeviceTransport {
   /** Every request received on a device connection, `GET /v1/server` of each new connection included. */
   readonly requests: Array<HttpRequest & { device: string }> = [];
   readonly devices = new Map<string, Device>();
+  /** Routes asked, in order, before the hub answers `404 not_found`. */
+  readonly routes: FakeRoute[] = [];
+  ports: FakePorts | null = null;
 
   ticket(expiresAt?: number): string {
     return ticketFor(this.nodeId, this.relays, expiresAt);
@@ -138,6 +149,10 @@ export class FakeHub implements DeviceTransport {
       if (this.revokeProblem !== null) return problem(this.revokeProblem.status, this.revokeProblem.code);
       self.revoked = true;
       return response(204, undefined);
+    }
+    for (const route of this.routes) {
+      const answer = route(request, device);
+      if (answer !== null) return answer;
     }
     return problem(404, "not_found");
   }
@@ -205,8 +220,10 @@ class FakeConnection implements DeviceConnection {
     return this.#hub.serve(this.#device, request);
   }
 
-  async openPort(): Promise<PortStream> {
-    throw new DeviceError("other");
+  async openPort(jobId: string, port: number, waitReady: boolean): Promise<PortStream> {
+    await this.connect();
+    if (this.#hub.ports === null) throw new DeviceError("other");
+    return this.#hub.ports(jobId, port, waitReady);
   }
 
   hub(): HubAddress {
