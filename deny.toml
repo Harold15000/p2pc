@@ -1,8 +1,8 @@
 # cargo-deny policy. Protected file: only maintainers change it.
 [graph]
 all-features = true
-# Only the platforms P2PC builds for. iroh-relay's wasm32-only dependencies (ws_stream_wasm, async_io_stream and
-# pharos, all Unlicense) are never compiled for these targets (T05, 05-11).
+# Only the platforms P2PC builds for. wasm32-unknown-unknown is the web app's WebAssembly module
+# (crates/p2pc-device-wasm, T2-31), which ships iroh-relay's wasm32-only dependencies: see [licenses] exceptions.
 targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
@@ -11,6 +11,7 @@ targets = [
   "x86_64-apple-darwin",
   "aarch64-apple-darwin",
   "x86_64-pc-windows-msvc",
+  "wasm32-unknown-unknown",
 ]
 
 [advisories]
@@ -53,6 +54,13 @@ allow = [
   "MPL-2.0",
 ]
 confidence-threshold = 0.9
+# iroh-relay's wasm32-only dependencies, in the web app's module only (T2-31): Unlicense is permissive, and it is
+# accepted for these three crates alone.
+exceptions = [
+  { allow = ["Unlicense"], crate = "async_io_stream" },
+  { allow = ["Unlicense"], crate = "pharos" },
+  { allow = ["Unlicense"], crate = "ws_stream_wasm" },
+]
 
 [licenses.private]
 # Our own crates are `publish = false` and carry their own license (AGPL-3.0-only for p2pc-server).
