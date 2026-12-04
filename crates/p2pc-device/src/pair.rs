@@ -10,17 +10,16 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use iroh::Endpoint;
-use iroh::endpoint::Connection;
-use n0_future::time::{Instant, sleep, timeout};
+use n0_future::time::{Instant, sleep};
 use p2pc_proto::PROTOCOL_ALPN_PAIR;
 use p2pc_proto::api::Scope;
 use p2pc_proto::ids::AccountId;
 use p2pc_proto::pair::{
     MAX_PAIRING_TICKET_TTL, PAIR_DEADLINE, PAIR_MAX_FRAME_LEN, PairErrorCode, PairRequest, PairResponse, PairingTicket,
 };
-use p2pc_proto::protocol::{FrameError, read_frame_with_limit, write_frame};
 use time::OffsetDateTime;
 
+use crate::ask::{AskError, AskLimits, ask};
 use crate::backoff::retry_delay;
 use crate::clock::Clock;
 use crate::hub::HubAddr;
@@ -225,15 +224,12 @@ pub async fn pair_once(endpoint: &Endpoint, params: &PairParams, options: &PairO
             reason: "not a valid pairing ticket",
         });
     };
-    let conn = match timeout(options.connect_timeout, endpoint.connect(addr, PROTOCOL_ALPN_PAIR)).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(e)) => return Err(PairError::Unreachable(e.to_string())),
-        Err(_) => return Err(PairError::Unreachable("the connection attempt timed out".to_string())),
+    let limits = AskLimits {
+        connect_timeout: options.connect_timeout,
+        deadline: options.exchange_deadline,
+        max_frame: PAIR_MAX_FRAME_LEN,
     };
-    let answer = timeout(options.exchange_deadline, exchange(&conn, &request)).await;
-    // One exchange per connection: the hub closes it too.
-    conn.close(0u32.into(), b"");
-    let answer = answer.map_err(|_| PairError::Timeout)??;
+    let answer: PairResponse = ask(endpoint, addr, PROTOCOL_ALPN_PAIR, &request, limits).await?;
     answer
         .validate()
         .map_err(|_| PairError::Protocol("a field of the answer is over its limit"))?;
@@ -259,26 +255,12 @@ pub async fn pair_once(endpoint: &Endpoint, params: &PairParams, options: &PairO
     }
 }
 
-/// Sends `request` on a new stream and reads the one answer.
-async fn exchange(conn: &Connection, request: &PairRequest) -> Result<PairResponse, PairError> {
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| PairError::Unreachable(e.to_string()))?;
-    write_frame(&mut send, request)
-        .await
-        .map_err(|e| PairError::Unreachable(e.to_string()))?;
-    let _ = send.finish();
-    match read_frame_with_limit::<PairResponse, _>(&mut recv, PAIR_MAX_FRAME_LEN).await {
-        Ok(Some(answer)) => Ok(answer),
-        // A hub over its limits closes with no answer (§5.3).
-        Ok(None) => Err(PairError::Unreachable(
-            "the hub closed the stream with no answer".to_string(),
-        )),
-        Err(e @ (FrameError::Io(_) | FrameError::Truncated)) => Err(PairError::Unreachable(e.to_string())),
-        Err(FrameError::TooLarge { .. }) => Err(PairError::Protocol("the answer is over the frame limit")),
-        Err(FrameError::InvalidUtf8 | FrameError::InvalidJson { .. } | FrameError::Encode) => {
-            Err(PairError::Protocol("the answer did not decode"))
+impl From<AskError> for PairError {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Unreachable(reason) => Self::Unreachable(reason),
+            AskError::Timeout => Self::Timeout,
+            AskError::Protocol(what) => Self::Protocol(what),
         }
     }
 }
