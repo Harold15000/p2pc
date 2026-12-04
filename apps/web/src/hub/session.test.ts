@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { IDBFactory } from "fake-indexeddb";
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { DeviceStore } from "../storage/keystore";
+import { FakeHub } from "../testing/fake-hub";
+import { HubSession, SessionBlocked, type SessionEnv } from "./session";
+
+const BUILD = { webVersion: "0.2.0", minHubVersion: "0.2.0" };
+const ALLOWED = ["https://relay.example.com", "https://*.relay.example.net"];
+
+let hub: FakeHub;
+let idb: IDBFactory;
+let store: DeviceStore;
+let env: SessionEnv;
+
+/** Pairs a device with the fake hub and returns a session over it. */
+async function session(): Promise<HubSession> {
+  const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+  await store.savePending(key, { nodeId: hub.nodeId, relays: [...hub.relays] }, { label: "Phone", platform: "Test" });
+  const paired = await hub.pair({ deviceKey: key, ticket: hub.ticket(), label: "Phone", platform: "Test" });
+  await store.markPaired({ ...paired });
+  return HubSession.start(env);
+}
+
+function paths(): string[] {
+  return hub.requests.map((r) => `${r.method} ${r.path}`);
+}
+
+beforeEach(async () => {
+  hub = new FakeHub();
+  idb = new IDBFactory();
+  store = await DeviceStore.open({ indexedDB: idb, crypto: globalThis.crypto, now: () => 1000 });
+  env = { transport: hub, store, build: BUILD, allowedRelays: ALLOWED };
+});
+
+describe("HubSession", () => {
+  it("is online with the hub's answer to GET /v1/server", async () => {
+    const s = await session();
+    const state = await s.refresh();
+    expect(state.kind).toBe("online");
+    if (state.kind !== "online") return;
+    expect(state.server.version).toBe("0.2.0");
+    expect(state.server.hubName).toBe("Home");
+    expect(paths()).toEqual(["GET /v1/server"]);
+  });
+
+  it("sends requests once online", async () => {
+    const s = await session();
+    const response = await s.request({ method: "GET", path: "/v1/jobs" });
+    expect(response.status).toBe(404);
+    expect(paths()).toEqual(["GET /v1/server", "GET /v1/jobs"]);
+  });
+
+  it("sends nothing but GET /v1/server to a hub below the build's min_hub_version (§14.3)", async () => {
+    hub.version = "0.1.0";
+    const s = await session();
+    expect(await s.refresh()).toMatchObject({ kind: "hub_too_old", minHubVersion: "0.2.0" });
+    await expect(s.request({ method: "GET", path: "/v1/jobs" })).rejects.toBeInstanceOf(SessionBlocked);
+    await expect(s.request({ method: "DELETE", path: "/v1/devices/dev_1" })).rejects.toBeInstanceOf(SessionBlocked);
+    expect(paths().every((p) => p === "GET /v1/server")).toBe(true);
+  });
+
+  it("blocks requests when the hub needs a newer web app (§14.3)", async () => {
+    hub.minWebVersion = "0.3.0";
+    const s = await session();
+    expect(await s.refresh()).toMatchObject({ kind: "web_too_old", minWebVersion: "0.3.0" });
+    await expect(s.request({ method: "GET", path: "/v1/jobs" })).rejects.toBeInstanceOf(SessionBlocked);
+  });
+
+  it("stores the hub's new relays when this build allows them (§10.2)", async () => {
+    const s = await session();
+    hub.relays = ["https://eu.relay.example.net/"];
+    await s.refresh();
+    const loaded = await store.load();
+    if (loaded.kind !== "device") throw new Error(loaded.kind);
+    expect(loaded.record.hub.relays).toEqual(["https://eu.relay.example.net/"]);
+    expect(s.state).toMatchObject({ kind: "online", relaysRefused: false });
+  });
+
+  it("keeps the relays it has, and says so, when the hub moves to relays this build does not allow", async () => {
+    const s = await session();
+    hub.relays = ["https://relay.example.com/", "https://relay.elsewhere.example/"];
+    await s.refresh();
+    const loaded = await store.load();
+    if (loaded.kind !== "device") throw new Error(loaded.kind);
+    expect(loaded.record.hub.relays).toEqual(["https://relay.example.com/"]);
+    expect(s.state).toMatchObject({ kind: "online", relaysRefused: true });
+  });
+
+  it("ends for good when the hub says the device is not paired", async () => {
+    const s = await session();
+    for (const device of hub.devices.values()) device.revoked = true;
+    expect(await s.refresh()).toEqual({ kind: "not_paired" });
+    await expect(s.request({ method: "GET", path: "/v1/jobs" })).rejects.toBeInstanceOf(SessionBlocked);
+  });
+
+  it("is offline while the hub cannot be reached, and online again once it can", async () => {
+    const s = await session();
+    hub.reachable = false;
+    expect(await s.refresh()).toEqual({ kind: "offline", reason: "unreachable" });
+    hub.reachable = true;
+    expect((await s.refresh()).kind).toBe("online");
+  });
+
+  it("tells subscribers when the state changes, and only then", async () => {
+    const s = await session();
+    hub.reachable = false;
+    const seen: string[] = [];
+    s.subscribe((state) => seen.push(state.kind));
+    await s.refresh();
+    await s.refresh();
+    hub.reachable = true;
+    await s.refresh();
+    await s.refresh();
+    expect(seen).toEqual(["offline", "online"]);
+  });
+
+  it("knows the device it runs for", async () => {
+    const s = await session();
+    expect(s.device.paired?.deviceId).toBe("dev_1");
+    expect(s.device.label).toBe("Phone");
+  });
+});
+
+describe("HubSession.forget ('Forget this cloud', §9.2)", () => {
+  it("revokes the device on the hub, then wipes the browser's storage", async () => {
+    const s = await session();
+    await s.refresh();
+    expect(await s.forget()).toBe("forgotten");
+    expect(paths()).toContain("DELETE /v1/devices/dev_1");
+    expect([...hub.devices.values()][0]?.revoked).toBe(true);
+    expect((await idb.databases()).map((db) => db.name)).not.toContain("p2pc");
+  });
+
+  it("wipes nothing when the hub cannot be told, so the user can choose", async () => {
+    const s = await session();
+    hub.reachable = false;
+    expect(await s.forget()).toBe("unreachable");
+    expect((await store.load()).kind).toBe("device");
+    await s.forgetLocally();
+    expect((await idb.databases()).map((db) => db.name)).not.toContain("p2pc");
+  });
+
+  it("does not ask a hub that is too old, which gets nothing but GET /v1/server", async () => {
+    hub.version = "0.1.0";
+    const s = await session();
+    await s.refresh();
+    expect(await s.forget()).toBe("blocked");
+    expect(paths().every((p) => p === "GET /v1/server")).toBe(true);
+  });
+
+  it("says when the hub refuses, and wipes nothing", async () => {
+    const s = await session();
+    hub.refuseRevoke = true;
+    expect(await s.forget()).toBe("refused");
+    expect((await store.load()).kind).toBe("device");
+  });
+
+  it("only wipes a device the hub no longer knows", async () => {
+    const s = await session();
+    for (const device of hub.devices.values()) device.revoked = true;
+    await s.refresh();
+    expect(await s.forget()).toBe("forgotten");
+    expect((await idb.databases()).map((db) => db.name)).not.toContain("p2pc");
+  });
+});
