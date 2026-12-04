@@ -41,6 +41,18 @@ export type SessionState =
 
 export type SessionListener = (state: SessionState) => void;
 
+/** The hub's answer to `GET /v1/server` that `state` carries, if any. */
+export function serverOf(state: SessionState | null): ServerInfo | null {
+  switch (state?.kind) {
+    case "online":
+    case "hub_too_old":
+    case "web_too_old":
+      return state.server;
+    default:
+      return null;
+  }
+}
+
 /** A request was not sent: the session is not online. */
 export class SessionBlocked extends Error {
   override name = "SessionBlocked";

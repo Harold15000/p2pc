@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { DeviceStore } from "../storage/keystore";
 import { FakeHub } from "../testing/fake-hub";
-import { HubSession, SessionBlocked, type SessionEnv } from "./session";
+import { HubSession, SessionBlocked, type SessionEnv, serverOf } from "./session";
 
 const BUILD = { webVersion: "0.2.0", minHubVersion: "0.2.0" };
 const ALLOWED = ["https://relay.example.com", "https://*.relay.example.net"];
@@ -164,5 +164,18 @@ describe("HubSession.forget ('Forget this cloud', §9.2)", () => {
     await s.refresh();
     expect(await s.forget()).toBe("forgotten");
     expect((await idb.databases()).map((db) => db.name)).not.toContain("p2pc");
+  });
+});
+
+describe("serverOf", () => {
+  it("is the hub's last answer in every state that has one", () => {
+    const server = new FakeHub().serverInfo();
+    expect(serverOf({ kind: "online", server, relaysRefused: false })).toBe(server);
+    expect(serverOf({ kind: "hub_too_old", server, minHubVersion: "9.0.0" })).toBe(server);
+    expect(serverOf({ kind: "web_too_old", server, minWebVersion: "9.0.0" })).toBe(server);
+    expect(serverOf({ kind: "connecting" })).toBeNull();
+    expect(serverOf({ kind: "offline", reason: "timeout" })).toBeNull();
+    expect(serverOf({ kind: "not_paired" })).toBeNull();
+    expect(serverOf(null)).toBeNull();
   });
 });
