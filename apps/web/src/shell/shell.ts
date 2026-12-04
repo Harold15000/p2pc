@@ -195,10 +195,8 @@ export class Shell {
 
   async forget(): Promise<ForgetOutcome> {
     const session = this.#snapshot.session;
-    if (session === null) {
-      await this.#forgetHere(null, null);
-      return "forgotten";
-    }
+    // No session (it could not start): the hub cannot be told, so the user chooses to forget here only, warned.
+    if (session === null) return "unreachable";
     // Forgetting ends in `not_paired`, which is no news here: the shell stops listening until it knows the outcome.
     this.#unfollow();
     let outcome: ForgetOutcome;

@@ -14,6 +14,8 @@ import type { CameraEnv } from "../pairing/camera";
 import { detectPlatform } from "../pairing/platform";
 import { DeviceStore } from "../storage/keystore";
 import { FakeHub } from "../testing/fake-hub";
+import type { DeviceTransport } from "../transport/types";
+import { FORGET_LOCALLY_WARNING } from "../ui/messages";
 import { App } from "./App";
 import type { Services } from "./context";
 import { collectPages } from "./pages";
@@ -353,6 +355,26 @@ describe("/settings (§9.2)", () => {
     await until(() => text().includes("Yes, forget this cloud"), "the confirmation");
     button("Yes, forget this cloud").click();
     await until(() => text().includes("could not be reached"), "the explanation");
+    button("Forget on this device only").click();
+    await until(() => text().includes("Scan pairing code"), "the pairing page");
+    expect([...hub.devices.values()][0]?.revoked).toBe(false);
+  });
+
+  it("when the hub session could not start, wipes nothing and forgets on this device only if asked", async () => {
+    await pairedBefore();
+    window.history.replaceState(null, "", "/#/settings");
+    const transport: DeviceTransport = {
+      pair: (request) => hub.pair(request),
+      open: () => Promise.reject(new Error("no connection")),
+    };
+    render(h(App, { services: services({ transport: async () => transport }) }), root);
+    await until(() => text().includes("Forget this cloud"), "the button");
+    button("Forget this cloud").click();
+    await until(() => text().includes("Yes, forget this cloud"), "the confirmation");
+    button("Yes, forget this cloud").click();
+    await until(() => text().includes("could not be reached"), "the explanation");
+    expect(text()).toContain(FORGET_LOCALLY_WARNING);
+    expect((await idb.databases()).map((db) => db.name)).toContain("p2pc");
     button("Forget on this device only").click();
     await until(() => text().includes("Scan pairing code"), "the pairing page");
     expect([...hub.devices.values()][0]?.revoked).toBe(false);
