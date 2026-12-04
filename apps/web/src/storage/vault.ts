@@ -32,10 +32,16 @@ function additionalData(purpose: string): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode(`p2pc/${purpose}`);
 }
 
+/** A stored `CryptoKey`, recognised by its shape: the global constructor is not the same in every context. */
+function isCryptoKey(value: unknown): value is CryptoKey {
+  const key = value as Partial<CryptoKey> | null;
+  return typeof key === "object" && key !== null && key.type === "secret" && Array.isArray(key.usages);
+}
+
 /** The stored wrapping key, or a new one stored now. Two tabs that race keep the same one. */
 async function wrappingKey(db: IDBDatabase, crypto: Crypto): Promise<CryptoKey> {
   const existing = await requestResult(db.transaction(STORE_VAULT).objectStore(STORE_VAULT).get(VAULT_KEY));
-  if (existing instanceof CryptoKey) return existing;
+  if (isCryptoKey(existing)) return existing;
   const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
   // One read-write transaction reads and writes, so a key that another tab stored meanwhile wins.
   const tx = db.transaction(STORE_VAULT, "readwrite");
@@ -43,7 +49,7 @@ async function wrappingKey(db: IDBDatabase, crypto: Crypto): Promise<CryptoKey> 
   let chosen: CryptoKey = fresh;
   const read = store.get(VAULT_KEY);
   read.onsuccess = () => {
-    if (read.result instanceof CryptoKey) chosen = read.result;
+    if (isCryptoKey(read.result)) chosen = read.result;
     else store.put(fresh, VAULT_KEY);
   };
   await transactionDone(tx);
