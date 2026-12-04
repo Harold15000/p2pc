@@ -109,4 +109,14 @@ describe("the built web app (H2 §9.5)", () => {
     const touch = /<link rel="apple-touch-icon" href="\/([^"]+)"/.exec(text("index.html"))?.[1] ?? "<none>";
     expect(pngSize(read(touch))).toEqual({ width: 180, height: 180 });
   });
+
+  it("ships the notices of the npm packages it bundles, each with its SPDX license and license text", () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { dependencies: Record<string, string> };
+    const notices = text("THIRD-PARTY-NOTICES.txt");
+    expect(notices).toContain(`preact ${pkg.dependencies.preact}\nLicense: MIT\n`);
+    expect(notices).toContain(`jsqr ${pkg.dependencies.jsqr}\nLicense: Apache-2.0\n`);
+    expect(notices).toContain("The MIT License (MIT)");
+    expect(notices).toContain("This build has no WebAssembly module.");
+    expect(notices).not.toContain(ROOT);
+  });
 });

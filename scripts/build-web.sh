@@ -3,8 +3,8 @@
 #
 # Builds the web app (H2 spec §9) with its WebAssembly module: crates/p2pc-device-wasm for wasm32-unknown-unknown
 # (with the paths of this machine remapped, and a check that none is left), wasm-bindgen's JavaScript glue into
-# apps/web/wasm-pkg/, a test of that module against the web app's reading of it, then the Vite build into
-# apps/web/dist/.
+# apps/web/wasm-pkg/ (with the cargo metadata of the module's crates, for dist/THIRD-PARTY-NOTICES.txt), a test of
+# that module against the web app's reading of it, then the Vite build into apps/web/dist/.
 #   scripts/build-web.sh
 # Needs:
 #   rustup target add wasm32-unknown-unknown
@@ -64,6 +64,9 @@ for path in "$HOME" "$cargo_home" "$root" "$target_dir"; do
         exit 1
     fi
 done
+# The crates the module is built from, for dist/THIRD-PARTY-NOTICES.txt (apps/web/build/notices.ts).
+cargo metadata --locked --format-version 1 --filter-platform "$wasm" --manifest-path "$root/Cargo.toml" \
+    >"$app/wasm-pkg/cargo-metadata.json"
 
 echo "== npm ci"
 npm --prefix "$app" ci --ignore-scripts --no-audit --no-fund

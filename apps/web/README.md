@@ -47,7 +47,12 @@ the version of the `wasm-bindgen` crate in `Cargo.lock`. It builds the module wi
   and the WebAssembly file, which the app fetches with its SHA-384 as the fetch's integrity;
 - `_headers`: the headers of §9.5 in Cloudflare Pages' format (`build/csp.ts` makes them; the configs for other
   hosts belong in `deploy/web/`);
-- `manifest.webmanifest` and `icons/`, drawn by the build.
+- `manifest.webmanifest` and `icons/`, drawn by the build;
+- `THIRD-PARTY-NOTICES.txt` (`build/notices.ts`): each npm package the app bundles (the packages of
+  `package-lock.json` that are not dev tools) and each crate the WebAssembly module is built from (`cargo metadata`
+  for `p2pc-device-wasm` on `wasm32-unknown-unknown`, which `scripts/build-web.sh` writes to `wasm-pkg/`), with its
+  version, SPDX license and license files. A package that ships no license file gets the standard texts of its
+  licenses from `build/licenses/` (SPDX License List 3.27.0) and its authors; one with no text to give fails the build.
 
 ## Layout
 
@@ -63,7 +68,7 @@ the version of the `wasm-bindgen` crate in `Cargo.lock`. It builds the module wi
 | `src/transport/` | `DeviceTransport`, the only way to the hub, and its WebAssembly implementation. |
 | `src/ui/` | Shared components and every sentence the app shows (`messages.ts`). |
 | `src/testing/` | The in-memory hub the tests use. |
-| `build/` | The build steps of §9.5 (CSP, SRI, headers, manifest, icons) as a Vite plugin. |
+| `build/` | The build steps of §9.5 (CSP, SRI, headers, manifest, icons) and the third-party notices, as a Vite plugin. |
 | `scripts/` | The sink lint and the license check. |
 
 ## Adding a page

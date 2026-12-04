@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 import { parseRelayList } from "./build/csp.ts";
+import { thirdPartyNotices } from "./build/notices.ts";
 import { p2pcBuild } from "./build/plugin.ts";
 
 function path(relative: string): string {
@@ -26,6 +27,8 @@ interface PackageJson {
 /** wasm-bindgen's output for crates/p2pc-device-wasm (scripts/build-web.sh). */
 const GLUE = path("./wasm-pkg/p2pc_device_wasm.js");
 const WASM = "/wasm-pkg/p2pc_device_wasm_bg.wasm";
+/** `cargo metadata` of the module's crates, for THIRD-PARTY-NOTICES.txt (scripts/build-web.sh). */
+const CARGO_METADATA = path("./wasm-pkg/cargo-metadata.json");
 
 export default defineConfig(({ command, mode }) => {
   const pkg = JSON.parse(readFileSync(path("./package.json"), "utf8")) as PackageJson;
@@ -53,7 +56,11 @@ export default defineConfig(({ command, mode }) => {
       },
     },
     plugins: [
-      p2pcBuild({ relays, wasm: withoutWasm ? null : { path: WASM, bytes: readFileSync(path(`.${WASM}`)) } }),
+      p2pcBuild({
+        relays,
+        wasm: withoutWasm ? null : { path: WASM, bytes: readFileSync(path(`.${WASM}`)) },
+        notices: () => thirdPartyNotices(path("."), withoutWasm ? null : CARGO_METADATA),
+      }),
     ],
     oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
     build: {

@@ -5,7 +5,8 @@
 // - Subresource Integrity on every script and stylesheet index.html loads, which requires the whole app to be one
 //   script (a chunk loaded with `import()` would escape it), and on the WebAssembly file (`virtual:p2pc-wasm`);
 // - `pair/index.html`, the same page, for the pairing link `https://<origin>/pair#…` (§5.2);
-// - `_headers` with the headers of §9.5, the web app manifest and its icons.
+// - `_headers` with the headers of §9.5, the web app manifest and its icons;
+// - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts).
 
 import type { Plugin } from "vite";
 
@@ -13,6 +14,7 @@ import { headersFile } from "./csp.ts";
 import { HtmlError, addIntegrity, withCspMeta } from "./html.ts";
 import { iconPng } from "./icons.ts";
 import { APPLE_TOUCH_ICON, ICONS, webManifest } from "./manifest.ts";
+import { NoticeError } from "./notices.ts";
 import { WASM_MODULE_ID, wasmAssetModule } from "./wasm-asset.ts";
 
 export interface P2pcBuildOptions {
@@ -20,6 +22,8 @@ export interface P2pcBuildOptions {
   relays: readonly string[];
   /** The WebAssembly file, or `null` in a build without it. */
   wasm: { path: string; bytes: Uint8Array } | null;
+  /** The text of THIRD-PARTY-NOTICES.txt, made when the build writes its files. */
+  notices: () => string;
 }
 
 /** The files the build adds besides the bundle and the headers, by their path in the output. */
@@ -105,6 +109,14 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
           }
           this.emitFile({ type: "asset", fileName: "_headers", source: headersFile(options.relays) });
           for (const [fileName, source] of staticFiles()) this.emitFile({ type: "asset", fileName, source });
+          let notices: string;
+          try {
+            notices = options.notices();
+          } catch (error) {
+            if (error instanceof NoticeError) this.error(error.message);
+            throw error;
+          }
+          this.emitFile({ type: "asset", fileName: "THIRD-PARTY-NOTICES.txt", source: notices });
         },
       },
     },
