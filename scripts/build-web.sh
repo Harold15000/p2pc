@@ -57,6 +57,8 @@ rm -rf "$app/wasm-pkg"
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section \
     --out-dir "$app/wasm-pkg" "$target_dir/$wasm/release/p2pc_device_wasm.wasm"
 for path in "$HOME" "$cargo_home" "$root" "$target_dir"; do
+    # A home of `/` would match every URL's `//`; it names nothing of this machine anyway.
+    [[ "$path" != "/" ]] || continue
     if grep -qaF "$path/" "$app/wasm-pkg/p2pc_device_wasm_bg.wasm"; then
         echo "build-web: the WebAssembly module names a path of this machine; it must not be published" >&2
         exit 1
