@@ -116,8 +116,14 @@ fn part_nanos(whole: &str, fraction: &str, unit_nanos: u128) -> Option<u128> {
     // `whole` fits in u64 (as `humantime` required), so the product fits in u128: u64::MAX * 3.2e16 < 3.4e38.
     let whole = u128::from(whole.parse::<u64>().ok()?);
     let scale = 10u128.pow(u32::try_from(fraction.len()).ok()?);
-    let fraction = if fraction.is_empty() { 0 } else { fraction.parse::<u128>().ok()? };
-    whole.checked_mul(unit_nanos)?.checked_add(fraction.checked_mul(unit_nanos)? / scale)
+    let fraction = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u128>().ok()?
+    };
+    whole
+        .checked_mul(unit_nanos)?
+        .checked_add(fraction.checked_mul(unit_nanos)? / scale)
 }
 
 /// The length of one `unit`, in nanoseconds, or `None` for an unknown unit (an empty one included).
