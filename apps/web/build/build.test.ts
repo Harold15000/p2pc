@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Builds the web app (without the WebAssembly module) and checks what a static host would serve (H2 §9.5): the CSP
+// <meta> before anything it governs, SRI on every script and stylesheet, one script bundle, /pair served by the same
+// page, the headers file, and the web app manifest with its icons.
+
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { build } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { contentSecurityPolicy, parseHeadersFile, securityHeaders } from "./csp";
+import { integrityOf } from "./html";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const RELAYS = ["https://relay.example.com"];
+let out = "";
+
+function read(path: string): Buffer {
+  return readFileSync(join(out, path));
+}
+
+function text(path: string): string {
+  return read(path).toString("utf8");
+}
+
+/** The width and height in a PNG's IHDR chunk. */
+function pngSize(bytes: Buffer): { width: number; height: number } {
+  expect(bytes.subarray(1, 4).toString("latin1")).toBe("PNG");
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
+beforeAll(async () => {
+  out = mkdtempSync(join(tmpdir(), "p2pc-web-build-"));
+  const saved = { relays: process.env.P2PC_WEB_RELAYS, wasm: process.env.P2PC_WEB_WITHOUT_WASM };
+  process.env.P2PC_WEB_RELAYS = RELAYS.join(",");
+  process.env.P2PC_WEB_WITHOUT_WASM = "1";
+  try {
+    await build({
+      root: ROOT,
+      configFile: join(ROOT, "vite.config.ts"),
+      mode: "production",
+      logLevel: "silent",
+      build: { outDir: out, emptyOutDir: true },
+    });
+  } finally {
+    if (saved.relays === undefined) delete process.env.P2PC_WEB_RELAYS;
+    else process.env.P2PC_WEB_RELAYS = saved.relays;
+    if (saved.wasm === undefined) delete process.env.P2PC_WEB_WITHOUT_WASM;
+    else process.env.P2PC_WEB_WITHOUT_WASM = saved.wasm;
+  }
+}, 120_000);
+
+afterAll(() => {
+  if (out !== "") rmSync(out, { recursive: true, force: true });
+});
+
+describe("the built web app (H2 §9.5)", () => {
+  it("repeats the CSP in a <meta>, without frame-ancestors, before anything it governs", () => {
+    const html = text("index.html");
+    const meta = /<meta http-equiv="Content-Security-Policy" content="([^"]*)"\s*\/?>/.exec(html);
+    expect(meta?.[1]).toBe(contentSecurityPolicy(RELAYS, { meta: true }));
+    const at = html.indexOf(meta?.[0] ?? "<none>");
+    expect(html.indexOf("<meta charset")).toBeLessThan(at);
+    for (const tag of ["<link", "<script", "<style"]) {
+      const first = html.indexOf(tag);
+      if (first >= 0) expect(first, tag).toBeGreaterThan(at);
+    }
+  });
+
+  it("loads one script bundle and every stylesheet with SRI, and nothing inline", () => {
+    const html = text("index.html");
+    const scripts = [...html.matchAll(/<script\b([^>]*)>/g)].map((m) => m[1] ?? "");
+    const styles = [...html.matchAll(/<link\b([^>]*rel="stylesheet"[^>]*)>/g)].map((m) => m[1] ?? "");
+    expect(scripts).toHaveLength(1);
+    expect(styles.length).toBeGreaterThan(0);
+    for (const attrs of [...scripts, ...styles]) {
+      const url = /(?:src|href)="\/([^"]+)"/.exec(attrs)?.[1] ?? "<none>";
+      expect(attrs, url).toContain(`integrity="${integrityOf(read(url))}"`);
+    }
+    expect(readdirSync(join(out, "assets")).filter((name) => name.endsWith(".js"))).toHaveLength(1);
+    expect(html).not.toMatch(/\sstyle=|\son[a-z]+=/i);
+  });
+
+  it("serves /pair, where the pairing QR code points (§5.2), with the same page", () => {
+    expect(text("pair/index.html")).toBe(text("index.html"));
+  });
+
+  it("writes the headers of §9.5 for the static host", () => {
+    expect(parseHeadersFile(text("_headers"))).toEqual({ "/*": Object.fromEntries(securityHeaders(RELAYS)) });
+  });
+
+  it("ships the web app manifest, with the icons it names at their sizes", () => {
+    const manifest = JSON.parse(text("manifest.webmanifest")) as {
+      start_url: string;
+      display: string;
+      icons: Array<{ src: string; sizes: string; type: string }>;
+    };
+    expect(manifest.start_url).toBe("/");
+    expect(manifest.display).toBe("standalone");
+    expect(manifest.icons.length).toBeGreaterThan(0);
+    for (const icon of manifest.icons) {
+      const [width, height] = icon.sizes.split("x").map(Number);
+      expect(pngSize(read(icon.src.slice(1))), icon.src).toEqual({ width, height });
+    }
+    const touch = /<link rel="apple-touch-icon" href="\/([^"]+)"/.exec(text("index.html"))?.[1] ?? "<none>";
+    expect(pngSize(read(touch))).toEqual({ width: 180, height: 180 });
+  });
+
+  it("ships the notices of the npm packages it bundles, each with its SPDX license and license text", () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { dependencies: Record<string, string> };
+    const notices = text("THIRD-PARTY-NOTICES.txt");
+    expect(notices).toContain(`preact ${pkg.dependencies.preact}\nLicense: MIT\n`);
+    expect(notices).toContain(`jsqr ${pkg.dependencies.jsqr}\nLicense: Apache-2.0\n`);
+    expect(notices).toContain("The MIT License (MIT)");
+    expect(notices).toContain("This build has no WebAssembly module.");
+    expect(notices).not.toContain(ROOT);
+  });
+});

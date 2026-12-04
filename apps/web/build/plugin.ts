@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The build steps of H2 §9.5 as Vite plugins:
+// - the CSP <meta> in index.html, right after the charset;
+// - Subresource Integrity on every script and stylesheet index.html loads, which requires the whole app to be one
+//   script (a chunk loaded with `import()` would escape it), and on the WebAssembly file (`virtual:p2pc-wasm`);
+// - `pair/index.html`, the same page, for the pairing link `https://<origin>/pair#…` (§5.2);
+// - `_headers` with the headers of §9.5, the web app manifest and its icons;
+// - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts).
+
+import type { Plugin } from "vite";
+
+import { headersFile } from "./csp.ts";
+import { HtmlError, addIntegrity, withCspMeta } from "./html.ts";
+import { iconPng } from "./icons.ts";
+import { APPLE_TOUCH_ICON, ICONS, webManifest } from "./manifest.ts";
+import { NoticeError } from "./notices.ts";
+import { WASM_MODULE_ID, wasmAssetModule } from "./wasm-asset.ts";
+
+export interface P2pcBuildOptions {
+  /** The relay origins of this build (`P2PC_WEB_RELAYS`). */
+  relays: readonly string[];
+  /** The WebAssembly file, or `null` in a build without it. */
+  wasm: { path: string; bytes: Uint8Array } | null;
+  /** The text of THIRD-PARTY-NOTICES.txt, made when the build writes its files. */
+  notices: () => string;
+}
+
+/** The files the build adds besides the bundle and the headers, by their path in the output. */
+export function staticFiles(): Map<string, string | Uint8Array> {
+  const files = new Map<string, string | Uint8Array>();
+  files.set("manifest.webmanifest", `${JSON.stringify(webManifest(), null, 2)}\n`);
+  for (const icon of [...ICONS, APPLE_TOUCH_ICON]) files.set(icon.file, iconPng(icon.size, icon.shape));
+  return files;
+}
+
+function contentType(path: string): string {
+  return path.endsWith(".png") ? "image/png" : "application/manifest+json";
+}
+
+export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
+  const wasmId = `\0${WASM_MODULE_ID}`;
+  const encoder = new TextEncoder();
+  return [
+    {
+      name: "p2pc:wasm-asset",
+      resolveId(id) {
+        return id === WASM_MODULE_ID ? wasmId : null;
+      },
+      load(id) {
+        return id === wasmId ? wasmAssetModule(options.wasm) : null;
+      },
+    },
+    {
+      name: "p2pc:csp-meta",
+      // The development server needs inline styles and its own WebSocket, which the CSP would block.
+      apply: "build",
+      transformIndexHtml: { order: "pre", handler: (html) => withCspMeta(html, options.relays) },
+    },
+    {
+      name: "p2pc:dev-static-files",
+      apply: "serve",
+      configureServer(server) {
+        let files: Map<string, string | Uint8Array> | null = null;
+        server.middlewares.use((request, response, next) => {
+          const path = (request.url ?? "").split(/[?#]/, 1)[0]?.slice(1) ?? "";
+          files ??= staticFiles();
+          const file = files.get(path);
+          if (file === undefined) {
+            next();
+            return;
+          }
+          response.setHeader("Content-Type", contentType(path));
+          response.end(file);
+        });
+      },
+    },
+    {
+      name: "p2pc:integrity",
+      apply: "build",
+      enforce: "post",
+      generateBundle: {
+        order: "post",
+        handler(_output, bundle) {
+          const chunks = Object.values(bundle).filter((file) => file.type === "chunk");
+          if (chunks.length !== 1) {
+            this.error(
+              `the app must be one script for SRI to cover it (§9.5), but the build made ` +
+                chunks.map((chunk) => chunk.fileName).join(", "),
+            );
+          }
+          const page = bundle["index.html"];
+          if (page?.type !== "asset" || typeof page.source !== "string") this.error("the build made no index.html");
+          const files = new Map<string, Uint8Array>();
+          for (const file of Object.values(bundle)) {
+            if (file.type === "chunk") files.set(file.fileName, encoder.encode(file.code));
+            else files.set(file.fileName, typeof file.source === "string" ? encoder.encode(file.source) : file.source);
+          }
+          let html: string;
+          try {
+            html = addIntegrity(page.source, files);
+          } catch (error) {
+            if (error instanceof HtmlError) this.error(error.message);
+            throw error;
+          }
+          delete bundle["index.html"];
+          for (const fileName of ["index.html", "pair/index.html"]) {
+            this.emitFile({ type: "asset", fileName, source: html });
+          }
+          this.emitFile({ type: "asset", fileName: "_headers", source: headersFile(options.relays) });
+          for (const [fileName, source] of staticFiles()) this.emitFile({ type: "asset", fileName, source });
+          let notices: string;
+          try {
+            notices = options.notices();
+          } catch (error) {
+            if (error instanceof NoticeError) this.error(error.message);
+            throw error;
+          }
+          this.emitFile({ type: "asset", fileName: "THIRD-PARTY-NOTICES.txt", source: notices });
+        },
+      },
+    },
+  ];
+}
