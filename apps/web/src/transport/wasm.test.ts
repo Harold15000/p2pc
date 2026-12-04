@@ -179,6 +179,20 @@ describe("WasmTransport.open", () => {
     }
   });
 
+  it("reads GET /v1/server as the API writes it: api_version 1 and unset names are left out", async () => {
+    const h1 = JSON.stringify({ node_id: HUB, relays: [], address: "p2pc_srv_x", version: "0.1.0" });
+    const { module } = fakeModule({ connection: { connect: async () => h1 } });
+    const connection = await new WasmTransport(module).open(KEY, { nodeId: HUB, relays: [] });
+    expect(await connection.connect()).toEqual({
+      nodeId: HUB,
+      relays: [],
+      version: "0.1.0",
+      apiVersion: 1,
+      minWebVersion: null,
+      hubName: null,
+    });
+  });
+
   it("refuses a GET /v1/server answer that is not the binding's", async () => {
     const { module } = fakeModule({ connection: { connect: async () => JSON.stringify({ node_id: HUB }) } });
     const connection = await new WasmTransport(module).open(KEY, { nodeId: HUB, relays: [] });

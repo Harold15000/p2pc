@@ -130,13 +130,14 @@ function pairedOf(text: unknown): Paired {
   };
 }
 
+/** The API's JSON of `ServerInfo` (p2pc-proto): it leaves out `api_version` when it is 1, and the names when unset. */
 function serverInfoOf(text: unknown): ServerInfo {
   const s = parse(text);
   return {
     nodeId: string(s.node_id),
     relays: strings(s.relays),
     version: string(s.version),
-    apiVersion: integer(s.api_version),
+    apiVersion: s.api_version === undefined ? 1 : integer(s.api_version),
     minWebVersion: nullableString(s.min_web_version),
     hubName: nullableString(s.hub_name),
   };
