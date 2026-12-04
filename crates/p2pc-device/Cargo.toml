@@ -20,6 +20,8 @@ iroh.workspace = true
 # the lock file through it. MIT OR Apache-2.0.
 n0-future = "0.3.2"
 p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 # Only the I/O traits (iroh's streams implement them) and the synchronisation types: both exist in a browser.
@@ -32,9 +34,7 @@ zeroize.workspace = true
 # The fake hub of the integration tests serves HTTP/1.1 on its streams.
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-time.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
-url.workspace = true
 
 [lints]
 workspace = true

@@ -2572,6 +2572,8 @@ dependencies = [
  "iroh",
  "n0-future",
  "p2pc-proto",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "time",
  "tokio",
