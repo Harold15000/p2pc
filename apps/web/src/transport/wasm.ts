@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The browser's DeviceTransport: p2pc-device compiled to WebAssembly (crates/p2pc-device-wasm). The binding passes
+// bytes as Uint8Array, and everything else as JSON text: the hub's answers in snake case, and failures as
+// `{"code": "...", "field"?, "status"?, "api_code"?}`. This module turns both into the transport's types, and checks
+// every value it reads, since a module from another build could answer anything.
+
+import {
+  type ConnectionStatus,
+  type DeviceConnection,
+  DeviceError,
+  type DeviceFailure,
+  type DeviceTransport,
+  type HttpRequest,
+  type HttpResponse,
+  type HubAddress,
+  PairError,
+  type PairFailure,
+  type PairRequest,
+  type Paired,
+  type PortStream,
+  type ServerInfo,
+} from "./types";
+
+/** The exports of crates/p2pc-device-wasm, as wasm-bindgen makes them (`--target web`). */
+export interface WasmExports {
+  /** Fetches and starts the WebAssembly module (wasm-bindgen's default export). */
+  default: (input?: unknown) => Promise<unknown>;
+  /** Pairs; resolves with the hub's `Paired` as JSON. */
+  pair(deviceKey: Uint8Array, ticket: string, label: string, platform: string): Promise<string>;
+  Connection: { open(deviceKey: Uint8Array, nodeId: string, relays: string[]): Promise<WasmConnection> };
+}
+
+export interface WasmConnection {
+  /** `GET /v1/server` of the live connection, as JSON. */
+  connect(): Promise<string>;
+  /** `headers`: names and values in turn. */
+  request(method: string, path: string, headers: string[], body: Uint8Array | undefined): Promise<WasmResponse>;
+  openPort(jobId: string, port: number, waitReady: boolean): Promise<WasmPort>;
+  /** The hub as dialled now, as JSON. */
+  hub(): string;
+  relay(): string | undefined;
+  status(): string;
+  statusChanged(current: string): Promise<string>;
+  close(): void;
+}
+
+export interface WasmResponse {
+  status(): number;
+  /** Names and values in turn. */
+  headers(): string[];
+  chunk(): Promise<Uint8Array | undefined>;
+  bytes(limit: number): Promise<Uint8Array>;
+}
+
+export interface WasmPort {
+  read(): Promise<Uint8Array | undefined>;
+  write(data: Uint8Array): Promise<void>;
+  shutdown(): Promise<void>;
+  close(): void;
+}
+
+/** `module`, if it has the binding's exports. */
+export function checkExports(module: unknown): WasmExports {
+  const m = module as Partial<WasmExports> | null;
+  // wasm-bindgen exports `Connection` as a class; `open` is its static method.
+  const connection = m?.Connection as Partial<WasmExports["Connection"]> | null | undefined;
+  if (
+    typeof m?.default !== "function" ||
+    typeof m.pair !== "function" ||
+    (typeof connection !== "function" && typeof connection !== "object") ||
+    connection === null ||
+    typeof connection.open !== "function"
+  ) {
+    throw new Error("the WebAssembly module is not this web app's");
+  }
+  return m as WasmExports;
+}
+
+/** The answer is not what the binding sends. */
+class Malformed extends Error {}
+
+function record(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Malformed();
+  return value as Record<string, unknown>;
+}
+
+function string(value: unknown): string {
+  if (typeof value !== "string") throw new Malformed();
+  return value;
+}
+
+function nullableString(value: unknown): string | null {
+  return value === null || value === undefined ? null : string(value);
+}
+
+function integer(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Malformed();
+  return value;
+}
+
+function strings(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Malformed();
+  return value.map(string);
+}
+
+function parse(text: unknown): Record<string, unknown> {
+  try {
+    return record(JSON.parse(string(text)));
+  } catch {
+    throw new Malformed();
+  }
+}
+
+function hubOf(value: unknown): HubAddress {
+  const hub = record(value);
+  return { nodeId: string(hub.node_id), relays: strings(hub.relays) };
+}
+
+function pairedOf(text: unknown): Paired {
+  const p = parse(text);
+  return {
+    deviceId: string(p.device_id),
+    hubName: string(p.hub_name),
+    accountId: string(p.account_id),
+    scopes: strings(p.scopes),
+    serverVersion: string(p.server_version),
+    apiVersion: integer(p.api_version),
+    hub: hubOf(p.hub),
+  };
+}
+
+function serverInfoOf(text: unknown): ServerInfo {
+  const s = parse(text);
+  return {
+    nodeId: string(s.node_id),
+    relays: strings(s.relays),
+    version: string(s.version),
+    apiVersion: integer(s.api_version),
+    minWebVersion: nullableString(s.min_web_version),
+    hubName: nullableString(s.hub_name),
+  };
+}
+
+const PAIR_FAILURES: ReadonlySet<string> = new Set<PairFailure>([
+  "invalid_ticket",
+  "rate_limited",
+  "hub_too_old",
+  "expired",
+  "unreachable",
+  "invalid_input",
+  "protocol",
+]);
+
+const DEVICE_FAILURES: ReadonlySet<string> = new Set<DeviceFailure>([
+  "not_paired",
+  "closed",
+  "invalid_request",
+  "request_body",
+  "invalid_hub",
+  "unreachable",
+  "busy",
+  "timeout",
+  "protocol",
+  "api",
+  "too_large",
+  "other",
+]);
+
+const STATUSES: ReadonlySet<string> = new Set<ConnectionStatus>(["disconnected", "connected", "not_paired", "closed"]);
+
+/** The binding's failure, or `null` when `reason` is not one (a broken module, a bug). */
+function failureOf(reason: unknown): Record<string, unknown> | null {
+  try {
+    const failure = parse(reason);
+    string(failure.code);
+    return failure;
+  } catch {
+    return null;
+  }
+}
+
+function pairErrorOf(reason: unknown): PairError {
+  if (reason instanceof Malformed) return new PairError("protocol");
+  const failure = failureOf(reason);
+  const code = failure?.code;
+  if (typeof code !== "string" || !PAIR_FAILURES.has(code)) return new PairError("protocol");
+  const field = typeof failure?.field === "string" ? failure.field : undefined;
+  return new PairError(code as PairFailure, code === "invalid_input" ? field : undefined);
+}
+
+function deviceErrorOf(reason: unknown): DeviceError {
+  if (reason instanceof Malformed) return new DeviceError("protocol");
+  const failure = failureOf(reason);
+  const code = failure?.code;
+  if (typeof code !== "string" || !DEVICE_FAILURES.has(code)) return new DeviceError("other");
+  if (code !== "api") return new DeviceError(code as DeviceFailure);
+  const status = typeof failure?.status === "number" ? failure.status : undefined;
+  const apiCode = typeof failure?.api_code === "string" ? failure.api_code : undefined;
+  return new DeviceError("api", status, apiCode);
+}
+
+/** Runs `call`, turning whatever it throws into a DeviceError. */
+async function device<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw error instanceof DeviceError ? error : deviceErrorOf(error);
+  }
+}
+
+function statusOf(value: unknown): ConnectionStatus {
+  return typeof value === "string" && STATUSES.has(value) ? (value as ConnectionStatus) : "disconnected";
+}
+
+function pairsOf(flat: string[]): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) pairs.push([string(flat[i]), string(flat[i + 1])]);
+  return pairs;
+}
+
+function bytesOf(value: unknown): Uint8Array | null {
+  if (value === undefined || value === null) return null;
+  if (!(value instanceof Uint8Array)) throw new Malformed();
+  return value;
+}
+
+class WasmHttpResponse implements HttpResponse {
+  readonly status: number;
+  readonly headers: ReadonlyArray<readonly [string, string]>;
+  readonly #inner: WasmResponse;
+
+  constructor(inner: WasmResponse) {
+    this.#inner = inner;
+    this.status = integer(inner.status());
+    this.headers = pairsOf(strings(inner.headers()));
+  }
+
+  chunk(): Promise<Uint8Array | null> {
+    return device(async () => bytesOf(await this.#inner.chunk()));
+  }
+
+  bytes(limit: number): Promise<Uint8Array> {
+    return device(async () => bytesOf(await this.#inner.bytes(limit)) ?? new Uint8Array());
+  }
+}
+
+class WasmPortStream implements PortStream {
+  readonly #inner: WasmPort;
+
+  constructor(inner: WasmPort) {
+    this.#inner = inner;
+  }
+
+  read(): Promise<Uint8Array | null> {
+    return device(async () => bytesOf(await this.#inner.read()));
+  }
+
+  write(bytes: Uint8Array): Promise<void> {
+    return device(() => this.#inner.write(bytes));
+  }
+
+  shutdown(): Promise<void> {
+    return device(() => this.#inner.shutdown());
+  }
+
+  close(): void {
+    this.#inner.close();
+  }
+}
+
+class WasmDeviceConnection implements DeviceConnection {
+  readonly #inner: WasmConnection;
+
+  constructor(inner: WasmConnection) {
+    this.#inner = inner;
+  }
+
+  connect(): Promise<ServerInfo> {
+    return device(async () => serverInfoOf(await this.#inner.connect()));
+  }
+
+  request(request: HttpRequest): Promise<HttpResponse> {
+    const headers = (request.headers ?? []).flat();
+    return device(
+      async () => new WasmHttpResponse(await this.#inner.request(request.method, request.path, headers, request.body)),
+    );
+  }
+
+  openPort(jobId: string, port: number, waitReady: boolean): Promise<PortStream> {
+    return device(async () => new WasmPortStream(await this.#inner.openPort(jobId, port, waitReady)));
+  }
+
+  hub(): HubAddress {
+    try {
+      return hubOf(parse(this.#inner.hub()));
+    } catch (error) {
+      throw deviceErrorOf(error);
+    }
+  }
+
+  relay(): string | null {
+    const relay = this.#inner.relay();
+    return typeof relay === "string" ? relay : null;
+  }
+
+  status(): ConnectionStatus {
+    return statusOf(this.#inner.status());
+  }
+
+  async statusChanged(current: ConnectionStatus): Promise<ConnectionStatus> {
+    return statusOf(await this.#inner.statusChanged(current));
+  }
+
+  async close(): Promise<void> {
+    this.#inner.close();
+  }
+}
+
+export class WasmTransport implements DeviceTransport {
+  readonly #module: WasmExports;
+
+  constructor(module: WasmExports) {
+    this.#module = module;
+  }
+
+  async pair(request: PairRequest): Promise<Paired> {
+    try {
+      return pairedOf(await this.#module.pair(request.deviceKey, request.ticket, request.label, request.platform));
+    } catch (error) {
+      throw pairErrorOf(error);
+    }
+  }
+
+  async open(deviceKey: Uint8Array, hub: HubAddress): Promise<DeviceConnection> {
+    return device(
+      async () => new WasmDeviceConnection(await this.#module.Connection.open(deviceKey, hub.nodeId, [...hub.relays])),
+    );
+  }
+}
