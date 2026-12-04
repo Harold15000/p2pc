@@ -2,7 +2,15 @@
 
 import { describe, expect, it } from "vitest";
 
-import { SAFARI_MAY_FORGET, cameraMessage, forgetMessage, pairMessage, sessionBanner, stateLabel } from "./messages";
+import {
+  SAFARI_MAY_FORGET,
+  cameraMessage,
+  forgetMessage,
+  pairMessage,
+  sessionBanner,
+  stateLabel,
+  unsupportedMessage,
+} from "./messages";
 
 const SERVER = { nodeId: "a".repeat(64), relays: [], version: "0.1.0", apiVersion: 2, minWebVersion: null, hubName: "Home" };
 
@@ -83,5 +91,17 @@ describe("forgetMessage", () => {
     expect(forgetMessage("unreachable")).toMatchObject({ offerLocal: true });
     expect(forgetMessage("blocked")).toMatchObject({ offerLocal: true });
     expect(forgetMessage("refused")).toMatchObject({ offerLocal: false });
+  });
+});
+
+describe("unsupportedMessage", () => {
+  it("names what the browser lacks", () => {
+    expect(unsupportedMessage(["WebAssembly"])).toBe(
+      "P2PC cannot run in this browser: it lacks WebAssembly. Use a recent Safari, Chrome, Firefox or Edge.",
+    );
+    expect(unsupportedMessage(["IndexedDB", "WebCrypto"])).toContain("it lacks IndexedDB and WebCrypto.");
+    expect(unsupportedMessage(["WebAssembly", "IndexedDB", "WebCrypto"])).toContain(
+      "it lacks WebAssembly, IndexedDB and WebCrypto.",
+    );
   });
 });

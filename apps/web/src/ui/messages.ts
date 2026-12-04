@@ -118,6 +118,13 @@ export const NO_STORAGE =
 /** Shown when the network module cannot be loaded. */
 export const NO_TRANSPORT = "P2PC could not start its network module in this browser. Reload the page to try again.";
 
+/** Shown instead of the app in a browser that lacks what P2PC needs (§9.1; shell/support.ts names the features). */
+export function unsupportedMessage(missing: readonly string[]): string {
+  const last = missing.at(-1) ?? "";
+  const list = missing.length > 1 ? `${missing.slice(0, -1).join(", ")} and ${last}` : last;
+  return `P2PC cannot run in this browser: it lacks ${list}. Use a recent Safari, Chrome, Firefox or Edge.`;
+}
+
 export interface ForgetMessage {
   text: string;
   /** Whether to offer "Forget on this device only". */
