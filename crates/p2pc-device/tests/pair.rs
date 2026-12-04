@@ -344,6 +344,12 @@ async fn pairing_stops_retrying_at_the_retry_limit_whatever_the_clock_says() {
     assert_eq!(error, PairError::Expired);
 }
 
+#[test]
+fn by_default_the_retry_limit_is_the_longest_life_of_a_ticket() {
+    // §5.2: a pairing ticket lives 3,600 s at most. An app plans its pairing screen on this number.
+    assert_eq!(PairOptions::default().retry_limit, Duration::from_secs(3600));
+}
+
 #[tokio::test]
 async fn an_answer_that_breaks_the_field_limits_is_a_protocol_error() {
     let hub = FakeHub::start().await;
