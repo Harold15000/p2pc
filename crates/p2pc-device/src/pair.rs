@@ -11,18 +11,33 @@ use std::time::Duration;
 
 use iroh::Endpoint;
 use iroh::endpoint::Connection;
-use n0_future::time::timeout;
+use n0_future::time::{Instant, sleep, timeout};
 use p2pc_proto::PROTOCOL_ALPN_PAIR;
 use p2pc_proto::api::Scope;
 use p2pc_proto::ids::AccountId;
-use p2pc_proto::pair::{PAIR_DEADLINE, PAIR_MAX_FRAME_LEN, PairErrorCode, PairRequest, PairResponse, PairingTicket};
+use p2pc_proto::pair::{
+    MAX_PAIRING_TICKET_TTL, PAIR_DEADLINE, PAIR_MAX_FRAME_LEN, PairErrorCode, PairRequest, PairResponse, PairingTicket,
+};
 use p2pc_proto::protocol::{FrameError, read_frame_with_limit, write_frame};
+use time::OffsetDateTime;
 
+use crate::backoff::retry_delay;
+use crate::clock::Clock;
 use crate::hub::HubAddr;
 
 /// How long one attempt may take to reach the hub. A relayed handshake takes well under a second (E9); this bounds
 /// a hub that is off.
 pub const PAIR_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The wait before the first retry of [`pair`]. It doubles after each further failure.
+pub const PAIR_RETRY_BASE: Duration = Duration::from_millis(250);
+
+/// The longest wait between two attempts of [`pair`].
+pub const PAIR_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// How long after its start [`pair`] may still begin a retry: the longest life of a pairing ticket (§5.2), after
+/// which no retry can succeed. It bounds the retries of a device whose wall clock is wrong or jumps back.
+pub const PAIR_RETRY_LIMIT: Duration = MAX_PAIRING_TICKET_TTL.unsigned_abs();
 
 /// What the device sends to pair (§5.3 step 2).
 #[derive(Debug, Clone)]
@@ -66,6 +81,12 @@ pub struct PairOptions {
     pub connect_timeout: Duration,
     /// How long the exchange may take once connected: the protocol's 10 s (§5.3).
     pub exchange_deadline: Duration,
+    /// The wait before the first retry of [`pair`]. It doubles after each further failure.
+    pub retry_base: Duration,
+    /// The longest wait between two attempts of [`pair`].
+    pub retry_max: Duration,
+    /// How long after its start [`pair`] may still begin a retry, whatever the wall clock says.
+    pub retry_limit: Duration,
 }
 
 impl Default for PairOptions {
@@ -73,6 +94,9 @@ impl Default for PairOptions {
         Self {
             connect_timeout: PAIR_CONNECT_TIMEOUT,
             exchange_deadline: PAIR_DEADLINE,
+            retry_base: PAIR_RETRY_BASE,
+            retry_max: PAIR_RETRY_MAX,
+            retry_limit: PAIR_RETRY_LIMIT,
         }
     }
 }
@@ -114,6 +138,9 @@ pub enum PairError {
     /// The hub did not answer within the exchange's deadline.
     #[error("the hub did not answer in time")]
     Timeout,
+    /// [`pair`] stopped retrying: the ticket's expiry passed before the hub accepted it. The user needs a new ticket.
+    #[error("the pairing ticket expired before the hub accepted it")]
+    Expired,
     /// The hub could not be reached, or it closed the connection with no detail (it does when it is over its
     /// limits, §5.3).
     #[error("the hub could not be reached: {0}")]
@@ -121,6 +148,61 @@ pub enum PairError {
     /// The hub's answer was not a valid message of `p2pc/pair/1`.
     #[error("the hub's answer was not valid: {0}")]
     Protocol(&'static str),
+}
+
+impl PairError {
+    /// Whether a later attempt with the same ticket can succeed: the hub was not reached, shed load or did not
+    /// answer. A refusal, a broken answer and an invalid input are final.
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Unreachable(_) | Self::Timeout | Self::Refused(PairErrorCode::RateLimited) => true,
+            Self::InvalidInput { .. } | Self::Refused(_) | Self::Expired | Self::Protocol(_) => false,
+        }
+    }
+}
+
+/// Pairs the device, retrying while the hub cannot be reached or sheds load (§5.3: "the device retries with backoff
+/// while its ticket is valid").
+///
+/// The first attempt is always made: the ticket's own expiry is unauthenticated and only a hint, the hub decides with
+/// its own row (§5.2), and so a device whose clock is wrong can still pair. After a failure that a retry can cure,
+/// the next attempt waits `retry_base`, doubled each time up to `retry_max`. The retries end with
+/// [`PairError::Expired`] once `clock` reaches the ticket's expiry, and at the latest `retry_limit` after the call
+/// began. A refusal by the hub (`invalid_ticket`) is final.
+///
+/// A retry is safe: the same ticket from the same device gets the same answer again (§5.2).
+pub async fn pair(
+    endpoint: &Endpoint,
+    params: &PairParams,
+    options: &PairOptions,
+    clock: &dyn Clock,
+) -> Result<Paired, PairError> {
+    let started = Instant::now();
+    let mut failures: u32 = 0;
+    loop {
+        let error = match pair_once(endpoint, params, options).await {
+            Ok(paired) => return Ok(paired),
+            Err(error) if error.is_transient() => error,
+            Err(error) => return Err(error),
+        };
+        failures = failures.saturating_add(1);
+        let delay = retry_delay(options.retry_base, options.retry_max, failures);
+        if started.elapsed().saturating_add(delay) >= options.retry_limit
+            || expired_after(&params.ticket, clock.now(), delay)
+        {
+            return Err(PairError::Expired);
+        }
+        tracing::debug!(failures, delay_ms = delay.as_millis(), %error, "the pairing attempt failed; retrying");
+        sleep(delay).await;
+    }
+}
+
+/// Whether the ticket's own expiry has passed `delay` after `now`. A time that cannot be computed counts as expired.
+fn expired_after(ticket: &PairingTicket, now: OffsetDateTime, delay: Duration) -> bool {
+    time::Duration::try_from(delay)
+        .ok()
+        .and_then(|delay| now.checked_add(delay))
+        .is_none_or(|retry_at| ticket.is_expired(retry_at))
 }
 
 /// One pairing attempt: dial, `Pair`, one answer. Every step has a time limit.

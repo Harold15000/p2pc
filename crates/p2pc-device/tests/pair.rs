@@ -10,20 +10,52 @@
 
 mod common;
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use common::{FakeHub, PairStep, bounded, device_endpoint};
-use p2pc_device::DeviceKey;
-use p2pc_device::pair::{PairError, PairOptions, PairParams, pair_once};
+use p2pc_device::pair::{PairError, PairOptions, PairParams, pair, pair_once};
+use p2pc_device::{Clock, DeviceKey, SystemClock};
 use p2pc_proto::api::Scope;
 use p2pc_proto::ids::AccountId;
 use p2pc_proto::pair::{EndpointKey, PairErrorCode, PairRequest, PairResponse};
+use time::OffsetDateTime;
 
-/// Short limits, so that a test of a silent or absent hub takes a fraction of a second.
+/// Short limits, so that a test of a silent or absent hub, or of retries, takes a fraction of a second.
 fn quick() -> PairOptions {
     PairOptions {
         connect_timeout: Duration::from_millis(500),
         exchange_deadline: Duration::from_millis(300),
+        retry_base: Duration::from_millis(5),
+        retry_max: Duration::from_millis(20),
+        retry_limit: Duration::from_secs(3600),
+    }
+}
+
+/// The instant at which the tests of the ticket's expiry create their ticket.
+fn created() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("a valid timestamp")
+}
+
+/// A clock that gives the scripted instants in order. The last one repeats.
+#[derive(Debug)]
+struct ScriptedClock(Mutex<VecDeque<OffsetDateTime>>);
+
+impl ScriptedClock {
+    fn new(instants: impl IntoIterator<Item = OffsetDateTime>) -> Self {
+        Self(Mutex::new(instants.into_iter().collect()))
+    }
+}
+
+impl Clock for ScriptedClock {
+    fn now(&self) -> OffsetDateTime {
+        let mut instants = self.0.lock().expect("lock");
+        if instants.len() > 1 {
+            instants.pop_front().expect("not empty")
+        } else {
+            *instants.front().expect("at least one instant")
+        }
     }
 }
 
@@ -184,6 +216,132 @@ async fn an_answer_over_the_frame_limit_is_a_protocol_error() {
         .expect_err("the answer is refused");
 
     assert!(matches!(error, PairError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn pairing_retries_while_the_hub_sheds_load() {
+    let hub = FakeHub::start().await;
+    hub.script_pair([
+        PairStep::CloseNoDetail,
+        PairStep::CloseNoDetail,
+        PairStep::Answer(paired_answer("dev_01TEST")),
+    ]);
+    let endpoint = device_endpoint(&DeviceKey::generate()).await;
+    let params = PairParams::new(hub.ticket(), "Test phone", "iOS Safari").with_direct_addrs(hub.direct_addrs());
+
+    let paired = bounded(pair(&endpoint, &params, &quick(), &SystemClock))
+        .await
+        .expect("the device pairs at the third attempt");
+
+    assert_eq!(paired.device_id, "dev_01TEST");
+    assert_eq!(hub.pair_connections(), 3);
+    assert_eq!(
+        hub.pair_requests().len(),
+        1,
+        "only the attempt that got a slot sent its Pair"
+    );
+}
+
+#[tokio::test]
+async fn pairing_retries_after_rate_limited() {
+    let hub = FakeHub::start().await;
+    hub.script_pair([
+        PairStep::Answer(PairResponse::PairError {
+            code: PairErrorCode::RateLimited,
+        }),
+        PairStep::Answer(paired_answer("dev_01TEST")),
+    ]);
+    let endpoint = device_endpoint(&DeviceKey::generate()).await;
+    let params = PairParams::new(hub.ticket(), "Test phone", "iOS Safari").with_direct_addrs(hub.direct_addrs());
+
+    let paired = bounded(pair(&endpoint, &params, &quick(), &SystemClock))
+        .await
+        .expect("the device pairs at the second attempt");
+
+    assert_eq!(paired.device_id, "dev_01TEST");
+    assert_eq!(hub.pair_connections(), 2);
+}
+
+#[tokio::test]
+async fn pairing_does_not_retry_a_refused_ticket() {
+    let hub = FakeHub::start().await;
+    hub.script_pair([
+        PairStep::Answer(PairResponse::PairError {
+            code: PairErrorCode::InvalidTicket,
+        }),
+        PairStep::Answer(paired_answer("dev_01TEST")),
+    ]);
+    let endpoint = device_endpoint(&DeviceKey::generate()).await;
+    let params = PairParams::new(hub.ticket(), "Test phone", "iOS Safari").with_direct_addrs(hub.direct_addrs());
+
+    let error = bounded(pair(&endpoint, &params, &quick(), &SystemClock))
+        .await
+        .expect_err("the refusal is final");
+
+    assert_eq!(error, PairError::Refused(PairErrorCode::InvalidTicket));
+    assert_eq!(hub.pair_connections(), 1);
+}
+
+#[tokio::test]
+async fn pairing_stops_retrying_when_the_ticket_expires() {
+    let hub = FakeHub::start().await;
+    hub.script_pair([PairStep::CloseNoDetail]);
+    let endpoint = device_endpoint(&DeviceKey::generate()).await;
+    let ticket = hub.ticket_at(created(), 600);
+    let params = PairParams::new(ticket, "Test phone", "iOS Safari").with_direct_addrs(hub.direct_addrs());
+    // One second before the expiry after the first attempt: one retry. The very second of the expiry counts as
+    // expired: no further attempt.
+    let clock = ScriptedClock::new([
+        created() + time::Duration::seconds(599),
+        created() + time::Duration::seconds(600),
+    ]);
+
+    let error = bounded(pair(&endpoint, &params, &quick(), &clock))
+        .await
+        .expect_err("the ticket expired");
+
+    assert_eq!(error, PairError::Expired);
+    assert_eq!(hub.pair_connections(), 2, "one retry, and no attempt after the expiry");
+}
+
+#[tokio::test]
+async fn the_hub_decides_about_a_ticket_past_its_own_expiry() {
+    let hub = FakeHub::start().await;
+    hub.script_pair([PairStep::Answer(paired_answer("dev_01TEST"))]);
+    let endpoint = device_endpoint(&DeviceKey::generate()).await;
+    let ticket = hub.ticket_at(created(), 600);
+    let params = PairParams::new(ticket, "Test phone", "iOS Safari").with_direct_addrs(hub.direct_addrs());
+    // This device's clock is an hour ahead: the ticket's own expiry is only a hint (§5.2), so the first attempt is
+    // made anyway and the hub's row decides.
+    let clock = ScriptedClock::new([created() + time::Duration::seconds(3600)]);
+
+    let paired = bounded(pair(&endpoint, &params, &quick(), &clock))
+        .await
+        .expect("the hub accepted the ticket");
+
+    assert_eq!(paired.device_id, "dev_01TEST");
+    assert_eq!(hub.pair_connections(), 1);
+}
+
+#[tokio::test]
+async fn pairing_stops_retrying_at_the_retry_limit_whatever_the_clock_says() {
+    let hub = FakeHub::start().await;
+    hub.script_pair([PairStep::CloseNoDetail]);
+    let endpoint = device_endpoint(&DeviceKey::generate()).await;
+    let ticket = hub.ticket_at(created(), 600);
+    let params = PairParams::new(ticket, "Test phone", "iOS Safari").with_direct_addrs(hub.direct_addrs());
+    // A wall clock that stands still: for it the ticket never expires.
+    let clock = ScriptedClock::new([created()]);
+    let options = PairOptions {
+        retry_limit: Duration::from_millis(60),
+        ..quick()
+    };
+
+    let error = bounded(pair(&endpoint, &params, &options, &clock))
+        .await
+        .expect_err("the retries end");
+
+    assert_eq!(error, PairError::Expired);
 }
 
 #[tokio::test]

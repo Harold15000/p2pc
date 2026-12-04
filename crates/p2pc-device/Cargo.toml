@@ -16,11 +16,15 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 # No default features (H2 §4.1, §9.1): in a browser iroh is relay-only. Never `portmapper` (H1 §10).
 iroh.workspace = true
+# Timers and task spawning that work natively (tokio) and in a browser: the abstraction iroh itself uses, already in
+# the lock file through it. MIT OR Apache-2.0.
 n0-future = "0.3.2"
 p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
-# Only the I/O traits (iroh's streams implement them) and the synchronisation types: both exist in a browser.
 thiserror.workspace = true
+time.workspace = true
+# Only the I/O traits (iroh's streams implement them) and the synchronisation types: both exist in a browser.
 tokio = { workspace = true, features = ["io-util", "sync"] }
+tracing.workspace = true
 url.workspace = true
 zeroize.workspace = true
 

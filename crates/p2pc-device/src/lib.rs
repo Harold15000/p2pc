@@ -8,8 +8,11 @@
 
 pub mod pair;
 
+mod backoff;
+mod clock;
 mod hub;
 mod key;
 
+pub use clock::{Clock, SystemClock};
 pub use hub::{HubAddr, InvalidHubKey};
 pub use key::DeviceKey;
