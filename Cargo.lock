@@ -2566,6 +2566,7 @@ name = "p2pc-device"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "data-encoding",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2580,6 +2581,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]
