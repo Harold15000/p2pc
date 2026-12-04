@@ -25,7 +25,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Incoming};
 use hyper::header::{AUTHORIZATION, CONNECTION, HOST, HeaderValue, UPGRADE};
-use hyper::{Method, Request, StatusCode, Uri, Version};
+use hyper::{HeaderMap, Method, Request, StatusCode, Uri, Version};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr};
 use n0_future::task::{AbortOnDropHandle, spawn};
@@ -426,7 +426,7 @@ impl DeviceClient {
     /// `409 service_not_ready`. A refusal is [`DeviceError::Api`] with the hub's status and code: `404`,
     /// `409 service_not_running`, `409 service_not_ready`, `422 port_not_exposed`, `429 too_many_connections`,
     /// `502 node_unreachable` or, for a template service, `403 route_not_allowed`. An answer that is neither a
-    /// refusal nor the switch of protocols is never a stream.
+    /// refusal nor the switch to `p2pc-port/1` is never a stream: it is [`DeviceError::Protocol`].
     ///
     /// An open port is one of the device's streams (§6.3) and is under none of the time limits of a request: the
     /// hub closes a port after `port_idle_s` (600 s by default) with no byte in either direction.
@@ -626,6 +626,12 @@ async fn switch_to_port(
             "the hub answered {status} to the request for a port"
         )));
     }
+    // After a switch to anything else, the bytes of the stream are not those of the port.
+    if !switches_to_port(response.headers()) {
+        return Err(DeviceError::Protocol(format!(
+            "the hub's 101 does not switch the stream to {PORT_UPGRADE_PROTOCOL}"
+        )));
+    }
     let upgraded = hyper::upgrade::on(response)
         .await
         .map_err(|error| stream_failure(&exchange.conn, &exchange.fault, &error))?;
@@ -636,6 +642,19 @@ async fn switch_to_port(
             "the stream of the port is not the stream of its request".to_string(),
         )),
     }
+}
+
+/// Whether a `101` of the hub switches the stream to the port protocol and to nothing else: it has one `Upgrade`
+/// header, which names that protocol. The name is matched whatever its case (RFC 9110 §7.8).
+fn switches_to_port(headers: &HeaderMap) -> bool {
+    let mut protocols = headers.get_all(UPGRADE).iter();
+    let first = protocols.next();
+    protocols.next().is_none()
+        && first.is_some_and(|protocol| {
+            protocol
+                .as_bytes()
+                .eq_ignore_ascii_case(PORT_UPGRADE_PROTOCOL.as_bytes())
+        })
 }
 
 /// What the stream of an exchange is for.

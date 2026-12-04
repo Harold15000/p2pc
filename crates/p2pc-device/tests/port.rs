@@ -33,6 +33,21 @@ fn echo_port(hub: &FakeHub, job: &JobId) {
     hub.on_request(move |request| (request.route() == route).then_some(Reply::UpgradeEcho));
 }
 
+/// A `101` of the hub that names `protocols`, each in an `Upgrade` header of its own.
+fn switch_to(protocols: &[&str]) -> Reply {
+    let mut headers = vec![("connection".to_string(), "Upgrade".to_string())];
+    headers.extend(
+        protocols
+            .iter()
+            .map(|protocol| ("upgrade".to_string(), (*protocol).to_string())),
+    );
+    Reply::Full {
+        status: 101,
+        headers,
+        body: Vec::new(),
+    }
+}
+
 /// The reason of a failed read or write of a port, if the device connection gave one.
 fn reason(error: &std::io::Error) -> Option<&DeviceError> {
     error.get_ref()?.downcast_ref::<DeviceError>()
@@ -184,6 +199,46 @@ async fn an_answer_that_is_neither_a_refusal_nor_the_upgrade_is_never_a_stream()
         .expect_err("not a port");
 
     assert!(matches!(error, DeviceError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_switch_to_anything_but_the_port_protocol_is_never_a_stream() {
+    let hub = FakeHub::start().await;
+    let job = JobId::generate();
+    // One stream at a time: every answer that is refused must give its stream back for the next call to get one.
+    let options = DeviceOptions {
+        max_streams: 1,
+        ..DeviceOptions::default()
+    };
+    let (_key, client) = paired_client(&hub, options).await;
+
+    // Another protocol, another version, no protocol at all, and the port's protocol together with another one.
+    let not_the_port: [&[&str]; 5] = [
+        &["websocket"],
+        &["p2pc-port/2"],
+        &[],
+        &["p2pc-port/1", "websocket"],
+        &["p2pc-port/1, websocket"],
+    ];
+    for protocols in not_the_port {
+        let route = connect_route(&job);
+        hub.on_request(move |request| (request.route() == route).then(|| switch_to(protocols)));
+
+        let answer = bounded(client.open_port(&job, 8080, false)).await;
+
+        assert!(
+            matches!(answer, Err(DeviceError::Protocol(_))),
+            "{protocols:?}: {answer:?}"
+        );
+    }
+    assert_eq!(client.status(), Status::Connected, "the connection is not at fault");
+
+    // The name of a protocol is matched whatever its case (RFC 9110 §7.8).
+    let route = connect_route(&job);
+    hub.on_request(move |request| (request.route() == route).then(|| switch_to(&["P2PC-Port/1"])));
+    bounded(client.open_port(&job, 8080, false))
+        .await
+        .expect("the port opens");
 }
 
 #[tokio::test]
