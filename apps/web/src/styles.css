@@ -268,6 +268,70 @@ input {
   object-fit: cover;
 }
 
+/* Model answers as Markdown (src/markdown/). */
+
+.markdown {
+  overflow-wrap: anywhere;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown pre {
+  margin: 0.5rem 0;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.25rem;
+}
+
+.markdown li > p {
+  margin: 0.15rem 0;
+}
+
+.md-code {
+  overflow-x: auto;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.md-code code {
+  overflow-wrap: normal;
+  white-space: pre;
+}
+
+.md-label {
+  text-decoration: underline dotted;
+}
+
+.md-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.4rem 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.md-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+
 dl {
   display: grid;
   grid-template-columns: max-content 1fr;
