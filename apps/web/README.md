@@ -15,7 +15,7 @@ From `apps/web`, after `npm ci --ignore-scripts`:
 | Command | What it does |
 | --- | --- |
 | `./check.sh` | Everything below, from a clean install, as CI runs it. |
-| `npm test` | The tests (Vitest), against an in-memory hub: no network, no WebAssembly. |
+| `npm test` | The tests (Vitest), against an in-memory hub: no network. `src/transport/wasm.binding.test.ts` checks the real WebAssembly module against `src/transport/wasm.ts`; it is skipped until `scripts/build-web.sh` has made `wasm-pkg/`. |
 | `npm run typecheck` | `tsc --noEmit`. |
 | `npm run lint` | The sink lint of SI-H2-12 (`scripts/lint-sinks.mjs`). |
 | `npm run licenses` | Every npm package's license against `deny.toml`'s allow list, its registry and its integrity. |
@@ -24,7 +24,9 @@ From `apps/web`, after `npm ci --ignore-scripts`:
 
 The whole build, WebAssembly included, is `scripts/build-web.sh` from the repository root. It needs the
 `wasm32-unknown-unknown` Rust target, a C compiler that can target it (clang, for `ring`), and `wasm-bindgen-cli` at
-the version of the `wasm-bindgen` crate in `Cargo.lock`.
+the version of the `wasm-bindgen` crate in `Cargo.lock`. It builds the module with this machine's paths remapped, as
+`scripts/release.sh` does, and stops if one is left in it; then it runs `wasm.binding.test.ts` against the module
+(`P2PC_WEB_BINDING=required`: a missing module fails instead of skipping) before the Vite build.
 
 ## Build-time settings
 
