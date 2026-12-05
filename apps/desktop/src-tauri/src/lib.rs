@@ -14,6 +14,7 @@
 //! - [`keep_awake`]: "Keep this PC awake while sharing" (§8.6), `SetThreadExecutionState` behind a trait;
 //! - [`keystore`]: the device key, DPAPI-protected in `%LOCALAPPDATA%\P2PC\device.key`;
 //! - [`device`]: the app's own device connection to its hub (`p2pc/device/1`, §6.3) and the REST calls it makes;
+//! - [`node`]: this PC's node after first run: the controls of §8.4 over `p2pc-wsl`;
 //! - [`navigation`]: bundled pages only, web links to the system browser;
 //! - [`commands`] and [`capabilities`]: the window's commands and the checks that pin the capability, the CSP and the
 //!   plugin list;
@@ -33,6 +34,7 @@ pub mod keep_awake;
 pub mod keystore;
 pub mod launch;
 pub mod navigation;
+pub mod node;
 pub mod settings;
 pub mod setup;
 pub mod state;

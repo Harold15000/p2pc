@@ -19,6 +19,7 @@ struct Script {
     seen: Mutex<Vec<HubRequest>>,
     clock: FakePause,
     takes: Duration,
+    closed: Mutex<u32>,
 }
 
 impl HubTransport for Script {
@@ -30,6 +31,10 @@ impl HubTransport for Script {
             .expect("lock")
             .pop_front()
             .unwrap_or(Err(HubError::Unreachable))
+    }
+
+    fn close(&self) {
+        *self.closed.lock().expect("lock") += 1;
     }
 }
 
@@ -53,6 +58,7 @@ fn slow_client(
         seen: Mutex::default(),
         clock: clock.clone(),
         takes,
+        closed: Mutex::default(),
     };
     HubClient::new(script, clock)
 }
@@ -596,4 +602,49 @@ fn a_node_with_no_job_cancels_nothing() {
     let c = client([answer(200, json!({"items": []})), answer(200, json!({"items": []}))]);
     assert_eq!(c.cancel_jobs_on("node_X"), Ok(0));
     assert_eq!(sent(&c).len(), 2);
+}
+
+#[test]
+fn closing_the_client_closes_its_transport() {
+    let hub = client([]);
+    hub.close();
+    assert_eq!(*hub.transport.closed.lock().expect("lock"), 1);
+    // The controls hold the client as the hub's side of "Stop sharing" and "Turn off my cloud".
+    let side: &dyn crate::node::control::HubSide = &hub;
+    side.close();
+    assert_eq!(*hub.transport.closed.lock().expect("lock"), 2);
+    assert!(sent(&hub).is_empty(), "closing sends nothing");
+}
+
+#[test]
+fn the_hub_s_side_of_a_control_cancels_this_node_s_jobs_through_the_client() {
+    // One list per state a job has on a node (assigned, running); neither has a job here.
+    let hub = client([
+        answer(200, json!({"items": [], "next_cursor": null})),
+        answer(200, json!({"items": [], "next_cursor": null})),
+    ]);
+    let side: &dyn crate::node::control::HubSide = &hub;
+    assert_eq!(side.cancel_jobs_on("node_01JBQ6Z5E8Y1V8Y6Y3C8V9N2W4"), Ok(0));
+    assert_eq!(sent(&hub).len(), 2);
+}
+
+#[test]
+fn a_client_without_a_connection_answers_not_available_for_every_call() {
+    let hub = HubClient::new(crate::device::transport::NoTransport, FakePause::default());
+    assert_eq!(hub.set_hub_name("My cloud"), Err(HubError::NotAvailable));
+    assert_eq!(
+        hub.mint_join_token(&JoinTokenRequest::OWN_NODE).map(|_| ()),
+        Err(HubError::NotAvailable)
+    );
+    assert_eq!(
+        hub.create_pairing_ticket(&PairingTicketRequest::PHONE).map(|_| ()),
+        Err(HubError::NotAvailable)
+    );
+    assert_eq!(hub.revoke_pairing_ticket("pt_1"), Err(HubError::NotAvailable));
+    assert_eq!(hub.devices().map(|_| ()), Err(HubError::NotAvailable));
+    assert_eq!(hub.served_bundle(), Err(HubError::NotAvailable));
+    assert_eq!(hub.cancel_jobs_on("node_1"), Err(HubError::NotAvailable));
+    // The uninstaller's step 1 gets its words, not a list.
+    assert!(HubNodes::node_ids(&hub).is_err());
+    assert!(HubNodes::delete_node(&hub, "node_1", Duration::from_secs(1)).is_err());
 }

@@ -227,6 +227,10 @@ impl HubTransport for DeviceLink {
         self.wait(deadline, exchange(client, request.clone()))
             .unwrap_or(Err(HubError::Unreachable))
     }
+
+    fn close(&self) {
+        DeviceLink::close(self);
+    }
 }
 
 /// Binds the app's endpoint with its device key and makes the client for `hub`. Nothing is dialled yet.

@@ -27,6 +27,7 @@ use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+use crate::node::control::HubSide;
 use crate::setup::host::JoinToken;
 use crate::setup::hub::{HubApi, HubError, JoinTokenRequest, PairedDevice, PairingTicket, PairingTicketRequest};
 use crate::uninstall::{HUB_DELETE_BUDGET, HubNodes};
@@ -168,6 +169,11 @@ impl<T: HubTransport, P: Pause + Send + Sync> HubClient<T, P> {
     /// A client over `transport`; `pause` is the clock of the bounded wait for a starting hub.
     pub fn new(transport: T, pause: P) -> Self {
         Self { transport, pause }
+    }
+
+    /// Ends the connection to the hub, if there is one. The next call connects again.
+    pub fn close(&self) {
+        self.transport.close();
     }
 
     /// One exchange. An error status is [`HubError::Refused`].
@@ -400,6 +406,16 @@ impl<T: HubTransport, P: Pause + Send + Sync> HubApi for HubClient<T, P> {
                 platform: row.platform.unwrap_or_default(),
             })
             .collect())
+    }
+}
+
+impl<T: HubTransport, P: Pause + Send + Sync> HubSide for HubClient<T, P> {
+    fn cancel_jobs_on(&self, node_id: &str) -> Result<usize, HubError> {
+        HubClient::cancel_jobs_on(self, node_id)
+    }
+
+    fn close(&self) {
+        HubClient::close(self);
     }
 }
 

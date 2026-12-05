@@ -100,11 +100,19 @@ impl fmt::Debug for HubResponse {
 /// no answer.
 pub trait HubTransport: Send + Sync {
     fn send(&self, request: &HubRequest) -> Result<HubResponse, HubError>;
+
+    /// Ends the connection, if there is one: the hub was stopped, or the app is done with it. The next request
+    /// connects again. Nothing to do for a transport without a connection.
+    fn close(&self) {}
 }
 
 impl<T: HubTransport + ?Sized> HubTransport for std::sync::Arc<T> {
     fn send(&self, request: &HubRequest) -> Result<HubResponse, HubError> {
         (**self).send(request)
+    }
+
+    fn close(&self) {
+        (**self).close();
     }
 }
 
@@ -120,7 +128,30 @@ impl HubTransport for NoTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
+
+    #[test]
+    fn closing_reaches_the_transport_behind_a_shared_handle() {
+        struct Counting(AtomicU32);
+        impl HubTransport for Counting {
+            fn send(&self, _: &HubRequest) -> Result<HubResponse, HubError> {
+                Err(HubError::NotAvailable)
+            }
+            fn close(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let counting = Arc::new(Counting(AtomicU32::new(0)));
+        // The app shares one transport as `Arc<dyn HubTransport>`.
+        let shared: Arc<dyn HubTransport> = counting.clone();
+        shared.close();
+        assert_eq!(counting.0.load(Ordering::SeqCst), 1);
+        // A transport without a connection has nothing to close.
+        NoTransport.close();
+    }
 
     #[test]
     fn an_answer_never_shows_its_body() {
