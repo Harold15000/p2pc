@@ -195,6 +195,7 @@ where
         addrs: loopback(),
         port: 0,
         alpns: vec![PROTOCOL_ALPN_AGENT.to_vec()],
+        limits: None,
     };
     let server = bind_endpoint(SecretKey::generate(), &spec).await.unwrap();
     let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);

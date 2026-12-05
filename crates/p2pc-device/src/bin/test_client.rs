@@ -473,6 +473,7 @@ async fn bind(key: &DeviceKey, args: &Args, ticket: &PairingTicket) -> Result<En
         addrs: p2pc_net::current_selection(&args.direct_addresses).await,
         port: 0,
         alpns: Vec::new(),
+        limits: None,
     };
     p2pc_net::bind_endpoint(SecretKey::from_bytes(&key.expose_bytes()), &spec).await
 }

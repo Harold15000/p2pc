@@ -16,20 +16,22 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use axum::http::{Method, StatusCode};
+use common::h2::{client_endpoint, fill, now};
 use common::{T0, TestApp, inventory};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 
+use p2pc_proto::api::Scope;
 use p2pc_proto::auth::JoinToken;
 use p2pc_proto::ids::{LeaseId, NodeId};
 use p2pc_proto::protocol::{
-    AgentMsg, Load, MAX_FRAME_LEN, RunningLease, ServerMsg, decode_frame, read_frame_bytes, write_frame,
+    AgentMsg, Load, MAX_FRAME_LEN, RunningLease, ServerMsg, capability, decode_frame, read_frame_bytes, write_frame,
 };
 use p2pc_proto::{PROTOCOL_ALPN_AGENT, PROTOCOL_ALPN_HTTP};
 use p2pc_server::app::AppState;
 use p2pc_server::clock::Clock as _;
 use p2pc_server::config::Config;
-use p2pc_server::gateway::endpoint::bind;
+use p2pc_server::gateway::endpoint::UNAUTHENTICATED;
 use p2pc_server::gateway::{
     BoxFuture, EndpointOptions, Gateway, GatewayConfig, GatewayLimits, HubEvent, NodeEvents, OfflineReason,
 };
@@ -123,9 +125,14 @@ impl Harness {
     }
 
     async fn token(&self, body: Value) -> JoinToken {
+        self.token_by(&self.app.admin, body).await
+    }
+
+    /// A join token minted by the API key `key`.
+    async fn token_by(&self, key: &str, body: Value) -> JoinToken {
         let r = self
             .app
-            .call(Method::POST, "/v1/nodes/join-tokens", Some(&self.app.admin), Some(body))
+            .call(Method::POST, "/v1/nodes/join-tokens", Some(key), Some(body))
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
         JoinToken::decode(r.json()["join_token"].as_str().unwrap()).unwrap()
@@ -207,9 +214,7 @@ struct Agent {
 
 impl Agent {
     async fn connect(addr: EndpointAddr, key: &SecretKey, alpn: &[u8]) -> Agent {
-        let ep = bind(key.clone(), &EndpointOptions::loopback_without_relays())
-            .await
-            .unwrap();
+        let ep = client_endpoint(key).await;
         let conn = tokio::time::timeout(WAIT, ep.connect(addr, alpn))
             .await
             .unwrap()
@@ -236,11 +241,18 @@ impl Agent {
     }
 
     async fn hello(&mut self, version: &str, running: Vec<RunningLease>) {
+        self.hello_declaring(version, running, &[]).await;
+    }
+
+    /// A `Hello` that also declares the agent capabilities `extra`.
+    async fn hello_declaring(&mut self, version: &str, running: Vec<RunningLease>, extra: &[&str]) {
+        let mut features = vec!["lease_restrictions_v1".to_string()];
+        features.extend(extra.iter().map(|f| (*f).to_string()));
         self.send(&AgentMsg::Hello {
             agent_version: version.into(),
             inventory: inventory("node-1"),
             running,
-            features: vec!["lease_restrictions_v1".into()],
+            features,
         })
         .await;
     }
@@ -272,8 +284,17 @@ impl Agent {
     }
 
     async fn welcome(&mut self) -> NodeId {
+        self.welcome_with_approval().await.0
+    }
+
+    /// The node ID and `pending_approval` of the next frame, which must be a `Welcome`.
+    async fn welcome_with_approval(&mut self) -> (NodeId, bool) {
         match self.recv().await {
-            Some(ServerMsg::Welcome { node_id, .. }) => node_id,
+            Some(ServerMsg::Welcome {
+                node_id,
+                pending_approval,
+                ..
+            }) => (node_id, pending_approval),
             other => panic!("expected Welcome, got {other:?}"),
         }
     }
@@ -318,8 +339,9 @@ async fn join_enrolls_a_node_in_the_tokens_account() {
     else {
         panic!("no Welcome");
     };
-    // H1 behaviour until node approval lands (H2 §5.5).
+    // An `admin` API key's token carries the approval (H2 §5.5): the node is approved, and its Welcome says so.
     assert!(!pending_approval);
+    assert_eq!(h.node(node_id).await.approval, p2pc_proto::api::NodeApproval::Approved);
     assert_eq!(account_id, h.app.account_id);
     assert_eq!((heartbeat_interval_s, lease_ttl_s), (5, 60));
     assert_eq!(server_version, env!("CARGO_PKG_VERSION"));
@@ -348,6 +370,69 @@ async fn join_enrolls_a_node_in_the_tokens_account() {
     // A second Join on the same connection closes it.
     agent.join(&token, "node-1").await;
     agent.expect_closed().await;
+}
+
+/// R-16 (S-4 of the H2 security pass): `Welcome.pending_approval` says what the node's row says (H2 §5.5, §6.1, §8.8
+/// `join_pending`). A node enrolled with the token of a non-`admin` principal is told that it waits for approval,
+/// after its `Join` and after every `Hello`, until an `admin` approves it. Approved while connected, a node that
+/// declared `approval` is told `NodeApproved`, and its next `Welcome` says that it is approved.
+#[tokio::test]
+async fn a_pending_node_is_told_that_it_waits_for_approval_until_an_admin_approves_it() {
+    let mut h = start(test_limits()).await;
+    let joiner = h.app.key_with(&[Scope::NodesJoin]).await;
+    let token = h.token_by(&joiner, json!({})).await;
+    let key = SecretKey::generate();
+    let mut agent = h.agent(&key).await;
+    agent.join(&token, "waiting.example.invalid").await;
+    let (node_id, pending) = agent.welcome_with_approval().await;
+    assert!(pending, "the Welcome after the Join of a pending node");
+    assert_eq!(
+        h.node(node_id).await.approval,
+        p2pc_proto::api::NodeApproval::PendingApproval
+    );
+    h.connected(node_id).await;
+    agent.close().await;
+    h.disconnected(node_id).await;
+
+    // A reconnection is told the same while the row is pending. This agent declares `approval`.
+    let mut agent = h.agent(&key).await;
+    agent.hello_declaring("0.1.0", vec![], &[capability::APPROVAL]).await;
+    assert_eq!(
+        agent.welcome_with_approval().await,
+        (node_id, true),
+        "the Welcome after a Hello"
+    );
+    h.connected(node_id).await;
+
+    // An admin approves it while it is connected.
+    let r = h
+        .app
+        .call(
+            Method::POST,
+            &format!("/v1/nodes/{node_id}/approve"),
+            Some(&h.app.admin),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let told = agent.recv().await;
+    assert!(matches!(told, Some(ServerMsg::NodeApproved(_))), "{told:?}");
+    agent.close().await;
+    h.disconnected(node_id).await;
+
+    // From then on, every Welcome says approved.
+    for _ in 0..2 {
+        let mut agent = h.agent(&key).await;
+        agent.hello("0.1.0", vec![]).await;
+        assert_eq!(
+            agent.welcome_with_approval().await,
+            (node_id, false),
+            "the Welcome of an approved node"
+        );
+        h.connected(node_id).await;
+        agent.close().await;
+        h.disconnected(node_id).await;
+    }
 }
 
 /// SI-11: the row's expiry decides, never the payload's.
@@ -675,6 +760,76 @@ async fn a_connection_that_sends_nothing_is_closed_at_the_deadline() {
     tokio::time::timeout(WAIT, silent.conn.closed())
         .await
         .expect("still open");
+}
+
+/// R-17 (S-1 of the H2 security pass), H2 §10.5: before its first message a `p2pc/agent/1` peer is unknown, and the
+/// hub's endpoint grants it only [`UNAUTHENTICATED`]: no unidirectional stream, a few bidirectional ones, and a window
+/// for the whole connection, which bounds what the hub keeps of bytes sent on streams it does not read. A stream over
+/// the limit is refused: it never opens, and the connection ends at the first-message deadline. Once the peer is known
+/// (its `Join` went through), its connection gets the streams of an agent.
+#[tokio::test]
+async fn an_unknown_peer_cannot_open_more_streams_than_granted_until_it_is_known() {
+    let h = start(GatewayLimits {
+        first_message_timeout: StdDuration::from_millis(300),
+        ..test_limits()
+    })
+    .await;
+    // The helper opened the control stream; the others come on top of it.
+    let stranger = h.agent(&SecretKey::generate()).await;
+    let conn = stranger.conn.clone();
+    assert!(now(conn.open_uni()).is_none(), "a unidirectional stream");
+    let mut streams: Vec<_> = (1..UNAUTHENTICATED.bidi_streams)
+        .map(|_| now(conn.open_bi()).expect("a granted stream").unwrap())
+        .collect();
+    let mut over = std::pin::pin!(conn.open_bi());
+    assert!(now(over.as_mut()).is_none(), "a stream over the limit");
+    // Whatever the stranger sends on streams the hub does not read, it can make the hub keep one connection window.
+    let sent: usize = streams.iter_mut().map(|(send, _)| fill(send)).sum();
+    assert_eq!(sent, UNAUTHENTICATED.connection_window as usize);
+    let refused = tokio::time::timeout(WAIT, over)
+        .await
+        .expect("the connection outlived its deadline");
+    assert!(refused.is_err(), "{refused:?}");
+
+    // A peer that joins: the stream over the limit opens once its `Join` went through.
+    let token = h.token(json!({})).await;
+    let mut agent = h.agent(&SecretKey::generate()).await;
+    let conn = agent.conn.clone();
+    let held: Vec<_> = (1..UNAUTHENTICATED.bidi_streams)
+        .map(|_| now(conn.open_bi()).expect("a granted stream").unwrap())
+        .collect();
+    let mut over = std::pin::pin!(conn.open_bi());
+    assert!(now(over.as_mut()).is_none(), "a stream over the limit before the Join");
+    agent.join(&token, "node-1").await;
+    agent.welcome().await;
+    let opened = tokio::time::timeout(WAIT, over)
+        .await
+        .expect("the connection was not widened");
+    assert!(opened.is_ok(), "{opened:?}");
+    drop(held);
+}
+
+/// R-17 (S-1 of the H2 security pass): a `p2pc/http/1` connection has no credential of its own (each request carries
+/// its API key). Once admitted it gets twice the tunnel's cap of streams, so that a stream over the cap still opens
+/// and the tunnel refuses it at once (`STREAM_REFUSED`), and the window of two streams: whatever the peer sends, the
+/// hub keeps that much of it unread, and no more.
+#[tokio::test]
+async fn an_admitted_tunnel_connection_gets_twice_its_stream_cap_and_a_small_window() {
+    let h = start(test_limits()).await;
+    let tunnel = Agent::connect(h.addr(), &SecretKey::generate(), PROTOCOL_ALPN_HTTP).await;
+    let conn = tunnel.conn.clone();
+    // The helper opened the first stream; none of them carries a byte, so the hub reads none.
+    let mut opened = Vec::new();
+    for _ in 1..2 * test_limits().http_streams_per_connection {
+        let stream = tokio::time::timeout(WAIT, conn.open_bi())
+            .await
+            .expect("the connection was not widened")
+            .unwrap();
+        opened.push(stream);
+    }
+    assert!(now(conn.open_bi()).is_none(), "a stream beyond twice the cap");
+    let sent: usize = opened.iter_mut().map(|(send, _)| fill(send)).sum();
+    assert_eq!(sent, UNAUTHENTICATED.window_of(2) as usize);
 }
 
 /// §6 "Before Join": failed `Join`s are limited per NodeId and in total; beyond that, close with no detail.
@@ -1233,7 +1388,9 @@ async fn unknown_messages_keep_the_connection_and_malformed_frames_close_it() {
     b.send(&json!({"type": "heartbeat", "seq": 1, "load": {"cpu_pct": 101, "mem_used_mb": 1}, "running": []}))
         .await;
     b.expect_closed().await;
-    // Before Join, frames over 64 KiB are refused.
+    // Before Join, frames over 64 KiB are refused. The hub reads the prefix and closes: the body may still be waiting
+    // for flow-control credit then, since an unknown peer gets no more than the hub's window for it (R-17), and its
+    // write ends with the close.
     let mut unknown = h.agent(&SecretKey::generate()).await;
     let body = vec![b' '; 64 * 1024 + 1];
     unknown
@@ -1241,7 +1398,7 @@ async fn unknown_messages_keep_the_connection_and_malformed_frames_close_it() {
         .write_all(&(body.len() as u32).to_be_bytes())
         .await
         .unwrap();
-    unknown.send.write_all(&body).await.unwrap();
+    let _ = unknown.send.write_all(&body).await;
     unknown.expect_closed().await;
     // The server is still fine.
     let mut c = h.agent(&key).await;

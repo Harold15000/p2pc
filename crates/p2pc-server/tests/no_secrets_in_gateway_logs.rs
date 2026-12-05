@@ -19,7 +19,6 @@ use iroh::{EndpointAddr, SecretKey};
 
 use p2pc_proto::auth::JoinToken;
 use p2pc_proto::protocol::{AgentMsg, MAX_FRAME_LEN, ServerMsg, read_frame, write_frame};
-use p2pc_server::gateway::endpoint::bind;
 use p2pc_server::gateway::{EndpointOptions, Gateway, GatewayConfig};
 use p2pc_server::store::join_tokens;
 use serde_json::json;
@@ -48,9 +47,7 @@ impl<'a> MakeWriter<'a> for Capture {
 }
 
 async fn join(addr: &EndpointAddr, token: &JoinToken) -> ServerMsg {
-    let ep = bind(SecretKey::generate(), &EndpointOptions::loopback_without_relays())
-        .await
-        .unwrap();
+    let ep = common::h2::client_endpoint(&SecretKey::generate()).await;
     let conn = ep.connect(addr.clone(), p2pc_proto::PROTOCOL_ALPN_AGENT).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(

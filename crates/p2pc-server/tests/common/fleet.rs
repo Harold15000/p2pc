@@ -24,7 +24,6 @@ use p2pc_proto::protocol::{
 };
 use p2pc_server::app::AppState;
 use p2pc_server::config::Config;
-use p2pc_server::gateway::endpoint::bind;
 use p2pc_server::gateway::{EndpointOptions, Gateway, GatewayConfig, GatewayLimits};
 use p2pc_server::scheduler::Scheduler;
 use serde::Serialize;
@@ -32,6 +31,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::TestApp;
+use super::h2::client_endpoint;
 
 /// The bound for anything that should happen promptly. Only reached when something is broken.
 pub const WAIT: StdDuration = StdDuration::from_secs(20);
@@ -249,9 +249,7 @@ pub struct FakeAgent {
 
 impl FakeAgent {
     async fn connect(addr: EndpointAddr, key: &SecretKey) -> Self {
-        let ep = bind(key.clone(), &EndpointOptions::loopback_without_relays())
-            .await
-            .unwrap();
+        let ep = client_endpoint(key).await;
         let conn = tokio::time::timeout(WAIT, ep.connect(addr, PROTOCOL_ALPN_AGENT))
             .await
             .unwrap()

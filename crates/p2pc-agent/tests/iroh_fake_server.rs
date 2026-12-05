@@ -45,6 +45,7 @@ async fn fake_server() -> (Endpoint, EndpointAddr) {
         addrs: loopback(),
         port: 0,
         alpns: vec![PROTOCOL_ALPN_AGENT.to_vec()],
+        limits: None,
     };
     let ep = bind_endpoint(SecretKey::generate(), &spec).await.unwrap();
     let addr = EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);

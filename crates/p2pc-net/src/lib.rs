@@ -9,7 +9,9 @@
 //!   disables it too), **no address lookup** (the `Minimal` preset, every lookup cleared: addresses travel only inside
 //!   join tokens, server addresses and connections), and exactly one UDP socket per address
 //!   [`select_addresses`](p2pc_proto::net::select_addresses) chose (iroh advertises what it is bound to, so binding
-//!   is what controls advertising). No address and no relay is refused: nothing could reach the endpoint.
+//!   is what controls advertising). No address and no relay is refused: nothing could reach the endpoint. An endpoint
+//!   that accepts connections from peers it does not know yet (the hub) binds with [`PeerLimits`], and [`widen`]s a
+//!   connection once its peer passed a credential check; every other endpoint keeps the library's QUIC limits.
 //! - [`interfaces_from`], [`host_interfaces`] and [`current_selection`]: the interface snapshot in
 //!   `p2pc_proto::net`'s form, from `netwatch`.
 //! - [`relay_mode`]: the relay mode for a list of relays (none at all when it is empty).
@@ -37,7 +39,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{BindOpts, PortmapperConfig, presets};
+use iroh::endpoint::{BindOpts, Connection, PortmapperConfig, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
 use p2pc_proto::net::{
     AddressChange, DirectAddresses, IfAddr, Interface, NETWORK_CHANGE_DEBOUNCE, Reselector, SelectedAddr,
@@ -70,6 +72,55 @@ pub struct BindSpec {
     pub port: u16,
     /// The ALPNs the endpoint **accepts**. Empty (the agent) accepts no connection at all.
     pub alpns: Vec<Vec<u8>>,
+    /// What every peer may send before the endpoint reads it ([`PeerLimits`]). `None` keeps the library's QUIC
+    /// defaults: the agent, the app and the clients, which accept no connection from a peer they do not know.
+    pub limits: Option<PeerLimits>,
+}
+
+/// What an endpoint lets every peer send before reading it (R-17): QUIC stream counts and receive windows, granted at
+/// the handshake, before the endpoint knows who the peer is. No unidirectional stream: no P2PC protocol uses one.
+///
+/// The hub binds with the limits of a peer it does not know yet, and widens them for one connection once its peer
+/// passed a credential check ([`widen`]). The window of each stream cannot be widened for one connection (QUIC has
+/// no way to): [`PeerLimits::stream_window`] is the endpoint's for its whole life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerLimits {
+    /// Bidirectional streams a peer may have open at once.
+    pub bidi_streams: u32,
+    /// Bytes a peer may send on one stream that the endpoint has not read yet.
+    pub stream_window: u32,
+    /// Bytes a peer may send across all its streams that the endpoint has not read yet.
+    pub connection_window: u32,
+}
+
+impl PeerLimits {
+    /// The window of `streams` streams of this endpoint: as much as they may hold together.
+    #[must_use]
+    pub const fn window_of(&self, streams: u32) -> u32 {
+        streams.saturating_mul(self.stream_window)
+    }
+
+    fn transport_config(&self) -> QuicTransportConfig {
+        QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(VarInt::from_u32(self.bidi_streams))
+            .max_concurrent_uni_streams(VarInt::from_u32(0))
+            .stream_receive_window(VarInt::from_u32(self.stream_window))
+            .receive_window(VarInt::from_u32(self.connection_window))
+            .build()
+    }
+}
+
+/// Widens what the peer of `conn` may send once it passed a credential check: `bidi_streams` streams at once, and
+/// `connection_window` bytes across them that the endpoint has not read. Still no unidirectional stream; each stream
+/// keeps the endpoint's window ([`PeerLimits::stream_window`]).
+///
+/// QUIC never takes back what it granted: a smaller value takes effect only as the peer's streams end and its data is
+/// read. Streams that end are granted again in batches (noq-proto announces them once more than an eighth of
+/// `bidi_streams` is free), so a peer at its limit may wait for a few to end before it opens another.
+pub fn widen(conn: &Connection, bidi_streams: u32, connection_window: u32) {
+    conn.set_max_concurrent_bi_streams(VarInt::from_u32(bidi_streams));
+    conn.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+    conn.set_receive_window(VarInt::from_u32(connection_window));
 }
 
 /// The relay mode for `relays`: exactly those relays, or [`RelayMode::Disabled`] when there are none (never the
@@ -96,6 +147,9 @@ pub async fn bind_endpoint(secret: SecretKey, spec: &BindSpec) -> Result<Endpoin
         .portmapper_config(PortmapperConfig::Disabled)
         .clear_address_lookup()
         .clear_ip_transports();
+    if let Some(limits) = &spec.limits {
+        builder = builder.transport_config(limits.transport_config());
+    }
     let (mut have_v4, mut have_v6) = (false, false);
     for selected in &spec.addrs {
         let socket = SocketAddr::new(selected.addr.ip, spec.port);
@@ -994,6 +1048,7 @@ mod tests {
             addrs: Vec::new(),
             port: 0,
             alpns: Vec::new(),
+            limits: None,
         };
         assert!(matches!(
             bind_endpoint(SecretKey::generate(), &spec).await,
@@ -1009,6 +1064,7 @@ mod tests {
             addrs: loopback(),
             port: 0,
             alpns: Vec::new(),
+            limits: None,
         };
         let ep = bind_endpoint(SecretKey::generate(), &spec).await.unwrap();
         let bound = ep.bound_sockets();
@@ -1029,6 +1085,109 @@ mod tests {
         assert!(addr.ip_addrs().all(|a| a.ip().is_loopback()), "{addr:?}");
         assert_eq!(addr.relay_urls().count(), 0);
         ep.close().await;
+    }
+
+    const TEST_ALPN: &[u8] = b"p2pc-net/test";
+
+    /// Polls `fut` once: its output if it is ready without hearing from the peer.
+    fn now<F: Future>(fut: F) -> Option<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(fut).poll(&mut cx) {
+            std::task::Poll::Ready(out) => Some(out),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// Writes to `send` until the peer's flow control stops it, without waiting for the peer: what it granted.
+    fn fill(send: &mut iroh::endpoint::SendStream) -> usize {
+        let chunk = [0u8; 1024];
+        let mut sent = 0;
+        while let Some(written) = now(send.write(&chunk)) {
+            sent += written.unwrap();
+        }
+        sent
+    }
+
+    /// Writes `bytes` more on `send`, waiting for the peer's credit.
+    async fn push(send: &mut iroh::endpoint::SendStream, bytes: usize) {
+        tokio::time::timeout(Duration::from_secs(10), send.write_all(&vec![0u8; bytes]))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// An endpoint that accepts [`TEST_ALPN`] with `limits`, a client of it bound as the agent binds (the library's
+    /// limits), and both ends of one connection. The server never accepts a stream: whatever arrives stays unread.
+    async fn connected(limits: Option<PeerLimits>) -> (Endpoint, Endpoint, Connection, Connection) {
+        let spec = |alpns, limits| BindSpec {
+            relay_mode: RelayMode::Disabled,
+            addrs: loopback(),
+            port: 0,
+            alpns,
+            limits,
+        };
+        let server = bind_endpoint(SecretKey::generate(), &spec(vec![TEST_ALPN.to_vec()], limits))
+            .await
+            .unwrap();
+        let client = bind_endpoint(SecretKey::generate(), &spec(Vec::new(), None))
+            .await
+            .unwrap();
+        let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+        let both = async {
+            tokio::join!(client.connect(addr, TEST_ALPN), async {
+                server.accept().await.unwrap().await
+            })
+        };
+        let (ours, theirs) = tokio::time::timeout(Duration::from_secs(10), both).await.unwrap();
+        (server, client, ours.unwrap(), theirs.unwrap())
+    }
+
+    /// The agent, the app and the clients bind with no [`PeerLimits`]: a peer gets the library's QUIC limits, as
+    /// before (noq-proto's `TransportConfig::default`: 100 streams of each kind).
+    #[tokio::test]
+    async fn without_peer_limits_an_endpoint_keeps_the_library_limits() {
+        let (_server, _client, conn, _theirs) = connected(None).await;
+        assert!(now(conn.open_uni()).is_some(), "a unidirectional stream");
+        let streams: Vec<_> = (0..100).map(|_| now(conn.open_bi()).expect("a stream")).collect();
+        assert!(now(conn.open_bi()).is_none(), "a 101st stream");
+        drop(streams);
+    }
+
+    /// R-17: a peer gets exactly the [`PeerLimits`] of the endpoint (no unidirectional stream, the streams, the window
+    /// of each and of the connection) until [`widen`] raises them for its connection; each stream keeps its window.
+    #[tokio::test]
+    async fn peer_limits_are_what_a_peer_is_granted_until_its_connection_is_widened() {
+        const KIB: u32 = 1024;
+        let limits = PeerLimits {
+            bidi_streams: 3,
+            stream_window: 16 * KIB,
+            connection_window: 40 * KIB,
+        };
+        let (_server, _client, conn, theirs) = connected(Some(limits)).await;
+        assert!(now(conn.open_uni()).is_none(), "a unidirectional stream");
+        let mut streams: Vec<_> = (0..3)
+            .map(|_| now(conn.open_bi()).expect("a granted stream").unwrap())
+            .collect();
+        assert!(now(conn.open_bi()).is_none(), "a fourth stream");
+        // Nothing is read: each stream takes its window, until the connection's is spent.
+        let sent: Vec<usize> = streams.iter_mut().map(|(send, _)| fill(send)).collect();
+        assert_eq!(sent, [16 * 1024, 16 * 1024, 8 * 1024]);
+
+        // Widened to five streams with the window of four: two more streams, and 24 KiB more across the connection.
+        widen(&theirs, 5, limits.window_of(4));
+        for _ in 0..2 {
+            let more = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
+                .await
+                .unwrap()
+                .unwrap();
+            streams.push(more);
+        }
+        assert!(now(conn.open_bi()).is_none(), "a sixth stream");
+        push(&mut streams[2].0, 8 * 1024).await;
+        push(&mut streams[3].0, 16 * 1024).await;
+        // The first four streams are at their window; the fifth, which sent nothing, is stopped by the connection's.
+        let sent: Vec<usize> = streams.iter_mut().map(|(send, _)| fill(send)).collect();
+        assert_eq!(sent, [0; 5]);
     }
 
     #[test]
@@ -1779,6 +1938,7 @@ mod tests {
             addrs: loopback(),
             port: 0,
             alpns: Vec::new(),
+            limits: None,
         };
         let ep = bind_endpoint(SecretKey::generate(), &spec).await.unwrap();
         let tx = Arc::new(watch::channel(Vec::new()).0);

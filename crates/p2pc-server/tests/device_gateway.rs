@@ -27,7 +27,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use common::DeviceLimits;
-use common::h2::{HttpStream, Hub, Peer, WAIT, limits, tcp_request};
+use common::h2::{HttpStream, Hub, Peer, WAIT, fill, limits, now, tcp_request};
 use iroh::SecretKey;
 use p2pc_proto::api::{PHONE_PROFILE, Scope};
 use p2pc_proto::ids::DeviceId;
@@ -36,6 +36,7 @@ use p2pc_server::app::AppState;
 use p2pc_server::clock::Clock;
 use p2pc_server::devices_api::sweep_once;
 use p2pc_server::gateway::GatewayLimits;
+use p2pc_server::gateway::endpoint::UNAUTHENTICATED;
 use serde_json::json;
 use time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -69,6 +70,28 @@ fn with_echo(state: &AppState) -> Option<Router> {
 
 async fn hub_with_echo(edit: impl FnOnce(&mut p2pc_server::config::Config)) -> Hub {
     Hub::start_full(edit, limits(), with_echo, "127.0.0.1:9".parse().unwrap()).await
+}
+
+/// Bytes of the body of `GET /big`: far more than a QUIC stream buffers toward a peer that does not read.
+const BIG_BODY: usize = 8 << 20;
+
+/// The API's device router plus `GET /big`, an ordinary (not upgraded) response of [`BIG_BODY`] bytes, behind the same
+/// device authentication as every other route.
+fn with_big_response(state: &AppState) -> Option<Router> {
+    async fn big() -> Response {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(vec![b'x'; BIG_BODY]))
+            .unwrap()
+    }
+    let big = Router::new()
+        .route("/big", get(big))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            p2pc_server::auth::require_device,
+        ));
+    Some(p2pc_server::app::device_router(state.clone()).merge(big))
 }
 
 /// Upgrades a new stream of `peer` to the echo connection.
@@ -591,6 +614,49 @@ async fn device_streams_get_the_rest_listeners_slow_client_limits() {
     assert_eq!(peer.get("/v1/whoami").await.unwrap().status, 200);
 }
 
+/// R-8 (S-2 of the H2 security pass), H2 §6.3: a response that the device stops reading holds its stream only until
+/// its write has made no progress for the keep-alive limit. Then the hub ends the stream, which gives its slot of the
+/// device budget back; the connection stays, and serves the next stream.
+#[tokio::test]
+async fn a_response_the_device_stops_reading_ends_its_stream_after_the_keepalive_limit() {
+    let hub = Hub::start_full(
+        |c| c.http.keepalive_idle_ms = 300,
+        limits(),
+        with_big_response,
+        "127.0.0.1:9".parse().unwrap(),
+    )
+    .await;
+    let key = SecretKey::generate();
+    phone(&hub, &key).await;
+    let peer = hub.device(&key).await;
+    let mut stream = peer.stream().await;
+    let asked = Instant::now();
+    stream.send_request("GET", "/big", "", "").await.unwrap();
+    // The device reads the head of the response, then nothing more.
+    let mut head = Vec::new();
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut chunk = [0u8; 1024];
+        let read = tokio::time::timeout(WAIT, stream.recv.read(&mut chunk)).await.unwrap();
+        let n = read.unwrap().expect("the response head");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
+    assert_eq!(hub.gw.device_streams_in_use(), 1);
+
+    eventually("the stream of the unread response gives its slot back", || async {
+        (hub.gw.device_streams_in_use() == 0).then_some(())
+    })
+    .await;
+    assert!(
+        asked.elapsed() >= StdDuration::from_millis(300),
+        "ended {:?} after the request, before the keep-alive limit",
+        asked.elapsed()
+    );
+    // Only the stream ended.
+    assert!(peer.is_open());
+    assert_eq!(peer.get("/v1/whoami").await.unwrap().status, 200);
+}
+
 /// A hub whose REST listener really listens (on loopback), as `serve` wires it: the `p2pc/http/1` tunnel relays to
 /// it, and its connection cap is `http.max_connections`.
 async fn hub_with_rest(edit: impl FnOnce(&mut p2pc_server::config::Config)) -> (Hub, std::net::SocketAddr) {
@@ -673,6 +739,35 @@ async fn device_streams_and_tcp_connections_have_separate_budgets() {
     assert_eq!(r.status, 200, "{}", r.head);
     // The held device streams were never in the way, and are still served.
     assert_eq!(s_app.roundtrip("GET", "/v1/whoami", "").await.unwrap().status, 200);
+}
+
+/// R-17 (S-1 of the H2 security pass): a device's connection has the hub's limits for a peer it does not know until
+/// its check passes. Then it gets the window of its stream budget, each stream holding the hub's window per stream,
+/// and twice the budget's streams, so that a stream beyond a cap is still opened and refused (§6.3) rather than left
+/// waiting.
+#[tokio::test]
+async fn a_checked_device_gets_the_window_of_its_stream_budget() {
+    let hub = Hub::start().await;
+    let key = SecretKey::generate();
+    phone(&hub, &key).await;
+    let device = hub.device(&key).await;
+    // Opened with nothing sent, so the hub reads none of them: the first few before the check passes, the others once
+    // the hub has widened the connection.
+    let budget = p2pc_proto::device::DEFAULT_STREAMS_PER_DEVICE;
+    let mut streams = Vec::new();
+    for _ in 0..2 * budget {
+        let stream = tokio::time::timeout(WAIT, device.conn.open_bi())
+            .await
+            .expect("the connection was not widened")
+            .unwrap();
+        streams.push(stream);
+    }
+    assert!(now(device.conn.open_bi()).is_none(), "a stream beyond twice the budget");
+    // The budget's streams each fill their window, which is then the connection's whole window.
+    let sent: Vec<usize> = streams.iter_mut().map(|(send, _)| fill(send)).collect();
+    let window = UNAUTHENTICATED.stream_window as usize;
+    assert_eq!(sent[..budget], vec![window; budget], "{sent:?}");
+    assert!(sent[budget..].iter().all(|&s| s == 0), "{sent:?}");
 }
 
 /// SI-H2-11 (the probes of the hub's endpoint, here on loopback instead of through a relay), hard rule 4, H2 §10.5:
