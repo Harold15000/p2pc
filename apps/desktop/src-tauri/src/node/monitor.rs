@@ -6,7 +6,7 @@
 //!
 //! | What is seen | What the app does |
 //! |---|---|
-//! | the wrapper's stop record with the agent's exit 7 (or 8), or a status that says `not_enrolled` | `node_removed` |
+//! | the wrapper's stop record with the agent's exit 7 (or 8), except in `stopped`, or a status that says `not_enrolled` | `node_removed` |
 //! | the node waits for approval on the hub PC | the `join_pending` notice, with the node phrase |
 //! | a joined PC's agent has tried to reach its hub for [`UNREACHABLE_AFTER`] | `hub_unreachable`, cleared when it connects |
 //! | the same, without a break, for [`GONE_AFTER`] of observed time | H1 `-Stop`, then `hub_gone` |
@@ -306,7 +306,12 @@ impl Monitor {
             true => Found::nothing(),
             false => Found::event(Event::Fault(AttentionCode::NodeRemoved)),
         };
-        if probe.stop_code().is_some_and(|code| REMOVED_EXIT_CODES.contains(&code)) {
+        let state = machine.state();
+        // The wrapper's record stays on disk until the node is started again (H1 `-Start` clears it). In `stopped`
+        // it is not read: the error it gave was cleared, or the node was stopped with it (§8.4), and raised again it
+        // would never let a joined PC stay `stopped`. A node that is started again and is still out of its cloud
+        // exits 7 again, and the new record raises the error then.
+        if state != State::Stopped && probe.stop_code().is_some_and(|code| REMOVED_EXIT_CODES.contains(&code)) {
             self.timer.nothing_seen();
             return removed();
         }
@@ -318,7 +323,6 @@ impl Monitor {
         // PowerShell is started for the task's state only when it can change the answer: on the first look, and
         // when the distro's state does not fit the app's.
         let known_task = first.then(|| probe.task_enabled());
-        let state = machine.state();
         if state != State::Stopped && known_task == Some(Some(false)) {
             self.timer.nothing_seen();
             return Found::event(stop);
@@ -655,9 +659,56 @@ mod tests {
         // A final error: the app looks at nothing more, and nothing brings the node back on its own.
         assert!(!w.look());
         assert!(w.probe.looks().is_empty());
-        // "Stop sharing" is still offered, and leads to `stopped`.
+        // "Stop sharing" is still offered, and leads to `stopped`, where the app stays (§8.4). The record stays on
+        // disk until the node is started again, and it is not raised a second time.
         w.pick(Control::StopSharing);
+        for _ in 0..5 {
+            assert!(!w.look());
+            assert_eq!(w.state(), (State::Stopped, None));
+        }
+        assert!(!w.probe.looks().contains(&"stop_code"));
+    }
+
+    #[test]
+    fn a_cleared_node_removed_stays_cleared_until_the_node_runs_again() {
+        // Cleared without a control (§8.4: "clearing a final error also leads to `stopped`"), or by an update.
+        let clears: [&[Event]; 2] = [&[Event::FaultCleared], &[Event::UpdateStarted, Event::UpdateFinished]];
+        for clear in clears {
+            let mut w = World::new(Role::Joined);
+            w.probe.stop_code.set(Some(7));
+            w.probe.running.set(Some(false));
+            w.probe.task.set(Some(false));
+            assert!(w.look());
+            assert_eq!(w.state(), (State::Attention, Some(AttentionCode::NodeRemoved)));
+            for event in clear {
+                w.apply(*event);
+            }
+            for _ in 0..5 {
+                assert!(!w.look(), "{clear:?}");
+                assert_eq!(w.state(), (State::Stopped, None), "{clear:?}");
+            }
+            // "Start sharing": H1 `-Start` clears the record and starts the node. The PC is still out of its cloud,
+            // so the agent exits 7 again and the wrapper records it again: the error is back.
+            w.pick(Control::Start);
+            w.probe.running.set(Some(true));
+            w.probe.task.set(Some(true));
+            assert!(w.look());
+            assert_eq!(w.state(), (State::Attention, Some(AttentionCode::NodeRemoved)));
+        }
+
+        // The app keeps no state between two runs and starts in `sharing`: after a restart the record is why the
+        // node is stopped, and the app says so again, as it does for `hub_gone`.
+        let mut w = World::new(Role::Joined);
+        w.probe.stop_code.set(Some(7));
+        w.probe.running.set(Some(false));
+        w.probe.task.set(Some(false));
+        w.look();
+        w.apply(Event::FaultCleared);
+        assert!(!w.look());
         assert_eq!(w.state(), (State::Stopped, None));
+        w.restart();
+        assert!(w.look());
+        assert_eq!(w.state(), (State::Attention, Some(AttentionCode::NodeRemoved)));
     }
 
     #[test]
@@ -784,11 +835,12 @@ mod tests {
         w.probe.running.set(Some(false));
         w.look();
         w.probe.looks();
-        // A shell in the distro is not a running node: the task decides.
+        // A shell in the distro is not a running node: the task decides. In `stopped` the wrapper's record is not
+        // read: what it says was seen before the node stopped.
         w.probe.running.set(Some(true));
         w.probe.task.set(Some(false));
         assert!(!w.look());
-        assert_eq!(w.probe.looks(), ["stop_code", "distro_running", "task_enabled"]);
+        assert_eq!(w.probe.looks(), ["distro_running", "task_enabled"]);
         assert_eq!(w.state(), (State::Stopped, None));
         // `install.ps1 -Start` from a terminal.
         w.probe.task.set(Some(true));
@@ -975,9 +1027,12 @@ mod tests {
         assert!(w.look());
         assert_eq!(w.state(), (State::Attention, Some(AttentionCode::HubGone)));
         assert!(w.probe.looks().is_empty(), "known without a look at the node");
-        // The user stops, then starts again: the count starts again with the node.
+        // The user stops, and the app stays `stopped`; then starts again: the count starts again with the node.
         w.pick(Control::StopSharing);
-        assert!(!w.look());
+        for _ in 0..5 {
+            assert!(!w.look());
+            assert_eq!(w.state(), (State::Stopped, None));
+        }
         assert!(w.monitor.unreachable().gone(), "`stopped` forgets nothing");
         w.pick(Control::Start);
         w.probe.running.set(Some(true));
