@@ -21,6 +21,7 @@ import {
   readFailed,
   stateLabel,
 } from "../ui/messages";
+import { TRANSCRIBE_IN_A_SENTENCE } from "./transcribe.page";
 
 const EVERY_MS = 30_000;
 
@@ -34,6 +35,14 @@ function templatePage(ui: Template["ui"]): string | null {
     case "none":
       return null;
   }
+}
+
+/**
+ * The words under a template's shortcut. Transcription's description is technical (the model, measured timings, the
+ * thread count), so its card says what it does in one plain sentence; the detail is on its page.
+ */
+function shortcutWords(template: Template): string {
+  return template.ui === "transcribe" ? TRANSCRIBE_IN_A_SENTENCE : template.description;
 }
 
 function HomePage({ app }: PageProps): JSX.Element {
@@ -136,7 +145,7 @@ function Shortcuts({ templates }: { templates: Poll<{ templates: Template[]; bun
           <a class="card-title" href={hashOf(page)}>
             {template.title}
           </a>
-          <span class="muted">{template.description}</span>
+          <span class="muted">{shortcutWords(template)}</span>
         </li>
       ))}
     </ul>

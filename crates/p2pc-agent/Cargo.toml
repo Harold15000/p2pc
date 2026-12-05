@@ -22,8 +22,8 @@ iroh.workspace = true
 # `test-seams` feature needs it, so a release build does not depend on it directly (T10l review P3 4).
 n0-watcher = { version = "1.0.1", optional = true }
 # The §10 endpoint plumbing shared with the server: bind, interface snapshot, network watcher (T05b review, P2-3).
-p2pc-net = { version = "0.1.0", path = "../p2pc-net" }
-p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
+p2pc-net = { version = "0.2.0-beta.1", path = "../p2pc-net" }
+p2pc-proto = { version = "0.2.0-beta.1", path = "../p2pc-proto" }
 rand.workspace = true
 # `p2pc-agent join` reads the token from a hidden prompt when stdin is a terminal (§7, SI-6).
 rpassword.workspace = true

@@ -350,7 +350,8 @@ describe("/settings (§9.2)", () => {
     await until(() => text().includes("Hub version"), "the versions");
     await until(() => text().includes("https://relay.example.com/"), "the hub's answer");
     expect(text()).toContain("Phone");
-    expect(text()).toContain("templates:launch");
+    // templates:launch, in plain words.
+    expect(text()).toContain("Start apps");
     expect(text()).toContain("How to verify this app");
   });
 

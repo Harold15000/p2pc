@@ -8,9 +8,13 @@ import { settle } from "../testing/dom-wait";
 import { FakeCloud, cpuNode, gpuNode } from "../testing/fake-cloud";
 import type { FakeHub } from "../testing/fake-hub";
 import { page as homePage } from "./home.page";
-import { page as settingsPage } from "./settings.page";
+import { page as settingsPage, scopeWords } from "./settings.page";
 
 const HOSTILE = `<img src=x onerror="globalThis.pwned=1"><script>globalThis.pwned=1</script>`;
+/** A description in the words of `templates/transcribe.toml`: timings, threads and model names. */
+const TECHNICAL =
+  "Turn a recording into text with Whisper. The job has a one-hour limit on 4 processor threads. Measured: 30 minutes " +
+  "of audio took 286 s with the small model.";
 const PAGES = { home: { page: homePage }, settings: { page: settingsPage } };
 
 let app: Harness | null = null;
@@ -114,6 +118,19 @@ describe("home (§9.2)", () => {
     expect(page.link("Transcribe audio").getAttribute("href")).toBe("#/transcribe");
   });
 
+  it("sums up transcription in one plain sentence, and leaves the detail to its page", async () => {
+    const page = await home((cloud) => {
+      const transcribe = cloud.templates.find((template) => template.ui === "transcribe");
+      if (transcribe !== undefined) transcribe.description = TECHNICAL;
+    });
+    await page.shows("Transcribe audio");
+    const card = page.link("Transcribe audio").closest("li");
+    expect(card?.textContent).toBe("Transcribe audioTurn a recording into text, on your own computers.");
+    expect(page.root.textContent).not.toContain("Measured");
+    // Another template keeps the hub's own words.
+    expect(page.link("Private AI chat").closest("li")?.textContent).toContain("Chat with an open language model");
+  });
+
   it("says so when the hub serves no template", async () => {
     const page = await home((cloud) => {
       cloud.bundleError = "no bundle at or above the high-water mark";
@@ -158,5 +175,45 @@ describe("home (§9.2)", () => {
     await settle();
     expect(asked()).toBe(before);
     expect(page.clock.pending).toBe(0);
+  });
+});
+
+describe("settings: this device (§9.2)", () => {
+  it("says what this device may do in plain words, with each scope as the title", async () => {
+    const page = await home();
+    page.go("/settings");
+    const scopes = (): Element[] => [...page.root.querySelectorAll('section[aria-labelledby="this-device"] li')];
+    await page.until(() => scopes().length > 0, "the scopes");
+    // The fake hub pairs a phone with templates:launch and jobs:read.
+    expect(scopes().map((li) => li.textContent)).toEqual(["Start apps", "See jobs"]);
+    expect(scopes().map((li) => li.getAttribute("title"))).toEqual(["templates:launch", "jobs:read"]);
+    expect(page.root.querySelector('section[aria-labelledby="this-device"] code')).toBeNull();
+  });
+
+  it("has plain words for every scope, and shows a scope it does not know as it is", () => {
+    expect(["nodes:read", "templates:launch", "blobs:write", "nodes:invite"].map(scopeWords)).toEqual([
+      "See your PCs",
+      "Start apps",
+      "Upload files",
+      "Add PCs",
+    ]);
+    // Every scope of the hub (p2pc_proto::api::Scope::ALL) has words of its own.
+    const all = [
+      "admin",
+      "jobs:write",
+      "jobs:read",
+      "nodes:read",
+      "nodes:write",
+      "services:connect",
+      "templates:launch",
+      "blobs:write",
+      "nodes:invite",
+      "nodes:join",
+    ];
+    const words = all.map(scopeWords);
+    expect(words.filter((word, i) => word === all[i])).toEqual([]);
+    expect(new Set(words).size).toBe(all.length);
+    expect(scopeWords("later:scope")).toBe("later:scope");
+    expect(scopeWords("constructor")).toBe("constructor");
   });
 });

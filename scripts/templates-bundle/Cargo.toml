@@ -22,7 +22,7 @@ data-encoding.workspace = true
 # minisign signing and verification (the release key's format, spec §5.1). The one new dependency of this crate; see the
 # workspace manifest.
 minisign.workspace = true
-p2pc-proto = { version = "0.1.0", path = "../../crates/p2pc-proto" }
+p2pc-proto = { version = "0.2.0-beta.1", path = "../../crates/p2pc-proto" }
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

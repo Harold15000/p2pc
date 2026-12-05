@@ -22,7 +22,7 @@ exclude = ["apps/desktop/src-tauri"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.99"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 publish = false
 
 # Later tasks add more dependencies here. Only what the stubs use today is listed.
