@@ -960,11 +960,16 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Only jobs in this state: `queued`, `assigned`, `running`, `succeeded`, `failed`, `timed_out`, `cancelled` or\n`lost`.",
+            "description": "Only jobs in one of these states: `queued`, `assigned`, `running`, `succeeded`, `failed`, `timed_out`,\n`cancelled` or `lost`. Repeat the parameter for several states (`status=queued&status=running`); one value\nthat is not a state is a `422`.",
             "required": false,
             "schema": {
-              "type": "string"
-            }
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
           },
           {
             "name": "node_id",

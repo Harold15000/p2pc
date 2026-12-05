@@ -677,6 +677,99 @@ async fn list_filters_by_status_and_node() {
     }
 }
 
+/// T2-19: `status` may be repeated, for the jobs in any of those states (a single `status` works as before). Every
+/// other parameter still comes at most once, and an unknown one is still refused.
+#[tokio::test]
+async fn list_takes_a_repeated_status() {
+    let app = TestApp::new().await;
+    let a = create(&app, body()).await["id"].as_str().unwrap().to_string();
+    let b = create(&app, body()).await["id"].as_str().unwrap().to_string();
+    let c = create(&app, body()).await["id"].as_str().unwrap().to_string();
+    assert_eq!(cancel(&app, &app.admin, &b).await.status, StatusCode::OK);
+    let node = p2pc_proto::ids::NodeId::generate().to_string();
+    sqlx::query("UPDATE jobs SET status = 'running', node_id = ? WHERE job_id = ?")
+        .bind(&node)
+        .bind(&c)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let listed = |query: String| {
+        let app = &app;
+        async move {
+            let r = app.get(&format!("/v1/jobs?{query}"), &app.admin).await;
+            assert_eq!(r.status, StatusCode::OK, "{query}: {:?}", r.body);
+            let mut ids = ids_of(&r.json());
+            ids.sort();
+            ids
+        }
+    };
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    assert_eq!(
+        listed("status=queued&status=running".into()).await,
+        sorted(vec![a.clone(), c.clone()])
+    );
+    assert_eq!(
+        listed("status=cancelled&status=succeeded&status=lost".into()).await,
+        std::slice::from_ref(&b)
+    );
+    // The same state twice is the same filter; with the other filters, in any order.
+    assert_eq!(
+        listed("status=queued&status=queued".into()).await,
+        std::slice::from_ref(&a)
+    );
+    assert_eq!(
+        listed(format!("status=running&node_id={node}&status=queued")).await,
+        std::slice::from_ref(&c)
+    );
+    assert_eq!(
+        listed("status=queued&status=running&kind=service".into()).await,
+        Vec::<String>::new()
+    );
+    // Pages keep the filter.
+    let first = app
+        .get("/v1/jobs?status=queued&status=running&limit=1", &app.admin)
+        .await
+        .json();
+    let cursor = first["next_cursor"].as_str().unwrap().to_string();
+    let second = app
+        .get(
+            &format!("/v1/jobs?status=queued&limit=1&status=running&cursor={cursor}"),
+            &app.admin,
+        )
+        .await
+        .json();
+    assert_eq!(second["next_cursor"], Value::Null);
+    let mut both = ids_of(&first);
+    both.extend(ids_of(&second));
+    assert_eq!(sorted(both), sorted(vec![a, c]));
+    // One value that is not a state makes the whole filter a 422 naming `status`.
+    for bad in ["status=queued&status=finished", "status=running&status="] {
+        let r = app.get(&format!("/v1/jobs?{bad}"), &app.admin).await;
+        let v = assert_problem(&r, StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!(v["errors"][0]["field"], "status", "{bad}: {v}");
+    }
+    // Every other parameter comes once; an unknown one is refused, by name.
+    for bad in [
+        "limit=1&limit=2",
+        "kind=batch&kind=service",
+        &format!("node_id={node}&node_id={node}"),
+        "cursor=a&cursor=b",
+        "limit=abc",
+    ] {
+        let r = app.get(&format!("/v1/jobs?{bad}"), &app.admin).await;
+        assert_problem(&r, StatusCode::BAD_REQUEST, "invalid_query");
+    }
+    let r = app.get("/v1/jobs?statuses=queued", &app.admin).await;
+    let v = assert_problem(&r, StatusCode::BAD_REQUEST, "invalid_query");
+    assert!(
+        v["detail"].as_str().unwrap().contains("unknown field `statuses`"),
+        "{v}"
+    );
+}
+
 #[tokio::test]
 async fn list_refuses_a_bad_cursor_or_limit() {
     let app = TestApp::new().await;

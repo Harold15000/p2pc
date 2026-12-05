@@ -181,6 +181,15 @@ async def test_list_paginates(aclient: AsyncClient, server: FakeServer) -> None:
     assert [r.url.params.get("cursor") for r in server.requests] == [None, "c2", "c3"]
 
 
+async def test_list_takes_several_states(aclient: AsyncClient, server: FakeServer) -> None:
+    server.on("GET", "/v1/jobs", {"items": [job_json("a")], "next_cursor": None})
+    jobs = [j async for j in aclient.jobs.list(status=["queued", "assigned", "running"])]
+    assert [j.id for j in jobs] == ["a"]
+    assert server.requests[0].url.params.get_list("status") == ["queued", "assigned", "running"]
+    with pytest.raises(ValueError, match="status"):
+        [j async for j in aclient.jobs.list(status=[])]
+
+
 async def test_cancel_outputs_and_job_convenience(aclient: AsyncClient, server: FakeServer) -> None:
     server.on("POST", "/v1/jobs", json_response(job_json("j"), 201))
     server.on("GET", "/v1/jobs/j", job_json("j", "succeeded", exit_code=0))

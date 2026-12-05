@@ -347,10 +347,10 @@ pub async fn find_by_idempotency_key(
 }
 
 /// Filters of [`list`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ListFilter {
-    /// Only jobs in this state.
-    pub status: Option<JobStatus>,
+    /// Only jobs in one of these states; empty for every state.
+    pub statuses: Vec<JobStatus>,
     /// Only jobs of this node.
     pub node_id: Option<NodeId>,
     /// Only jobs of this kind (H2 §7.2).
@@ -446,6 +446,13 @@ pub async fn list(
     limit: u32,
 ) -> Result<Vec<JobRow>, StoreError> {
     let (at, id) = after.map_or((None, None), |c| (Some(c.created_at), Some(c.job_id.to_string())));
+    // ?3: a JSON array of the states, `NULL` for every state.
+    let statuses = if filter.statuses.is_empty() {
+        None
+    } else {
+        let names: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
+        Some(json(&names, "jobs.status")?)
+    };
     // ?9: 1 for the template view. ?10, ?11: the launcher's key or device. ?12: a JSON array of singleton ids.
     let (template_view, launcher, singletons) = match visible {
         Visibility::Project => (false, (None, None), "[]".to_string()),
@@ -460,7 +467,7 @@ pub async fn list(
     };
     let rows: Vec<Raw> = sqlx::query_as(select_jobs!(
         "WHERE account_id = ?1 AND project_id = ?2 \
-           AND (?3 IS NULL OR status = ?3) \
+           AND (?3 IS NULL OR status IN (SELECT value FROM json_each(?3))) \
            AND (?4 IS NULL OR node_id = ?4) \
            AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND job_id > ?6)) \
            AND (?8 IS NULL OR kind = ?8) \
@@ -471,7 +478,7 @@ pub async fn list(
     ))
     .bind(account_id.to_string())
     .bind(project_id.to_string())
-    .bind(filter.status.map(|s| s.as_str()))
+    .bind(statuses)
     .bind(filter.node_id.map(|n| n.to_string()))
     .bind(at)
     .bind(id)
