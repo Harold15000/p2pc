@@ -268,7 +268,10 @@ A device key is never derived from, or sent to, anything else. Losing it means p
 3. The hub answers `Paired{device_id, hub_name, account_id, scopes, server_version, api_version}` or `PairError{code}`
    with `code` one of `invalid_ticket` (unknown, expired, revoked or used: one code for all, as H1 §5), `rate_limited`,
    `hub_too_old`. Then it closes the connection. `rate_limited` and `hub_too_old` are reserved and not sent in H2: a
-   NodeId or prefix over its limit is closed with no detail (below), and `Pair` carries no version.
+   NodeId or prefix over its limit is closed with no detail (below), and `Pair` carries no version. `hub_name` is the
+   name set with `PATCH /v1/server` (§7.3), and empty while the hub has none (a hub made by plain `init` that nobody
+   named). Wherever an app shows the hub's name (the pairing page's "Paired with …", the home page, Settings, the invite
+   pages), an empty name is shown as "your cloud".
 4. The device stores `device_id`, the hub NodeId and relays, and from then on uses `p2pc/device/1` (§6.3).
 5. The desktop app that showed the QR polls `GET /v1/devices` and shows "Paired: iPhone (Safari) — not you? Revoke".
 
@@ -281,8 +284,8 @@ with no answer) or an unknown message type (answered `unsupported_message`); a c
 deadline is not counted.
 
 **The limits shed load; they never lock the owner out.** A flood can fill the connection slots and delay a valid
-`Pair` (the device retries with backoff while its ticket is valid), but the hub never refuses a request with a valid
-ticket because other requests failed:
+`Pair` (the device retries with backoff while its ticket is valid, for at most 60 minutes, the longest life of a
+ticket), but the hub never refuses a request with a valid ticket because other requests failed:
 - every `Pair` that gets a slot is checked against the hub's rows (one hash and one indexed lookup), and a valid ticket
   pairs whatever the failure counters say;
 - failed pairings are counted per NodeId (10 a minute) and per **ticket-hash prefix** (the first 16 bits of the
@@ -329,17 +332,18 @@ would need a rendezvous service to resolve it, which H2 does not have (D4). So:
      in memory only, and shows a QR code: `https://<web app origin>/invite#p2pc_inv_<base32: listener NodeId, agent
      NodeId, relays, 16-byte code, listener commitment, expiry (15 min)>`. The **listener commitment** is
      `BLAKE3("p2pc-join-commit-v1" || listener nonce)`: the QR carries the commitment, never the nonce.
-  3. The owner scans it with the paired phone. The phone relays the invite to the hub as a **join request**:
-     `POST /v1/nodes/join-requests {listener_node_id, iroh_node_id, invite_expires_at, listener_commitment}` (all four
-     copied from the QR) with the narrow scope **`nodes:invite`**, which the default phone profile has (§5.5). The hub
-     refuses with `422 invalid_join_request` a request whose `invite_expires_at` is not within
-     `(now, now + 15 min + 120 s]` on the hub's clock (120 s of clock skew between the two PCs), whose
+  3. The owner scans it with the paired phone. The web app takes the invite out of the address bar at start, as it does
+     a ticket (§5.2), and goes on only after the owner taps "Add this PC". The phone relays the invite to the hub as a
+     **join request**: `POST /v1/nodes/join-requests {listener_node_id, iroh_node_id, invite_expires_at,
+     listener_commitment}` (all four copied from the QR) with the narrow scope **`nodes:invite`**, which the default
+     phone profile has (§5.5). The hub refuses with `422 invalid_join_request` a request whose `invite_expires_at` is
+     not within `(now, now + 15 min + 120 s]` on the hub's clock (120 s of clock skew between the two PCs), whose
      `listener_node_id` or `iroh_node_id` is not a valid Ed25519 public key (32 bytes that decode to a curve point), or
-     whose commitment is not 32 bytes. Otherwise it draws a 32-byte **hub nonce** from its CSPRNG, stores it in the
-     row and answers `201 {id, expires_at, hub_nonce}`; the request starts `awaiting_reveal`. The request carries no
-     secret, expires 15 minutes after it was created, and gives the phone nothing yet. Limits (`429` beyond): at most 4
-     open per account, at most 2 open per requesting device, and at most 6 created per device per hour, so one stolen
-     phone cannot keep every slot filled (open: `awaiting_reveal`, `pending` or `approved` and not yet delivered).
+     whose commitment is not 32 bytes. Otherwise it draws a 32-byte **hub nonce** from its CSPRNG, stores it in the row
+     and answers `201 {id, expires_at, hub_nonce}`; the request starts `awaiting_reveal`. The request carries no secret,
+     expires 15 minutes after it was created, and gives the phone nothing yet. Limits (`429` beyond): at most 4 open per
+     account, at most 2 open per requesting device, and at most 6 created per device per hour, so one stolen phone
+     cannot keep every slot filled (open: `awaiting_reveal`, `pending` or `approved` and not yet delivered).
   4. **Reveal.** The phone dials the listener on `p2pc/invite/1` with its device endpoint and sends
      `InviteOpen{code, hub_node_id, hub_nonce}`. The app checks the code (constant time), keeps the hub NodeId, the hub
      nonce and the phone's NodeId, and answers `InviteReveal{listener_nonce}`. It answers one `InviteOpen` only: from
@@ -394,10 +398,13 @@ would need a rendezvous service to resolve it, which H2 does not have (D4). So:
      `created_at` on the hub's clock, whatever state the expiry sweep has left it in, so how long a token can be
      minted never depends on when the sweep runs. The hub refuses a `Join` with a bound token from any other NodeId
      with H1's invalid-token answer, and does not consume the token. A phone that loses that answer opens a new
-     request. The phone dials the listener on `p2pc/invite/1` again and sends `Invite{code, join_token, hub_name}`.
-     The app checks the code (constant time, single use), that the dialler is the NodeId of the `InviteOpen` and that
-     the join token names the hub NodeId of the `InviteOpen` (else `InviteError{code:"hub_mismatch"}`, and the app
-     shows "This invite is for another cloud: do not join"), and answers `InviteAck{}`.
+     request. The phone dials the listener on `p2pc/invite/1` again and sends `Invite{code, join_token, hub_name}`
+     (`hub_name` from the hub's `GET /v1/server`, empty when the hub has none, §5.3). The app checks the code (constant
+     time, single use), that the dialler is the NodeId of the `InviteOpen` and that the join token names the hub NodeId
+     of the `InviteOpen` (else `InviteError{code:"hub_mismatch"}`, and the app shows "This invite is for another cloud:
+     do not join"), and answers `InviteAck{}`. A phone that abandons a join before the token (the owner leaves the page
+     or cancels while the request is `awaiting_reveal` or `pending`) withdraws the request with `DELETE
+     /v1/nodes/join-requests/{id}`, so it does not hold one of the device's open requests for 15 minutes.
   7. The phone and the new PC then show a second check phrase, the **hub phrase**: 6 words from a fixed 2,048-word list,
      the BIP-39 English list (every phrase takes the first 66 bits of its 32-byte BLAKE3 output, most significant bit
      first, 11 bits per word; NodeIds enter every phrase hash as their 32 raw key bytes), derived from
@@ -510,7 +517,8 @@ would need a rendezvous service to resolve it, which H2 does not have (D4). So:
   revocation and for an expiry too, including upgraded port connections and log follows that carry traffic.
 - **Unknown or revoked device.** A device is live while it is neither revoked nor past its `expires_at`. A
   `p2pc/device/1` connection from a NodeId that is not a live device gets the same close code (`not_paired`) whether
-  it was never paired, revoked, expired or belongs to nothing. Revoked and expired rows are kept.
+  it was never paired, revoked, expired or belongs to nothing. Revoked and expired rows are kept. For the device the
+  answer is final: it stops dialling, and only pairing again brings it back.
 - **`last_seen_at`** is written at most once a minute, as H1 `last_used_at`.
 - **Node approval.** A node row records `enrolled_by` (the principal that minted its join token) and `approval`
   (`approved` or `pending_approval`).
@@ -705,6 +713,10 @@ the stream with the error code `unsupported_stream` (QUIC code 3), never the con
   (`port_idle_s`, §7.4).
 - **Blob integrity.** The agent hashes what it receives and refuses a mismatch (`error="input_integrity"`, a
   `start_failed`-class error, H1 §9 "Podman failures are not job exits").
+- **Other blob failures** use H1's job errors: a refusal by the hub (`stale_lease`, `not_referenced`, `gone`) or a blob
+  that does not fit the job's disk is `invalid_input`; a fetch that failed on the way every time, or a local write
+  failure, is `sandbox_setup`. A transport failure is tried again, at most 3 tries in all, each after the agent's
+  session changes, or after 30 s on the same session if it is still up; a refusal or a mismatch is never tried again.
 
 ### 6.2 Pairing and invite messages
 
@@ -751,6 +763,7 @@ first phone that opens it:
   - **Reserved for `admin`:** 32 of the 96 (`device_stream_admin_reserve`) are usable only by devices with the `admin`
     scope, so paired phones, together, hold at most 64 and can never take the slots of the hub PC's app, which is how
     a device gets revoked. The reserve must be at least `device_streams_per_device`, and below the budget.
+  - **Refused streams:** a stream beyond one of these caps is reset with QUIC code 1, and the connection stays.
   - **Idle limits:** a streaming route keeps H1's 60 s idle limit; an upgraded port connection on `p2pc/device/1`
     closes after `port_idle_s` (default 600 s, §7.4) with no byte in either direction (the web app opens a new one
     per chat request). A misbehaving phone that leaves streams open therefore gives them back within 10 minutes, and
@@ -840,7 +853,7 @@ meaning). For batch jobs every H1 rule holds exactly.
 | `service.idle_timeout_s` | `null` (never) or 300-604,800. Default 3,600. Idle = no open port connection and no byte forwarded for that long, measured by the hub (§7.4). `null` is allowed only because the wall-clock limit (`timeout_s`) always applies. |
 | `service.restart` | `"never"` or `"on_node_loss"` (default). See §7.2. |
 | `volumes` | Allowed only when `kind = "service"` or the job comes from a template launch (§4.3, "Sandbox and hard rules"); otherwise `422 volumes_not_allowed`. 0-4 entries. `name`: `[a-z0-9][a-z0-9._-]{0,62}`, or `tpl:<template id>/<name>`, which only a launch of that template may use (SI-H2-9). `name` is a label, never a path: the agent derives the directory (§11.3). `mount`: absolute, under `/volumes/`, no `..`, not a prefix of another mount. `max_mb` (required): 64-262,144. Two entries may not share a name. |
-| `inputs` | 0-32 entries `{path, blob}`. `path` follows the `files` path rules (under `/inputs`, no `..`, no path a directory of another, no clash with `files`). `blob` is `sha256:<64 lowercase hex>` and must exist in the caller's account when the job is created (`422 unknown_blob`). When `inputs` is not empty, the sum of blob sizes and inline `files` must fit in `resources.disk_mb` minus 64 MiB (`422 inputs_exceed_disk`). |
+| `inputs` | 0-32 entries `{path, blob}`. `path` follows the `files` path rules (under `/inputs`, no `..`, no path a directory of another, no clash with `files`). `blob` is `sha256:<64 lowercase hex>` and must exist in the caller's account when the job is created (`422 unknown_blob`). When `inputs` is not empty, the sum of blob sizes and inline `files` must fit in `resources.disk_mb` minus 64 MiB (`422 inputs_exceed_disk`). On the node, the blob inputs also count against the job's disk limit while it runs (inline `files` keep H1's rule). |
 | `template` | Read-only. Set by `POST /v1/templates/{id}/launch` (`{id, version, pull}`, §7.6); a client that sends it gets `422 read_only_field`. |
 | `resources.gpu` | 0 or 1, as H1. |
 | `retry.max_attempts` | 1-5, as H1. `batch`: H1, unchanged (default 2; attempts are consumed only by node loss). **Changed for `service`:** default 3, and it counts **consecutive attempts that never became healthy**, with at most 5 node-loss restarts in any 24 h whatever the count (§7.2). `jobs.max_attempts` stores the value for both kinds. |
@@ -892,9 +905,11 @@ The Lease frame limit (1 MiB, H1 §6) still applies to the whole job; blob input
   last_activity_at, idle_deadline, deadline, cap_deadline, restarts_24h, setup}`; `setup` is the hub's model pull of
   §7.6 (`{state: "pulling"|"done"|"failed", completed_mb, total_mb, tries, reason}`, `reason` one of `error_line`,
   `bad_line`, `eof`, `stream_broken`, `deadline` when `failed`; `total_mb` is `null` until known; `setup` is `null` for
-  a job without one); `health` is `null` while the service is not running; `idle_deadline` is `null` while a connection
-  is open or when `idle_timeout_s` is `null`; `deadline` is when `timeout_s` ends the current attempt; `cap_deadline` is
-  when today's cap reservation runs out (§12), `null` for an uncapped principal. `GET /v1/jobs` gains the filter `kind`.
+  a job without one, and while no attempt runs (`queued`, `assigned`); each attempt starts with `pulling` and `tries` 0,
+  so the idle cancel also waits before the first try; once the job has ended, only `done` or `failed` is shown);
+  `health` is `null` while the service is not running; `idle_deadline` is `null` while a connection is open or when
+  `idle_timeout_s` is `null`; `deadline` is when `timeout_s` ends the current attempt; `cap_deadline` is when today's
+  cap reservation runs out (§12), `null` for an uncapped principal. `GET /v1/jobs` gains the filter `kind`.
 
 ### 7.3 Endpoints added
 
@@ -905,8 +920,8 @@ The Lease frame limit (1 MiB, H1 §6) still applies to the whole job; blob input
 | `HEAD /v1/blobs/{sha256}` | blobs:write or jobs:read | `200` with `Content-Length` if the caller's account has it, else `404`. |
 | `GET /v1/blobs` | jobs:read | `{sha256, size, created_at, referenced_by, expires_at}` (`referenced_by`: the number of jobs that reference it), cursor pagination; the list also carries the account's `total_bytes` and `quota_mb` (§12). |
 | `DELETE /v1/blobs/{sha256}` | blobs:write | Removes the caller's claim (an `admin`: every claim); a caller without a claim gets `403 forbidden`, unless it is `admin` (§7.5). `409 blob_in_use` while a non-terminal job references it. |
-| `GET /v1/volumes` | nodes:read | `{name, node_id, size_mb, max_mb, last_used_at, in_use_by}` from the latest `VolumeReport`s. |
-| `DELETE /v1/volumes/{node_id}/{name}` | admin | Sends `VolumeDelete`. `{name}` is one percent-encoded path segment: a `tpl:` name is sent as `tpl%3Aprivate-chat%2Fmodels`, and the hub decodes the segment once and validates the result with §7.1's name rule (`404` for an unknown volume). `409 volume_in_use`; `503 node_offline` (the deletion is not queued). A route test and a CLI test (`p2pc volumes rm`) cover a `tpl:` name. |
+| `GET /v1/volumes` | nodes:read | `{name, node_id, size_mb, max_mb, last_used_at, in_use_by}` from the latest `VolumeReport`s; `max_mb` is that of the job that last mounted the volume on that node, `0` when the hub knows no such job. |
+| `DELETE /v1/volumes/{node_id}/{name}` | admin | Sends `VolumeDelete`; `204`. `{name}` is one percent-encoded path segment: a `tpl:` name is sent as `tpl%3Aprivate-chat%2Fmodels`, and the hub decodes the segment once and validates the result with §7.1's name rule (`404` for an unknown volume or a segment that is not a volume name). `409 volume_in_use` (the node's last report names a holder, or a lease still on that node belongs to a job with that volume); `503 node_offline` (the deletion is not queued), also for a node whose agent did not declare `volumes`. A route test and a CLI test (`p2pc volumes rm`) cover a `tpl:` name. |
 | `GET /v1/templates` | jobs:read or templates:launch | `{bundle_version, templates, bundle_error}`: the loaded template bundle (§7.6), each template without its `spec` and `allowed_routes`; an empty list and `bundle_error` when no bundle can be loaded. |
 | `POST /v1/templates/{id}/launch` | templates:launch | `{params, idempotency_key?}` → `201` with `Job`, or `200` with the running instance of a `singleton` template. |
 | `POST /v1/devices/pairing-tickets`, `GET …`, `DELETE …/{id}` | admin | §5.2 (body `{label?, scopes?, daily_unit_cap?, allowed_images?, expires_in_s?, device_expires_in_s?, blobs_quota_mb?}`). `POST` returns `{ticket, url, expires_at}` once; the hub builds `url` from its `[devices] web_app_origin` setting, and without one answers `503 web_app_origin_unset`. |
@@ -921,7 +936,7 @@ The Lease frame limit (1 MiB, H1 §6) still applies to the whole job; blob input
 | `DELETE /v1/nodes/join-requests/{id}` | admin, or the requesting device | Reject or withdraw an `awaiting_reveal` or `pending` request; any other state gets `409 join_request_closed`. |
 | `POST /v1/nodes/{id}/approve` | admin | Approves a `pending_approval` node (idempotent); audited `node_approved` (§5.5). |
 | `GET /v1/server` | any principal | H1 fields plus `api_version` (integer, 2 for H2; absent means 1), `min_web_version`, `hub_name`, `max_blob_mb` (§7.5). |
-| `PATCH /v1/server` | admin | `{hub_name}` (1-64 printable characters). |
+| `PATCH /v1/server` | admin | `{hub_name}` (1-64 printable characters, at most 128 bytes in UTF-8, with no control, invisible or bidirectional character, so that `Paired` and `Invite` can carry it; else `422 validation_failed`) → `200` with the new `ServerInfo`, as `GET /v1/server`. |
 
 No endpoint returns blob contents: the hub is not a file store.
 
@@ -933,8 +948,8 @@ No endpoint returns blob contents: the hub is not a file store.
   HTTP request instead (below). A connect that is not such an upgrade, or has a body, gets `400 upgrade_required`.
 - **Errors before the upgrade:** `404` (unknown job, or not visible to the principal), `409 service_not_running`,
   `409 service_not_ready` (health is `starting`; `?wait_ready=true` waits up to 30 s instead),
-  `422 port_not_exposed`, `429 too_many_connections`, `502 node_unreachable` (the hub could not open the stream or the
-  agent answered `PortOpenAck{ok:false}`; the agent's `reason` is in `detail`).
+  `422 port_not_exposed`, `429 too_many_connections`, `502 node_unreachable` (the hub could not open the stream, the
+  agent did not answer within 45 s, or it answered `PortOpenAck{ok:false}`; the agent's `reason` is in `detail`).
 - **The same endpoint serves every client:** devices over `p2pc/device/1`, API keys over TCP REST or `p2pc/http/1`
   (H1 tunnel) and behind a TLS reverse proxy that passes upgrades. One code path, one authorization check
   (SI-H2-5): `services:connect` for any service of the caller's project, or `templates:launch` for a template service
@@ -985,7 +1000,7 @@ No endpoint returns blob contents: the hub is not a file store.
 - **Client helpers.** `p2pc service connect <job> --port <p> [--listen 127.0.0.1:<local>]` listens locally and opens
   one upgraded connection per accepted TCP connection; the Python SDK has `client.services.connect(job, port)` (a
   context manager returning a local port); the web app and the desktop app use `p2pc-device`'s
-  `open_port(job, port) → duplex stream`.
+  `open_port(job, port, wait_ready) → duplex stream` (`wait_ready` is the route's `?wait_ready=true`).
 - **What the hub sees.** The hub relays service bytes in clear text between two encrypted transports. It is the owner's
   own hub, inside the owner's own PC; §15.2 lists it anyway.
 
@@ -1080,8 +1095,9 @@ No endpoint returns blob contents: the hub is not a file store.
 - **Bundle.** CI compiles `templates/*.toml` (with `templates/bundle.toml`, which holds `bundle_version` and
   `min_hub_version`) into `templates.json` and signs it with the release key (minisign, §5.1; the trusted comment is
   `p2pc-templates bundle_version=<n>`, equal to the bundle's version). The hub embeds the bundle of its own release. It
-  may load a newer bundle from `<data>/templates/` (put there by the desktop app's updater, §14.1). This lets a security
-  fix move an image digest without a hub release, so the hub also refuses to go back (anti-rollback):
+  may load a newer bundle from `<data>/templates/` (`templates.json` and `templates.json.minisig`, the names of the
+  published files, put there by the desktop app's updater, §14.1). This lets a security fix move an image digest without
+  a hub release, so the hub also refuses to go back (anti-rollback):
   - **High-water mark.** The hub stores, in its database, the `bundle_version` and SHA-256 of the highest bundle it
     has ever loaded (`template_bundle_state`, §13), written in the same step that makes the bundle current. A hub
     upgrade whose embedded bundle is above the mark raises it at start.
@@ -1093,8 +1109,9 @@ No endpoint returns blob contents: the hub is not a file store.
     mark. If neither reaches the mark (the file at the mark was deleted or damaged), the hub serves no template:
     `GET /v1/templates` returns an empty list with `bundle_error`, a launch gets `503 templates_unavailable`, and the
     desktop app's next update check fetches the current bundle again (§14.1). An older bundle is never served.
-  - The hub reads `<data>/templates/` at start and every 60 s; a bundle that becomes current is audited as
-    `template_bundle_loaded` with its version.
+  - The hub reads `<data>/templates/` at start and every 60 s, and decides again from what is on disk each time. A
+    bundle that raises the high-water mark is audited as `template_bundle_loaded` in the owner's account, with its
+    version and its source (embedded or file); loading the same bundle again, after a restart, is not audited.
 - **Launch.** `POST /v1/templates/{id}/launch` validates `params` against the template (unknown parameter, wrong type or
   out of bounds → `422 invalid_params`), builds the JobSpec through the parameter targets, sets
   `template: {id, version, pull}` (`pull` is the value of the template's `pull` parameter, `null` without one) and
@@ -1102,24 +1119,29 @@ No endpoint returns blob contents: the hub is not a file store.
   `singleton` template, a launch while an instance is `queued`, `assigned` or `running` returns that instance (`200`),
   unless it sets the `pull` parameter to a value other than the instance's `template.pull`: then it gets
   `409 singleton_running` with the instance's id and model in `detail`. Any principal with `templates:launch` in that
-  account and project may also stop it (§7.2).
+  account and project may also stop it (§7.2). With an `idempotency_key`, the launch is compared by template id, version
+  and `params` as sent (not by the built JobSpec): the same launch returns its job (`200`), another one gets H1's `409
+  idempotency_conflict`.
 - **Model download.** Models reach a template's volume only from the hub, never from a non-`admin` principal: every
   non-`admin` connection to a template service is filtered by its `allowed_routes` (§7.4), which never include a
   model-writing route; only an `admin` principal's raw connection can write a model. The model is the job's
   `template.pull`, stored with the job, so hub restarts and node-loss restarts keep it.
   - **Trigger.** Per attempt: whenever the attempt is healthy, its `setup.state` is neither `done` nor `failed` and no
     pull of the hub is running for it, the hub sends one `POST /api/pull {"model": <template.pull>, "stream": true}` to
-    the service through the bridge and reports its progress as `service.setup` (§7.2). The hub checks this when an
-    attempt becomes healthy and, after a hub restart, for every running attempt; a try that was running when the hub
-    stopped counts as failed with `stream_broken`. A new attempt starts with a fresh `setup`.
+    the service's first port through the bridge (`Host: 127.0.0.1:<port>`) and reports its progress as `service.setup`
+    (§7.2). The hub checks this when an attempt becomes healthy and, after a hub restart, for every running attempt; a
+    try that was running when the hub stopped counts as failed with `stream_broken`. A new attempt starts with a fresh
+    `setup`.
   - **Reading.** The answer is untrusted: lines of at most 4 KiB, of which only `status`, `completed`, `total` and
-    `error` are read. The pull is `done` only on a final line whose `status` is `"success"`. A try fails on a line
-    with `error` (`error_line`), a longer or malformed line (`bad_line`), the end of the stream without that line
-    (`eof`), a broken stream (`node_unreachable`, an agent reconnect, a hub restart: `stream_broken`), or 2 h after
-    the try started (`deadline`).
+    `error` are read. A status other than `200` fails the try (`error_line`). The pull is `done` only when the answer
+    ends and its last line has `status` `"success"`. A try fails on a line with `error` (`error_line`), a longer or
+    malformed line (`bad_line`), the end of the stream without that line (`eof`), a broken stream (`node_unreachable`,
+    an agent reconnect, a hub restart: `stream_broken`), or 2 h after the try started (`deadline`).
   - **Retry.** After a first failed try the hub retries once at once (`tries` = 2; Ollama resumes a partial download).
-    After a second failure `setup.state = "failed"` with its `reason`, and the hub does not pull again in that attempt;
-    the chat UI shows the reason and offers "Restart" (stop and launch again: a new job, §9.4).
+    A try starts only while the node's agent is connected: after an agent disconnect the retry runs when the agent is
+    back with the lease. A stop request ends the pull. After a second failure `setup.state = "failed"` with its
+    `reason`, and the hub does not pull again in that attempt; the chat UI shows the reason and offers "Restart" (stop
+    and launch again: a new job, §9.4).
 - **Launch by a capped principal** (one with a `daily_unit_cap`). The launch is checked against the cap before the job
   exists, and refused with H1's `402 cap_exceeded` and a `detail` that names the template, the units it needs and
   the units left today, so the UI can say "Your daily limit does not allow <template>". A batch template passes when
@@ -1314,7 +1336,7 @@ output) apply to every new command.
 |---|---|---|---|
 | `setup` | First run not finished | grey | install |
 | `sharing` | Node online, taking work | green | resume, start, setup done |
-| `paused` | Node online, takes no new work; running jobs and services continue | yellow | "Pause"; on the hub PC, "Stop sharing this PC" |
+| `paused` | Node online, takes no new work; running jobs and services continue | yellow | "Pause"; on the hub PC, "Stop sharing this PC", and `node_removed` (§8.8) |
 | `stopped` | Distro terminated, task disabled; nothing runs. On the hub PC the whole cloud is offline | grey | "Stop sharing" / "Turn off my cloud" |
 | `updating` | §14 | blue | update |
 | `attention` | An error needs the user (§8.8) | red | an error whose §8.8 row says `attention` |
@@ -1378,9 +1400,10 @@ output) apply to every new command.
 
 ### 8.7 Uninstall
 
-The NSIS uninstaller runs `P2PC.exe --uninstall-cleanup` before it removes the app's files. Cleanup, in order, each
-step logged to `%TEMP%\p2pc-uninstall-<time>.log` (the only file left afterwards, and deleted by Windows' own temp
-cleanup):
+The NSIS uninstaller runs `P2PC.exe --uninstall-cleanup` before it removes the app's files. An uninstaller started by
+the installer of a newer version (the app's update, or a newer installer run by hand) skips the cleanup and keeps the
+node and the app's settings: the user is installing, not removing. Cleanup, in order, each step logged to
+`%TEMP%\p2pc-uninstall-<time>.log` (the only file left afterwards, and deleted by Windows' own temp cleanup):
 
 1. **Hub PC:** a confirmation that names the consequence ("This PC hosts your cloud. Uninstalling deletes your cloud:
    your phone and your other PCs will lose it.") with an explicit checkbox. Cancelling stops the uninstall. After
@@ -1393,7 +1416,8 @@ cleanup):
 3. Stop and delete the scheduled task "P2PC node" and its wrapper (H1 `-Uninstall`, exit 37 rule: if the task cannot
    be removed, stop here and tell the user).
 4. `wsl --unregister p2pc-node`: deletes the distro, its container images, volumes (model files) and, on the hub, the
-   cloud's database and blobs.
+   cloud's database and blobs. If it fails or times out, or the app cannot tell whether the distro is still registered,
+   stop here and tell the user: step 5 would delete the virtual disk of a registered distro.
 5. Delete `%LOCALAPPDATA%\P2PC\`: `wsl\`, `logs\`, `setup.json`, `device.key` and `backups\` with `install.ps1
    -Uninstall`'s default rule (H1 deploy README): verified upgrade backups (`p2pc-state-<time>.ok.tar`) are deleted,
    and the backup of an upgrade that failed (`p2pc-state-<time>.tar`) is **kept**, because it can be the only copy of
@@ -1423,7 +1447,7 @@ and the handling of a failed-upgrade backup.
 | `hub_gone` | `hub_unreachable` without a break for 14 days | "Your cloud is gone: remove P2PC from this PC, or join another cloud" | The app stops the watchdog (H1 `-Stop`: task disabled, distro terminated) and offers "Remove" (the uninstaller) or "Join another cloud" (§5.4). It never retries on its own again. |
 | `join_pending` | The node enrolled but is `pending_approval` (§5.5) | "Approve this PC in the P2PC app on your hub PC", with the node phrase the hub PC shows | Waits; leaves the state on `NodeApproved` or the next `Welcome` |
 | `join_rejected` | Invite expired, used, revoked | "Ask for a new invite" | Stays at 4 |
-| `node_removed` | Agent exit 7 | "This PC was removed from your cloud" with "Join again" | `attention` |
+| `node_removed` | Agent exit 7 | "This PC was removed from your cloud" with "Join again" | `attention`. On the hub PC: `paused`, with the node marked removed; the hub keeps running (§8.5), keep-awake still holds (§8.6) and the only control is "Turn off my cloud" |
 | `agent_too_old` | Agent exit 6 | "Update needed" | runs the updater |
 | `gpu_unavailable` | `gpu_status` not `ok` | The H1 reason in words (driver, CDI) | warning only |
 
@@ -1464,11 +1488,11 @@ covers the hub PC's own token.
 - **Hosting.** The official build is deployed to a static host (Cloudflare Pages or Vercel) with the headers of §9.5.
   The same build runs from any static web server (a sample nginx config ships in `deploy/web/`). The host serves files
   only: no functions, no API, no database, no analytics.
-- **Stack.** TypeScript and Preact (MIT, about 4 KB at runtime), bundled with Vite (MIT) and `@preact/preset-vite`
-  (MIT). The router is a small in-house hash router, with no router dependency. *Decision (2026-12-04):* Preact over
-  Svelte for its smaller runtime and plain-TypeScript components. No CDN, no remote fonts, no third-party script.
-  `npm ci --ignore-scripts` with a lockfile; the licenses of all npm dependencies, build tools included, are checked
-  like `deny.toml`.
+- **Stack.** TypeScript and Preact (MIT, about 4 KB at runtime), bundled with Vite (MIT), whose built-in JSX
+  transform targets Preact (no Vite plugin for Preact). The router is a small in-house hash router, with no router
+  dependency. *Decision (2026-12-04):* Preact over Svelte for its smaller runtime and plain-TypeScript components. No
+  CDN, no remote fonts, no third-party script. `npm ci --ignore-scripts` with a lockfile; the licenses of all npm
+  dependencies, build tools included, are checked like `deny.toml`.
 - **Shared with the desktop app** (D3): the same components and pages; the desktop build swaps the WASM transport for
   Tauri commands into the native `p2pc-device`.
 - **Browsers (H, E9 decides):** iOS/iPadOS Safari 17+ (home-screen web app), Chrome on Android 120+, current desktop
@@ -1479,13 +1503,13 @@ covers the hub PC's own token.
 
 | Page | What |
 |---|---|
-| `/pair` | Reads the ticket from the fragment, clears it, pairs (§5.3), or explains the iOS steps (§9.3). Also "Scan pairing code" (camera, bundled QR decoder). |
-| `/invite` | Phone-assisted join of a PC (§5.4): sends the join request, exchanges the hub and listener nonces with the PC (§5.4 step 4), waits for the approval on the hub PC, shows the hub phrase, then hands over the join token. |
+| `/pair` | Reads the ticket from the fragment, clears it, pairs (§5.3), or explains the iOS steps (§9.3). Also "Scan pairing code" (camera, bundled QR decoder) and "Or paste the pairing link"; both accept a pairing link on any `https` origin, or a bare ticket (the relay check of §9.5 still applies). |
+| `/invite` | Phone-assisted join of a PC (§5.4): takes the invite from the address, the camera or a pasted link, sends the join request, exchanges the hub and listener nonces with the PC (§5.4 step 4), waits for the approval on the hub PC, shows the hub phrase, then hands over the join token. |
 | `/` (home) | Hub name and online state; PCs (name, online, sharing or paused, GPU); running template services of its template view (§5.5); shortcuts to the templates. |
 | `/chat` | The private chat (§9.4). |
 | `/transcribe` | Upload, launch, follow, read the transcript (§9.4). |
 | `/jobs` | Read-only list of the recent jobs it can see and their state: with the default profile, the template jobs this device launched and the shared `singleton` instances (template view, §5.5). |
-| `/settings` | This device (label, scopes, "Forget this cloud" = self-revoke and wipe), versions (web app, hub, API), relay in use, "How to verify this app" (§9.6). |
+| `/settings` | This device (label, scopes, "Forget this cloud" = self-revoke and wipe: the browser wipes when the hub revoked the device, answered `404 not_found` or closes it as `not_paired`; `409 last_admin_device` wipes nothing; any other outcome offers "Forget on this device only" with a warning that the hub still lists the device), versions (web app, hub, API), relay in use, "How to verify this app" (§9.6). |
 
 ### 9.3 Device key storage in the browser
 
@@ -1520,7 +1544,8 @@ covers the hub PC's own token.
 - **Private chat** (`ui = "chat"`).
   - Start: launches `private-chat` (singleton; launching again returns the running instance, and a different model
     gets `409 singleton_running`, so the UI says which model is running), shows `queued` reasons in
-    words ("Your GPU PC is off", "The GPU is busy"), then the health state.
+    words ("Your GPU PC is off", "The GPU is busy"), derived from `GET /v1/nodes`, or the hub's `reason` when the PCs
+    cannot be read or no case fits, then the health state.
   - First run: while the hub downloads the launch's model (§7.6), shows `service.setup`'s progress, with the size
     from the template (`download_mb`); on `failed`, its reason and a "Restart" action (§7.6); then lists models
     with `/api/tags`.
@@ -1533,7 +1558,9 @@ covers the hub PC's own token.
     `idle_timeout_s` stops it.
   - When the service has ended by itself, the page says why in words and offers "Restart" (a new launch): after
     `timed_out` ("The chat service ran for its 30-day limit"), `cap_reached` ("Your daily limit was reached") or
-    `lost` with `restart_limit` ("Your GPU PC kept going offline").
+    `lost` with `restart_limit` ("Your GPU PC kept going offline"), and likewise after `idle_timeout`, a `failed`
+    service (`health_check_failed` included), any other `lost` and a service that exited. Only a user's stop
+    (`cancelled` with `reason` `stopped`, or none) goes back to the plain start form.
 - **Transcribe** (`ui = "transcribe"`).
   - Pick an audio file (the file picker also offers recording on phones). The web app hashes it (WebCrypto SHA-256),
     `HEAD`s the blob, uploads it if missing (progress bar, warning above 200 MiB, §7.5), launches `transcribe` and
@@ -1559,16 +1586,20 @@ covers the hub PC's own token.
   Strict-Transport-Security: max-age=31536000
   ```
 
-  `index.html` repeats the CSP in a `<meta>` tag (without `frame-ancestors`, which only works as a header) so that a
-  host that drops headers still gets most of it. Trusted Types is enforced where the browser supports it; if the chosen
-  UI framework needs a Trusted Types policy, it gets exactly one named policy, reviewed, and the CSP names it instead
-  of `'none'`.
-- **Subresource Integrity** on every script and stylesheet `index.html` loads. It guards against a cache or edge that
-  alters a bundle, not against a host that also alters `index.html` (§9.6).
+  `connect-src` lists each relay origin twice, as `https://…` and as `wss://…`: not every browser of §9.1 matches a
+  `wss:` URL against an `https:` source. `index.html` repeats the CSP in a `<meta>` tag (without `frame-ancestors`,
+  which only works as a header) so that a host that drops headers still gets most of it. Trusted Types is enforced where
+  the browser supports it; if the chosen UI framework needs a Trusted Types policy, it gets exactly one named policy,
+  reviewed, and the CSP names it instead of `'none'`.
+- **Subresource Integrity** on every script and stylesheet `index.html` loads, and on the WebAssembly module, fetched
+  with its SHA-384 as the fetch's `integrity`. It guards against a cache or edge that alters a bundle, not against a
+  host that also alters `index.html` (§9.6).
 - **`connect-src` names the relays.** The official build lists the official relay origins and, during the beta, n0's
-  public relays. A pairing ticket whose relays are not allowed by this build's CSP is refused with a clear message:
-  "This cloud uses a relay that this copy of the web app does not allow. Use your own copy (§9.6)". Self-hosters
-  build with their own relay list (`P2PC_WEB_RELAYS` at build time).
+  public relays. A pairing ticket with a relay that this build's CSP does not allow is refused (every relay of the
+  ticket must be allowed, since the hub may be at home on any of them, and a ticket with no relay is refused too), with
+  a clear message: "This cloud uses a relay that this copy of the web app does not allow. Use your own copy.", which
+  links to "How to verify this app" in Settings (§9.6). Self-hosters build with their own relay list (`P2PC_WEB_RELAYS`
+  at build time).
 - **Untrusted content.** Model answers, job logs, file names, hub and device names are data. They are inserted with
   `textContent` or through a Markdown-subset renderer that builds DOM nodes (paragraphs, emphasis, lists, code blocks)
   and never produces HTML strings; links are shown as text with an explicit "Open" that asks first; no remote image
@@ -1582,11 +1613,14 @@ The host serves the code that holds the device key, so a host that serves modifi
 that load it. Mitigations, none of them complete:
 
 1. **Reproducible, signed builds.** CI builds `apps/web` with pinned toolchains. Every web build, including one
-   deployed between app releases, ships `web-manifest.json` with `web_version` (the build's version, monotonic),
-   `min_hub_version` (the oldest hub the build works with, §14.3) and every file's path and SHA-256, plus its
-   signature `web-manifest.json.minisig` made with the release key (§5.1). Both are served at the web app's origin
-   (`/web-manifest.json`) and published with the build on GitHub Releases. Anyone can rebuild and compare. The
-   release pipeline deploys a release's web build before it publishes the app update of that release (T2-34).
+   deployed between app releases, ships `web-manifest.json`, `{"web_version", "min_hub_version", "files": [{"path",
+   "sha256"}]}` (unknown fields ignored), with `web_version` (the build's version, semver, monotonic), `min_hub_version`
+   (the oldest hub the build works with, §14.3) and the path and SHA-256 of every file the host serves (not the manifest
+   and its signature, nor the host config files at the top of the build, `_headers` and `vercel.json`, which hosts do
+   not serve), plus its signature `web-manifest.json.minisig` made with the release key (§5.1) over the exact bytes,
+   with the trusted comment `p2pc-web web_version=<v> min_hub_version=<v>`. Both are served at the web app's origin
+   (`/web-manifest.json`) and published with the build on GitHub Releases. Anyone can rebuild and compare. The release
+   pipeline deploys a release's web build before it publishes the app update of that release (`scripts/release`, T2-52).
 2. **The desktop app verifies the deployed web app** against the manifest the origin serves, not only against its
    own release's build: at start and daily when the user turned automatic checks on (§8.2 step 1, hard rule 6), and
    otherwise only when the user clicks "Verify web app" in Settings. It fetches the manifest and its signature from
@@ -1621,7 +1655,9 @@ that load it. Mitigations, none of them complete:
    tickets, and no PC it helps enroll gets work without that approval (SI-H2-18, SI-H2-19).
 5. **The service worker** caches the app shell only; it never intercepts or caches API traffic (there is no HTTP API
    traffic in the browser: it all goes through iroh). Its updates are subject to the same host risk; the app shows the
-   version it runs in Settings.
+   version it runs in Settings. Under §9.5's `trusted-types 'none'` no policy can make the script URL that registering
+   it needs, so the app registers it only in browsers without Trusted Types; the others run without it (no offline
+   start).
 
 §15.2 lists the residual risk.
 
@@ -1658,9 +1694,10 @@ A chat needs well under 100 kbit/s; a blob upload is bounded by the relay (§7.5
   not inspect it. Limits: per-client rate limits, a connection cap, the PaaS spending cap, and an alert on egress
   volume. Budget and plan are owner decisions (O-3).
 - **Relay list updates.** The hub's relay list comes from its config (the app writes the official list of its
-  release). Devices store the list from their ticket and refresh it from `GET /v1/server` on every connection, so a
-  relay change reaches paired phones the next time they connect through a relay that still works. Keeping the old
-  relay alive for one release after a change is part of the release checklist.
+  release). Devices store the list from their ticket and refresh it from `GET /v1/server` on every connection (only from
+  an answer that names the hub of the connection, `node_id` and `address.server`; an empty list never replaces the
+  stored one), so a relay change reaches paired phones the next time they connect through a relay that still works.
+  Keeping the old relay alive for one release after a change is part of the release checklist.
 
 ### 10.3 Relay map rules
 
@@ -1671,7 +1708,9 @@ A chat needs well under 100 kbit/s; a blob upload is bounded by the relay (§7.5
 - **So:** agents and the desktop app use a relay map with at least one relay that offers QUIC address discovery (n0's
   public relays, or a self-hosted relay with TLS and UDP), plus our HTTP relay. `p2pc-net` validates the map: with no
   address-discovery relay, the agent logs a warning at start and `p2pc-agent doctor` says "jobs with internet access
-  will not start: no relay offers address discovery".
+  will not start: no relay offers address discovery" (a warning, not a blocking error). A URL does not say whether a
+  relay offers it: only n0's public relays count as offering it, a plain `http` relay never does, and for another
+  `https` relay it is unknown, so the warning then adds that a self-hosted relay offers it only with TLS and UDP.
 - **The hub's home relay must be one that browsers can reach and that the web app's CSP allows** (§9.5), because a
   phone reaches the hub through the hub's relay. In the official deployment the hub's relay map is our HTTP relay
   only; agents dial the hub through it whatever their own home relay is. **(H)** iroh 1.x picks a home relay from its
@@ -1840,6 +1879,8 @@ Volumes rest on the exception to hard rule 3 (§4.3, ADR-015 **Accepted**), in f
   `volumes_mb`, the agent evicts unused volumes, least recently used first. A
   volume whose `max_mb` exceeds `volumes_mb` makes the node ineligible, with a `reason`. The agent's `share.volumes_mb`
   defaults to 0 (no volumes) until the owner or the app sets it, and the agent declares `volumes` only from 64 MiB.
+  A node that does not report `volumes_mb` (an agent without `share_update`) is placed without this check; its agent
+  still enforces the budget.
 - **Retention.** An unused volume is deleted after `volume_retention_days` (an agent config key, 1-3,650, default 30),
   on `VolumeDelete`, and with the distro on uninstall. Under the H1 disk floor the agent evicts unused volumes before it
   kills jobs. Volumes of another account (from an earlier enrollment) are never mounted or reported, but expire and
@@ -2030,9 +2071,12 @@ Volumes rest on the exception to hard rule 3 (§4.3, ADR-015 **Accepted**), in f
 
 ### 14.1 The app
 
-- **Tauri's updater plugin** with `latest.json` on GitHub Releases, one file per channel (`beta`, `stable`). Signatures
-  are mandatory and cannot be disabled; the public key is compiled into the app [S5]. Windows install mode `passive`
-  (a progress window, no questions) [S5].
+- **Tauri's updater plugin** with `latest.json` on GitHub Releases, one file per channel (`beta`, `stable`). Each
+  channel is a pointer release, `channel-beta` or `channel-stable`, whose files each release replaces:
+  `https://github.com/<owner>/<repo>/releases/download/channel-<channel>/latest.json` (and `templates-latest.json`
+  beside it). A pre-release version goes to `beta`, a release to `stable`, and publishing never moves a channel to an
+  older release, image, web build or template bundle. Signatures are mandatory and cannot be disabled; the public key is
+  compiled into the app [S5]. Windows install mode `passive` (a progress window, no questions) [S5].
 - **The endpoint's answer is not signed;** only the artifact is [S11]. So:
   - artifacts are signed with the app version in the signature's trusted comment, and the app requires it
     (`requireSignedVersion`, tauri-cli ≥ 2.12 [S11]);
@@ -2047,22 +2091,31 @@ Volumes rest on the exception to hard rule 3 (§4.3, ADR-015 **Accepted**), in f
 - **Template bundles** (§7.6) travel the same way and are part of the update check, not a third kind of request: each
   release publishes `templates.json` and its minisign signature on GitHub Releases, and a bundle-only release (a
   security fix that moves an image digest) publishes them alone. The channel's `templates-latest.json` names the current
-  bundle's URL and `bundle_version`. The app on the hub PC fetches it in the same check, under the same opt-in
-  (automatically only when the user said yes; otherwise on "Check for updates"), carrying no identifier. When the named
-  version is above the hub's current one (`GET /v1/templates`), or the hub serves none, it downloads the bundle and its
-  signature, verifies the signature against the public key compiled into the app, and copies both into the distro's
-  `<data>/templates/` through `wsl.exe` with byte-exact pipes, as the upgrade does (§8.3): each file goes to the stdin
-  of a command run inside the distro, never through `/mnt/c` or `\\wsl$`. The hub verifies again and applies §7.6's
-  anti-rollback rule; the app's own check only saves a useless copy. Like `latest.json`, `templates-latest.json` is not
-  signed, so a stale or hostile endpoint can at most withhold a bundle or offer an older one, which the hub refuses.
+  bundle's URL and `bundle_version` (`{"bundle_version", "url", "signature_url"?}`; the signature is at `<url>.minisig`
+  unless `signature_url` names it), and the bundle's trusted comment and its own `bundle_version` must be that version.
+  The app on the hub PC fetches it in the same check, under the same opt-in (automatically only when the user said yes;
+  otherwise on "Check for updates"), carrying no identifier. When the named version is above the hub's current one (`GET
+  /v1/templates`), or the hub serves none, it downloads the bundle and its signature, verifies the signature against the
+  public key compiled into the app, and copies both into the distro's `<data>/templates/` through `wsl.exe` with
+  byte-exact pipes, as the upgrade does (§8.3): each file goes to the stdin of a command run inside the distro, never
+  through `/mnt/c` or `\\wsl$`, written under a temporary name and renamed into place after its hash checks, the
+  signature first (the hub decides again from the files at every reload, §7.6). The hub verifies again and applies
+  §7.6's anti-rollback rule; the app's own check only saves a useless copy. Like `latest.json`, `templates-latest.json`
+  is not signed, so a stale or hostile endpoint can at most withhold a bundle or offer an older one, which the hub
+  refuses.
 
 ### 14.2 The distro (agent, hub, image)
 
-- Each app release pins one node image version and its SHA-256 (§8.3). After the app updates, it upgrades the distro
-  with §8.3's state-preserving procedure.
+- Each app release pins one node image version and its SHA-256 (§8.3), and every release raises that version, so one
+  image version names one build whatever the channel; the image's `min_server_version` is the release's own version.
+  After the app updates, it downloads the pinned image (part of the update the user installed, not an update check) and
+  upgrades the distro with §8.3's state-preserving procedure. A failed upgrade leaves `updating` for the state the app
+  was in, shows the error and the full path of the kept backup in Settings, and is never retried on its own.
 - **Interruptions.** An upgrade stops the distro: running jobs are lost and retried (H1), services restart per §7.2,
   and on the hub PC the phone loses the cloud for about a minute **(H)**. If anything runs, the app asks: "Update now",
-  "Tonight at 03:00" or "Later" (at most 72 h, then it updates at the next moment with nothing running).
+  "Tonight at 03:00" (local time) or "Later" (at most 72 h, then it updates at the next moment with nothing running).
+  `p2pc-agent status --json` reports no running work, so a running agent, or an unknown status, counts as something
+  running.
 - **Order: hub first.** H1 upgrades servers before agents. The hub PC's app upgrades its distro (hub and local agent)
   as soon as it can. A joined PC's app reads the hub version (`Welcome.server_version`, shown by
   `p2pc-agent status --json`); if the new image's `min_server_version` is above it, it waits and shows "Waiting for your
@@ -2086,8 +2139,9 @@ Volumes rest on the exception to hard rule 3 (§4.3, ADR-015 **Accepted**), in f
   records it)**.
 - The Tauri updater's signature (§14.1) is independent of Authenticode, so updates are verified even while the
   installer is unsigned.
-- **A public H2 release requires Authenticode signing** of the installer, the app and the uninstaller. Which entity
-  signs, with what kind of certificate or signing service, and its cost are owner decisions (O-1).
+- **A public H2 release requires Authenticode signing** of the installer, the app and the uninstaller; the release
+  pipeline refuses a `stable` release without it. Which entity signs, with what kind of certificate or signing service,
+  and its cost are owner decisions (O-1).
 
 ### 14.5 From beta to public release
 
