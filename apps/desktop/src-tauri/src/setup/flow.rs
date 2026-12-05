@@ -29,6 +29,7 @@ use p2pc_wsl::image::Progress;
 use crate::core::CommandError;
 use crate::state::Role;
 use crate::tray::HUB_NOTICE;
+use crate::update::release::Release;
 
 use super::disk::{self, ShareRange};
 use super::errors::{SetupError, SetupErrorCode, SetupErrorView, from_check_failure};
@@ -39,6 +40,7 @@ use super::hub::{
 use super::record::{
     HubRecord, NetworkingMode, NodeRecord, PhoneOutcome, RecordError, RecordFile, SetupRecord, ShareRecord, Step,
 };
+use super::web_access::{self, WebAccess};
 
 /// The warning of §10.5 when WSL runs with mirrored networking.
 pub const MIRRORED_WARNING: &str = "WSL on this PC uses mirrored networking: devices on your network that know the \
@@ -202,6 +204,8 @@ pub struct Setup {
     device: Arc<dyn OwnerDevice>,
     /// `None`: in memory only (no `%LOCALAPPDATA%`).
     file: Option<RecordFile>,
+    /// This build's release values: the web app's origin and the relay lists (§10.2).
+    release: Release,
     /// One action at a time.
     op: Mutex<()>,
     /// An action holds the slot. Set and cleared by [`Setup::act`] and read by the view, which never touches `op`: a
@@ -299,6 +303,7 @@ impl Setup {
             hub,
             device,
             file,
+            release: Release::default(),
             op: Mutex::new(()),
             acting: AtomicBool::new(false),
             download: Mutex::new(()),
@@ -340,6 +345,13 @@ impl Setup {
             unreadable,
             ..Self::new(host, hub, device, file, record)
         }
+    }
+
+    /// The same flow for a build with these release values. Without them (a developer build), "Create my cloud" is
+    /// not available: the hub would have no web app to point a phone at.
+    pub fn with_release(mut self, release: Release) -> Self {
+        self.release = release;
+        self
     }
 
     /// A copy of the record.
@@ -762,14 +774,24 @@ impl Setup {
     // --- Step 4 ---
 
     /// Step 4, "Create my cloud": the hub's blob quota from the disk arithmetic, `p2pc-server init --owner-device`,
-    /// the quota in `server.toml`, `hub.enabled` and the task, the hub's name, the hub PC's own node joined with a
-    /// `pre_approved` token through stdin, then the node started. Each sub-step is recorded; "Try again" resumes at
-    /// the one that failed.
+    /// the quota in `server.toml`, then the release's web origin and relay list there (§10.2), `hub.enabled` and the
+    /// task, the hub's name, the hub PC's own node joined with a `pre_approved` token through stdin, then the node
+    /// started. Each sub-step is recorded; "Try again" resumes at the one that failed.
     pub fn create_cloud(&self) -> Result<SetupView, CommandError> {
         self.act(|s| {
             let record = s.at(Step::CreateOrJoin)?;
             let share = record.share.ok_or(CommandError::NotAllowed)?;
             let mut hub = record.hub.clone().unwrap_or_default();
+            // What the hub needs so that a phone can reach it (§10.2), checked before anything is created: a build
+            // that names no web app, or whose relay list its own web app does not allow, would make a cloud that no
+            // phone can pair with.
+            let access = match &hub.web_access {
+                Some(_) => None,
+                None => match release_access(&s.release) {
+                    Ok(access) => Some(access),
+                    Err(e) => return s.set_error(e),
+                },
+            };
             if record.hub.is_none() {
                 s.commit(|r| r.hub = Some(HubRecord::default()))?;
             }
@@ -844,6 +866,27 @@ impl Setup {
                     return s.set_error(e);
                 }
                 hub.quota_written = true;
+                save(s, &hub)?;
+            }
+
+            // `[devices] web_app_origin` and `[iroh] relays`, before the hub starts for the first time.
+            if let Some(access) = access {
+                if let Err(e) = s.host.set_web_access(&access) {
+                    return s.set_error(e);
+                }
+                // The hub's address names its relays: it is read again, for the app's own connection to its hub.
+                match s.host.hub_address() {
+                    Ok(address) => hub.server_address = Some(address),
+                    Err(e) => return s.set_error(e),
+                }
+                // A hub that an earlier build of this app started without them reads its config when it starts:
+                // restarted here, and recorded only then, so that "Try again" restarts it after a failure.
+                if hub.hub_enabled
+                    && let Err(e) = s.host.restart_node()
+                {
+                    return s.set_error(e);
+                }
+                hub.web_access = Some(access);
                 save(s, &hub)?;
             }
 
@@ -1022,6 +1065,19 @@ impl Setup {
 }
 
 /// Step 2a is offered: WSL is missing, or too old and 2a has not run yet.
+/// The web access "Create my cloud" writes: this release's web origin with its relay list, checked with the hub's
+/// relay rules (`p2pc_net::relays::check_relay_map`, through [`web_access::checked`]).
+fn release_access(release: &Release) -> Result<WebAccess, SetupError> {
+    let Some(origin) = release.web_origin.as_deref() else {
+        return Err(SetupError::with_detail(
+            SetupErrorCode::NotAvailable,
+            "this build of the app names no web app, so no phone could pair with its cloud",
+        ));
+    };
+    web_access::checked(origin, &release.hub_relays(), release)
+        .map_err(|refused| SetupError::with_detail(SetupErrorCode::HubFailed, refused.to_string()))
+}
+
 fn install_offered(report: &ChecksReport, wsl_installed: bool) -> bool {
     match report.wsl {
         WslState::Missing => true,

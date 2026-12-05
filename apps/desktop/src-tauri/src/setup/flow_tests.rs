@@ -18,10 +18,27 @@ use crate::keystore::KeyError;
 use crate::setup::disk::GIB;
 use crate::setup::host::{HubInit, JoinToken, NodeFacts};
 use crate::setup::hub::PairedDevice;
+use crate::setup::web_access::WebAccess;
 
 const NODE_ID: &str = "4f1c9d5c3b2a19e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4";
 const TOKEN: &str = "p2pc_join_EXAMPLEONLYNOTAREALTOKEN"; // gitleaks:allow
+/// The hub's address once its config names the relays.
+const ADDRESS_WITH_RELAYS: &str = "p2pc_srv_WITHRELAYS";
 const TICKET_URL: &str = "https://app.example.invalid/pair#p2pc_pair_EXAMPLEONLYNOTAREALTICKET"; // gitleaks:allow
+
+/// A release with a web app, and with the default relay lists.
+fn test_release() -> Release {
+    Release::from_values(
+        None,
+        None,
+        None,
+        None,
+        Some("https://app.example.invalid"),
+        None,
+        None,
+        None,
+    )
+}
 
 fn good_report() -> ChecksReport {
     ChecksReport {
@@ -49,6 +66,10 @@ struct Script {
     init_hub: Result<HubInit, SetupError>,
     enable_hub: VecDeque<Result<(), SetupError>>,
     join: VecDeque<JoinResult>,
+    set_web_access: VecDeque<Result<(), SetupError>>,
+    restart: VecDeque<Result<(), SetupError>>,
+    /// What `p2pc-server info` prints.
+    address: String,
 }
 
 impl Default for Script {
@@ -75,6 +96,9 @@ impl Default for Script {
             }),
             enable_hub: VecDeque::from([Ok(())]),
             join: VecDeque::from([JoinResult::Joined]),
+            set_web_access: VecDeque::from([Ok(())]),
+            restart: VecDeque::from([Ok(())]),
+            address: "p2pc_srv_EXISTING".into(),
         }
     }
 }
@@ -173,7 +197,20 @@ impl SetupHost for FakeHost {
     }
     fn hub_address(&self) -> Result<String, SetupError> {
         self.call("hub_address");
-        Ok("p2pc_srv_EXISTING".into())
+        Ok(self.script().address.clone())
+    }
+    fn set_web_access(&self, access: &WebAccess) -> Result<(), SetupError> {
+        self.call(format!(
+            "set_web_access {} {}",
+            access.web_app_origin,
+            access.relays.len()
+        ));
+        let result = next(&mut self.script().set_web_access);
+        if result.is_ok() {
+            // The address names the hub's relays.
+            self.script().address = ADDRESS_WITH_RELAYS.into();
+        }
+        result
     }
     fn set_blobs_quota(&self, quota_mb: u64) -> Result<(), SetupError> {
         self.call(format!("set_blobs_quota {quota_mb}"));
@@ -188,9 +225,14 @@ impl SetupHost for FakeHost {
         self.tokens.lock().expect("lock").push(token.expose().to_owned());
         next(&mut self.script().join)
     }
+    fn rejoin_agent(&self, token: &JoinToken) -> JoinResult {
+        self.call("rejoin_agent");
+        self.tokens.lock().expect("lock").push(token.expose().to_owned());
+        next(&mut self.script().join)
+    }
     fn restart_node(&self) -> Result<(), SetupError> {
         self.call("restart_node");
-        Ok(())
+        next(&mut self.script().restart)
     }
 }
 
@@ -293,12 +335,18 @@ impl World {
 
     /// The app (re)started: a new flow loaded from `setup.json`.
     fn start(&self) -> Setup {
+        self.start_with(test_release())
+    }
+
+    /// The same, for a build with other release values.
+    fn start_with(&self, release: Release) -> Setup {
         Setup::load(
             self.host.clone(),
             self.hub.clone(),
             Arc::new(FakeDevice),
             Some(self.file()),
         )
+        .with_release(release)
     }
 
     fn saved(&self) -> SetupRecord {
@@ -758,6 +806,13 @@ fn create_my_cloud_runs_every_sub_step_in_order_with_a_pre_approved_300_s_token(
             format!("init_hub {NODE_ID} {OWNER_DEVICE_LABEL}"),
             // 200 − 20 − 16 − 90 = 74, capped at 20 GiB.
             "set_blobs_quota 20480".into(),
+            // The release's web app and relay list, before the hub starts for the first time (§10.2); the address
+            // is read again, because it names the relays.
+            format!(
+                "set_web_access https://app.example.invalid {}",
+                test_release().hub_relays().len()
+            ),
+            "hub_address".into(),
             "enable_hub".into(),
             "join_agent".into(),
             "restart_node".into(),
@@ -784,8 +839,124 @@ fn create_my_cloud_runs_every_sub_step_in_order_with_a_pre_approved_300_s_token(
     assert_eq!(r.role, Some(Role::Hub));
     let hub = r.hub.expect("hub");
     assert_eq!(hub.blobs_quota_mb, Some(20 * 1024));
-    assert_eq!(hub.server_address.as_deref(), Some("p2pc_srv_EXAMPLE"));
+    assert_eq!(hub.server_address.as_deref(), Some(ADDRESS_WITH_RELAYS));
+    assert_eq!(
+        hub.web_access,
+        Some(WebAccess {
+            web_app_origin: "https://app.example.invalid".into(),
+            relays: test_release().hub_relays(),
+        })
+    );
     assert!(hub.initialised && hub.quota_written && hub.hub_enabled && hub.named && hub.joined && hub.node_started);
+}
+
+#[test]
+fn a_build_without_a_web_app_creates_no_cloud() {
+    let w = World::new();
+    to_create(&w);
+    // The same PC, with a developer build: no web origin was compiled in.
+    let s = w.start_with(Release::default());
+    let before = w.host.calls().len();
+    let v = s.create_cloud().expect("a view");
+    assert_eq!(v.step, Step::CreateOrJoin);
+    assert_eq!(error_code(&v), Some(SetupErrorCode::NotAvailable));
+    // Nothing was created: a hub without a web app's address refuses every pairing ticket
+    // (`503 web_app_origin_unset`), so its owner could never add a phone.
+    assert!(w.host.calls()[before..].is_empty(), "{:?}", &w.host.calls()[before..]);
+    assert!(w.hub.calls().is_empty());
+    assert_eq!(w.saved().hub, None);
+}
+
+#[test]
+fn a_release_whose_relays_its_own_web_app_does_not_allow_creates_no_cloud() {
+    let w = World::new();
+    to_create(&w);
+    // The hub's list names a relay that the web build's allowed origins do not cover.
+    let broken = test_release().with_relays(
+        Some("https://relay.example.invalid"),
+        Some("https://other.example.invalid"),
+    );
+    let s = w.start_with(broken);
+    let before = w.host.calls().len();
+    let v = s.create_cloud().expect("a view");
+    assert_eq!(v.step, Step::CreateOrJoin);
+    assert_eq!(error_code(&v), Some(SetupErrorCode::HubFailed));
+    assert!(w.host.calls()[before..].is_empty());
+}
+
+#[test]
+fn a_web_access_that_cannot_be_written_stops_before_the_hub_starts_and_try_again_resumes_there() {
+    let w = World::new();
+    let s = to_create(&w);
+    w.host.script().set_web_access = VecDeque::from([Err(SetupError::new(SetupErrorCode::HubFailed)), Ok(())]);
+    let v = s.create_cloud().expect("a view");
+    assert_eq!(error_code(&v), Some(SetupErrorCode::HubFailed));
+    assert_eq!(v.step, Step::CreateOrJoin);
+    // The hub was not started without its web access.
+    assert_eq!(w.host.count("enable_hub"), 0);
+    assert_eq!(w.saved().hub.expect("hub").web_access, None);
+    // "Try again": the sub-steps before it are not repeated.
+    let v = s.create_cloud().expect("create");
+    assert_eq!((v.error, v.step), (None, Step::AddPhone));
+    assert_eq!(w.host.calls().iter().filter(|c| c.starts_with("init_hub")).count(), 1);
+    assert_eq!(
+        w.host
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("set_blobs_quota"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        w.host
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("set_web_access"))
+            .count(),
+        2
+    );
+    assert_eq!(w.host.count("enable_hub"), 1);
+}
+
+#[test]
+fn a_hub_that_was_started_before_its_web_access_was_written_is_restarted_to_read_it() {
+    let w = World::new();
+    let s = to_create(&w);
+    // A record of an earlier build of this app, which stopped at the hub's name: the hub runs, without a web access.
+    s.commit(|r| {
+        r.hub = Some(HubRecord {
+            blobs_quota_mb: Some(20 * 1024),
+            initialised: true,
+            server_address: Some("p2pc_srv_EXAMPLE".into()),
+            owner_device_id: Some("dev_owner".into()),
+            quota_written: true,
+            hub_enabled: true,
+            ..HubRecord::default()
+        })
+    })
+    .expect("recorded");
+    let before = w.host.calls().len();
+    let v = s.create_cloud().expect("create");
+    assert_eq!((v.error, v.step), (None, Step::AddPhone));
+    let calls = w.host.calls()[before..].to_vec();
+    // Written, the address read again, and the node restarted at once: the calls to the hub that follow dial the
+    // address that names the new relays.
+    assert_eq!(
+        calls[..3],
+        [
+            format!(
+                "set_web_access https://app.example.invalid {}",
+                test_release().hub_relays().len()
+            ),
+            "hub_address".to_owned(),
+            "restart_node".to_owned()
+        ]
+    );
+    assert_eq!(w.host.count("enable_hub"), 0);
+    assert_eq!(
+        w.saved().hub.expect("hub").server_address.as_deref(),
+        Some(ADDRESS_WITH_RELAYS)
+    );
 }
 
 #[test]
@@ -870,7 +1041,9 @@ fn a_hub_data_dir_from_an_unrecorded_attempt_is_not_initialised_again() {
     assert!(!w.host.calls().iter().any(|c| c.starts_with("init_hub")));
     let hub = w.saved().hub.expect("hub");
     assert!(hub.found_existing);
-    assert_eq!(hub.server_address.as_deref(), Some("p2pc_srv_EXISTING"));
+    // The address of the existing hub, read again once its config names the relays.
+    assert_eq!(w.host.calls().iter().filter(|c| c.as_str() == "hub_address").count(), 2);
+    assert_eq!(hub.server_address.as_deref(), Some(ADDRESS_WITH_RELAYS));
 }
 
 #[test]

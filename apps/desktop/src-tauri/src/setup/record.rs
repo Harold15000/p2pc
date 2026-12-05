@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::Role;
 
+use super::web_access::WebAccess;
+
 /// The file name under `%LOCALAPPDATA%\P2PC` (§8.2, §8.7 step 5).
 pub const SETUP_FILE: &str = "setup.json";
 
@@ -114,6 +116,9 @@ pub struct HubRecord {
     pub owner_device_id: Option<String>,
     /// `blobs_quota_mb` is in `server.toml`.
     pub quota_written: bool,
+    /// The web app's origin and the relay list this app wrote into `server.toml` (§10.2), at "Create my cloud" or in
+    /// Settings (§9.6). `None`: not written (a cloud made by a build that did not write them).
+    pub web_access: Option<WebAccess>,
     /// `hub.enabled` exists and the scheduled task is enabled and started.
     pub hub_enabled: bool,
     /// The hub's name is set (`PATCH /v1/server {hub_name}`).
