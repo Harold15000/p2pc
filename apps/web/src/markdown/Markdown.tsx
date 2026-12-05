@@ -8,16 +8,21 @@
 // which opens in a new tab with neither opener nor referrer. Only http and https URLs can be opened (links.ts); any other
 // link is text. An image is never loaded: it is shown as a link to it.
 
-import type { ComponentChild, JSX } from "preact";
-import { useMemo, useState } from "preact/hooks";
+import { Component, type ComponentChild, type JSX } from "preact";
+import { useState } from "preact/hooks";
 
 import { openableUrl } from "./links";
 import { type Block, type Inline, parseMarkdown } from "./parse";
 
-/** `text` as Markdown (parse.ts). */
-export function Markdown({ text }: { text: string }): JSX.Element {
-  const blocks = useMemo(() => parseMarkdown(text), [text]);
-  return <div class="markdown">{blocks.map(block)}</div>;
+/** `text` as Markdown (parse.ts). It is parsed and rendered again only when the text changes (a memo). */
+export class Markdown extends Component<{ text: string }> {
+  override shouldComponentUpdate(next: { text: string }): boolean {
+    return next.text !== this.props.text;
+  }
+
+  override render(): JSX.Element {
+    return <div class="markdown">{parseMarkdown(this.props.text).map(block)}</div>;
+  }
 }
 
 function block(node: Block, key: number): JSX.Element {

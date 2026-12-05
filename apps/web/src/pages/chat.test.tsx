@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // @vitest-environment happy-dom
 
+import { options } from "preact";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ChatHistory, type ChatMessage } from "../chat/history";
+import { Markdown } from "../markdown/Markdown";
 import { DB_NAME, STORE_CHAT } from "../storage/db";
 import type { Vault } from "../storage/vault";
 import { type Harness, startApp } from "../testing/app-harness";
@@ -258,6 +260,8 @@ describe("chatting (§9.4)", () => {
     expect(page.button("Send").disabled).toBe(true);
     ollama.release();
     await page.until(() => lastAnswer(page) === "Hel", "the first token");
+    // A piece shows at once when nothing was shown in the last 100 ms.
+    page.clock.advance(100);
     ollama.release();
     await page.until(() => lastAnswer(page) === "Hello", "the second token");
     ollama.release();
@@ -268,6 +272,57 @@ describe("chatting (§9.4)", () => {
     const [job] = page.cloud.jobs;
     expect(ollama.received.every((r) => r.jobId === job?.id && r.port === 11434 && r.waitReady)).toBe(true);
     await page.until(() => ollama.connections.size === 0, "the connections to close");
+  });
+
+  it("shows a streaming answer at most every 100 ms, and whole as soon as it ends", async () => {
+    const { page, ollama } = await chat(READY);
+    await whenReady(page);
+    ollama.answers.push({ tokens: ["One", " two", " three"], held: true });
+    await send(page, "Count");
+    ollama.release();
+    await page.until(() => lastAnswer(page) === "One", "the first piece, at once");
+    ollama.release();
+    await settle();
+    // The second piece came within 100 ms of the first showing: it waits for the next one.
+    expect(lastAnswer(page)).toBe("One");
+    page.clock.advance(99);
+    await settle();
+    expect(lastAnswer(page)).toBe("One");
+    page.clock.advance(1);
+    await page.until(() => lastAnswer(page) === "One two", "the second piece, 100 ms after the first");
+    ollama.release();
+    await page.until(() => lastAnswer(page) === "One two three", "the whole answer, as it ends");
+  });
+
+  it("does not render the earlier messages again while an answer streams", async () => {
+    const { page, ollama } = await chat(READY);
+    await whenReady(page);
+    ollama.answers.push({ tokens: ["Earlier answer"] }, { tokens: ["One", " two", " three"], held: true });
+    await send(page, "First");
+    await page.until(() => lastAnswer(page) === "Earlier answer", "the first answer");
+    // From now on, note each answer the page renders (each Markdown element it makes).
+    const rendered: string[] = [];
+    const previous = options.vnode;
+    options.vnode = (vnode) => {
+      const props = vnode.props as Record<string, unknown>;
+      if ((vnode.type as unknown) === Markdown && typeof props.text === "string") rendered.push(props.text);
+      previous?.(vnode);
+    };
+    try {
+      await send(page, "Second");
+      ollama.release();
+      await page.until(() => lastAnswer(page) === "One", "the first piece");
+      page.clock.advance(100);
+      ollama.release();
+      await page.until(() => lastAnswer(page) === "One two", "the second piece");
+      page.clock.advance(100);
+      ollama.release();
+      await page.until(() => lastAnswer(page) === "One two three", "the whole answer");
+    } finally {
+      options.vnode = previous;
+    }
+    expect(rendered).toContain("One two");
+    expect(rendered).not.toContain("Earlier answer");
   });
 
   it("chats with the model chosen among the service's models", async () => {
@@ -318,7 +373,7 @@ describe("chatting (§9.4)", () => {
     await whenReady(page);
     ollama.answers.push({ tokens: ["**bold** ", HOSTILE, " [x](javascript:globalThis.pwned=1)"] });
     await send(page, HOSTILE);
-    await page.until(() => lastAnswer(page).includes("bold"), "the answer");
+    await page.until(() => lastAnswer(page).includes("(javascript:globalThis.pwned=1)"), "the whole answer");
     expect(page.root.querySelector(".from-model strong")?.textContent).toBe("bold");
     expect(messages(page)[0]?.text).toBe(HOSTILE);
     expect(page.root.querySelector("main script, main img, main iframe, main a[href^='javascript']")).toBeNull();

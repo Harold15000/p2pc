@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // @vitest-environment happy-dom
 
-import { render } from "preact";
+import { options, render } from "preact";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { buttonIn, buttonsIn, until } from "../testing/dom-wait";
@@ -79,6 +79,26 @@ describe("structure", () => {
     expect(root.querySelector("em")).toBeNull();
     show("Hello *world*");
     expect(root.querySelector("em")?.textContent).toBe("world");
+  });
+
+  it("renders again only when its text changes", () => {
+    // Each element the renderer makes for the text's emphasis.
+    let made = 0;
+    const previous = options.vnode;
+    options.vnode = (vnode) => {
+      if (vnode.type === "strong") made++;
+      previous?.(vnode);
+    };
+    try {
+      show("**same**");
+      show("**same**");
+      expect(made).toBe(1);
+      show("**other**");
+      expect(made).toBe(2);
+    } finally {
+      options.vnode = previous;
+    }
+    expect(text()).toBe("other");
   });
 });
 
