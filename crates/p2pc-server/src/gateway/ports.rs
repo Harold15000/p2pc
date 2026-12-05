@@ -35,6 +35,7 @@ use std::time::Duration as StdDuration;
 use axum::http::StatusCode;
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use p2pc_proto::api::{AllowedRoute, H2ErrorCode, Principal};
+use p2pc_proto::device::{PORT_OPEN_WAIT, PORT_READY_WAIT};
 use p2pc_proto::ids::JobId;
 use p2pc_proto::protocol::{
     HubStreamHeader, MAX_PORT_STREAMS_PER_LEASE, PortOpen, PortOpenAck, capability, port_open_reason,
@@ -61,8 +62,9 @@ pub const MAX_CONNECTIONS_PER_PRINCIPAL: u32 = 16;
 pub const MAX_CONNECTIONS_PER_SERVICE: u32 = MAX_PORT_STREAMS_PER_LEASE as u32;
 /// How often, at most, the relay moves a service's `last_activity_at` (H2 §7.4).
 pub const ACTIVITY_INTERVAL: Duration = Duration::seconds(10);
-/// How long `?wait_ready=true` waits for a service that is still `starting` (H2 §7.4).
-pub const READY_WAIT: Duration = Duration::seconds(30);
+/// How long `?wait_ready=true` waits for a service that is still `starting` (H2 §7.4): [`PORT_READY_WAIT`], on the
+/// hub's clock.
+pub const READY_WAIT: Duration = Duration::seconds(PORT_READY_WAIT.as_secs() as i64);
 /// Largest `PortOpenAck` frame the hub reads.
 pub const ACK_FRAME_LIMIT: u32 = 4 * 1024;
 /// QUIC error code of a port stream the hub abandons (a refused or failed open, a client that went away, an idle
@@ -86,7 +88,8 @@ pub struct PortLimits {
     pub head_timeout: StdDuration,
     /// Time for the body of a filtered request (H1's body limit).
     pub body_timeout: StdDuration,
-    /// Time for the node to answer a `PortOpen`. The agent bounds its own dial below this.
+    /// Time for the node to answer a `PortOpen` ([`PORT_OPEN_WAIT`]). The agent bounds its own dial below this, and a
+    /// device waits longer for the hub's answer.
     pub open_timeout: StdDuration,
     /// How long `?wait_ready=true` waits, on the hub's clock.
     pub ready_wait: Duration,
@@ -106,7 +109,7 @@ impl PortLimits {
             idle: StdDuration::from_secs(u64::from(config.services.port_idle_s)),
             head_timeout: config.http.header_read_timeout(),
             body_timeout: config.http.body_read_timeout(),
-            open_timeout: StdDuration::from_secs(45),
+            open_timeout: PORT_OPEN_WAIT,
             ready_wait: READY_WAIT,
             ready_poll: StdDuration::from_millis(200),
             activity_interval: ACTIVITY_INTERVAL,
@@ -942,7 +945,7 @@ mod tests {
             idle: StdDuration::from_secs(600),
             head_timeout: StdDuration::from_secs(10),
             body_timeout: StdDuration::from_secs(30),
-            open_timeout: StdDuration::from_secs(45),
+            open_timeout: PORT_OPEN_WAIT,
             ready_wait: READY_WAIT,
             ready_poll: StdDuration::from_millis(200),
             activity_interval: ACTIVITY_INTERVAL,
@@ -955,6 +958,10 @@ mod tests {
         assert_eq!(MAX_CONNECTIONS_PER_PRINCIPAL, 16);
         assert_eq!(ACTIVITY_INTERVAL, Duration::seconds(10));
         assert_eq!(READY_WAIT, Duration::seconds(30));
+        // The waits a device's own timeouts are derived from (`p2pc-device`).
+        let limits = PortLimits::of(&Config::new(std::path::PathBuf::from("/srv/p2pc")));
+        assert_eq!(limits.open_timeout, PORT_OPEN_WAIT);
+        assert_eq!(limits.ready_wait.unsigned_abs(), PORT_READY_WAIT);
     }
 
     #[test]

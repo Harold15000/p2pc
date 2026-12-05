@@ -33,7 +33,9 @@ use n0_future::task::{AbortOnDropHandle, spawn};
 use n0_future::time::{Instant, timeout};
 use p2pc_proto::PROTOCOL_ALPN_DEVICE;
 use p2pc_proto::api::ServerInfo;
-use p2pc_proto::device::{CLOSE_NOT_PAIRED, DEFAULT_STREAMS_PER_DEVICE};
+use p2pc_proto::device::{
+    CLOSE_NOT_PAIRED, DEFAULT_STREAMS_PER_DEVICE, PORT_OPEN_WAIT, PORT_READY_WAIT, STREAM_REFUSED,
+};
 use p2pc_proto::ids::JobId;
 use p2pc_proto::pair::EndpointKey;
 use tokio::sync::{Semaphore, watch};
@@ -59,14 +61,21 @@ pub const DEVICE_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 /// has the two limits below instead.
 pub const DEVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// How long the request for a port may wait for the hub's answer while no byte moves on its stream. For a raw port
-/// the hub answers only once the service's node has answered it, and gives that node up to 45 s: this is above it.
-/// The 45 s are the hub's own number: the spec names none for that wait (§7.4).
-pub const DEVICE_PORT_OPEN_TIMEOUT: Duration = Duration::from_secs(50);
+/// How much longer than the hub a device waits for an answer whose time the hub bounds itself: enough for the answer
+/// to cross a relay, short enough that a hub that never answers is noticed.
+const HUB_ANSWER_MARGIN: Duration = Duration::from_secs(5);
 
-/// The same for a port that is opened with `wait_ready`: the hub first waits up to 30 s for a service that is still
-/// starting (§7.4), which makes 75 s. This is above it.
-pub const DEVICE_PORT_WAIT_READY_TIMEOUT: Duration = Duration::from_secs(80);
+/// How long the request for a port may wait for the hub's answer while no byte moves on its stream. For a raw port
+/// the hub answers only once the service's node has answered it, and gives that node up to [`PORT_OPEN_WAIT`] (45 s,
+/// §7.4): this is a margin above it (50 s).
+pub const DEVICE_PORT_OPEN_TIMEOUT: Duration = PORT_OPEN_WAIT.saturating_add(HUB_ANSWER_MARGIN);
+
+/// The same for a port that is opened with `wait_ready`: the hub first waits up to [`PORT_READY_WAIT`] (30 s, §7.4)
+/// for a service that is still starting, then up to [`PORT_OPEN_WAIT`] for its node. This is a margin above both
+/// (80 s).
+pub const DEVICE_PORT_WAIT_READY_TIMEOUT: Duration = PORT_READY_WAIT
+    .saturating_add(PORT_OPEN_WAIT)
+    .saturating_add(HUB_ANSWER_MARGIN);
 
 /// How long the reader of a response body waits for its next piece. The hub ends a streaming answer that has
 /// nothing to send after 60 s (H1 §10): this is above it.
@@ -80,10 +89,6 @@ pub const DEVICE_RECONNECT_BASE: Duration = Duration::from_millis(250);
 
 /// The longest wait between two attempts to connect.
 pub const DEVICE_RECONNECT_MAX: Duration = Duration::from_secs(10);
-
-/// QUIC reset code of a stream that the hub refuses because it is over its stream budget (§6.3). The connection
-/// stays.
-pub const STREAM_REFUSED: u64 = 1;
 
 /// The protocol that the stream of a port request switches to (§7.4).
 pub const PORT_UPGRADE_PROTOCOL: &str = "p2pc-port/1";
@@ -441,15 +446,16 @@ impl DeviceClient {
     /// device that is not `admin`, the hub instead reads one HTTP/1.1 request from it, forwards that request only if
     /// the template allows its route, and relays the answer until the service closes.
     ///
-    /// `wait_ready` asks the hub to wait up to 30 s for a service that is still starting, instead of answering
-    /// `409 service_not_ready`. A refusal is [`DeviceError::Api`] with the hub's status and code: `404`,
-    /// `409 service_not_running`, `409 service_not_ready`, `422 port_not_exposed`, `429 too_many_connections`,
-    /// `502 node_unreachable` or, for a template service, `403 route_not_allowed`. An answer that is neither a
-    /// refusal nor the switch to `p2pc-port/1` is never a stream: it is [`DeviceError::Protocol`].
+    /// `wait_ready` asks the hub to wait up to [`PORT_READY_WAIT`] (30 s) for a service that is still starting,
+    /// instead of answering `409 service_not_ready`. A refusal is [`DeviceError::Api`] with the hub's status and
+    /// code: `404`, `409 service_not_running`, `409 service_not_ready`, `422 port_not_exposed`,
+    /// `429 too_many_connections`, `502 node_unreachable` or, for a template service, `403 route_not_allowed`. An
+    /// answer that is neither a refusal nor the switch to `p2pc-port/1` is never a stream: it is
+    /// [`DeviceError::Protocol`].
     ///
     /// The hub may take longer to answer this request than the 30 s it has for others: for a raw port it gives the
-    /// service's node up to 45 s to answer, after the wait of `wait_ready`. The wait for its answer therefore has
-    /// limits of its own, [`DeviceOptions::port_open_timeout`] and, with `wait_ready`,
+    /// service's node up to [`PORT_OPEN_WAIT`] (45 s) to answer, after the wait of `wait_ready`. The wait for its
+    /// answer therefore has limits of its own, [`DeviceOptions::port_open_timeout`] and, with `wait_ready`,
     /// [`DeviceOptions::port_wait_ready_timeout`]. Past them the call fails with [`DeviceError::Timeout`].
     ///
     /// An open port is one of the device's streams (§6.3) and is under none of the time limits of a request: the
@@ -809,7 +815,8 @@ pub(crate) fn stream_failure(conn: &Connection, fault: &FaultSlot, error: &hyper
     }
     match fault {
         Some(Fault::Stalled) => DeviceError::Timeout("the hub did not answer in time"),
-        Some(Fault::Reset(STREAM_REFUSED)) => DeviceError::Busy,
+        // The hub's refusal of a stream over its caps (§6.3): the connection stays.
+        Some(Fault::Reset(code)) if code == u64::from(STREAM_REFUSED) => DeviceError::Busy,
         Some(Fault::Reset(code)) => DeviceError::Unreachable(format!("the hub reset the stream (code {code})")),
         _ => DeviceError::Protocol(error.to_string()),
     }

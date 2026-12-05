@@ -50,7 +50,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use p2pc_proto::api::Scope;
-use p2pc_proto::device::{CLOSE_NOT_PAIRED, NOT_PAIRED};
+use p2pc_proto::device::{CLOSE_NOT_PAIRED, NOT_PAIRED, STREAM_REFUSED};
 use p2pc_proto::ids::DeviceId;
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -67,10 +67,6 @@ use crate::store::{self, StoreError};
 
 /// Subject of the aggregated `auth_failed` audit rows of `not_paired` closes (H2 §5.6).
 pub const DEVICE_FAILURE_SUBJECT: &str = "device";
-
-/// QUIC stream error code of a device stream refused over the device stream budget (the same number as a
-/// `p2pc/http/1` stream refused over the tunnel budget).
-pub const STREAM_REFUSED: u32 = 1;
 
 /// Closes with no detail.
 fn close(conn: &Connection) {
