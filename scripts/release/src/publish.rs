@@ -468,11 +468,13 @@ fn check_channel_moves_forward(fetch: &dyn RangeFetch, dir: &Path, release: &Rel
     let channel = plan.channel;
     let [(_, _, our_templates), (_, _, our_latest), (_, _, our_record)] = channel_files(dir, plan);
 
-    // The record of the channel's release.
-    if let Some(bytes) = get_optional(fetch, &plan.channel_url(RELEASE_JSON), MAX_RECORD_BYTES)? {
-        if bytes == read_local(&our_record)? {
-            return Ok(true);
-        }
+    // The record of the channel's release: this one (published before), or an older one.
+    let record = get_optional(fetch, &plan.channel_url(RELEASE_JSON), MAX_RECORD_BYTES)?;
+    let already = match &record {
+        Some(bytes) => *bytes == read_local(&our_record)?,
+        None => false,
+    };
+    if let Some(bytes) = record.filter(|_| !already) {
         let current: Release = serde_json::from_slice(&bytes).map_err(|e| {
             PublishError::Json(format!(
                 "the {channel} channel's {RELEASE_JSON} is not a release record: {e}"
@@ -506,7 +508,9 @@ fn check_channel_moves_forward(fetch: &dyn RangeFetch, dir: &Path, release: &Rel
         )?;
     }
 
-    // What the app reads: `latest.json`...
+    // What the app reads, checked even when the record is this release's: the publish of a later release that stopped
+    // before its record leaves the later `latest.json` or `templates-latest.json`, which this one must not replace.
+    // `latest.json`...
     if let Some(bytes) = get_optional(fetch, &plan.update_endpoint, MAX_LATEST_BYTES as u64)?
         && bytes != read_local(&our_latest)?
     {
@@ -546,7 +550,7 @@ fn check_channel_moves_forward(fetch: &dyn RangeFetch, dir: &Path, release: &Rel
             (release.templates.bundle_version, &release.templates.sha256),
         )?;
     }
-    Ok(false)
+    Ok(already)
 }
 
 /// The release page's files, as staged: `(name, path, sha256)`.
@@ -1001,6 +1005,51 @@ mod tests {
             "{err}"
         );
         assert!(!env.release_dir().exists());
+    }
+
+    #[test]
+    fn a_later_release_left_half_published_is_not_undone() {
+        // A later release's publish stopped after its latest.json and templates-latest.json, before its record: the
+        // channel's record is still this release's. Publishing this release again must not put its older files back.
+        let env = Env::new();
+        env.deploy_web();
+        env.publish().unwrap();
+        let mut latest: crate::channel::LatestJson =
+            crate::channel::from_json(&fs::read(env.dir.join("channel/latest.json")).unwrap()).unwrap();
+        latest.version = "0.2.0-beta.3".to_owned();
+        let newer = crate::channel::to_json(&latest).unwrap();
+        env.channel_has("latest.json", &newer);
+        let err = env.publish().unwrap_err();
+        assert!(
+            matches!(&err, PublishError::NotNewer { current, .. } if current == "0.2.0-beta.3"),
+            "{err}"
+        );
+        assert_eq!(fs::read(env.channel_dir().join("latest.json")).unwrap(), newer);
+
+        let env = Env::new();
+        env.deploy_web();
+        env.publish().unwrap();
+        let templates = crate::channel::TemplatesLatest {
+            bundle_version: 7,
+            url: "https://releases.example.invalid/p2pc/releases/download/v9.0.0/templates.json".to_owned(),
+        };
+        let newer = crate::channel::to_json(&templates).unwrap();
+        env.channel_has("templates-latest.json", &newer);
+        let err = env.publish().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PublishError::Regress {
+                    what: "template bundle",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read(env.channel_dir().join("templates-latest.json")).unwrap(),
+            newer
+        );
     }
 
     #[test]
