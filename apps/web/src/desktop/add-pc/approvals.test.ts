@@ -165,6 +165,41 @@ describe("Copy invite (§5.4 \"Fallback\")", () => {
 });
 
 describe("what goes to the hub", () => {
+  it("reads every answer to its end, an empty one too, so that the app lets go of its stream", async () => {
+    fake.requests.push(joinRequest({ id: "jrq_1" }));
+    fake.nodes.push(waitingNode({ id: "node_1" }));
+    const answers: Array<{ route: string; read: () => boolean }> = [];
+    hub.routes.unshift((request) => {
+      const answer = fake.serve(request);
+      if (answer === null) return null;
+      let read = false;
+      answers.push({ route: `${request.method} ${request.path}`, read: () => read });
+      return {
+        ...answer,
+        chunk: async () => {
+          const piece = await answer.chunk();
+          if (piece === null) read = true;
+          return piece;
+        },
+        bytes: async (limit: number) => {
+          const all = await answer.bytes(limit);
+          read = true;
+          return all;
+        },
+      };
+    });
+    await approvals.rejectRequest("jrq_1");
+    await approvals.removeNode("node_1");
+    await expect(approvals.approveRequest("jrq_1")).rejects.toBeInstanceOf(ApiError);
+    await approvals.openJoinRequests();
+    expect(answers.map((answer) => [answer.route, answer.read()])).toEqual([
+      ["DELETE /v1/nodes/join-requests/jrq_1", true],
+      ["DELETE /v1/nodes/node_1", true],
+      ["POST /v1/nodes/join-requests/jrq_1/approve", true],
+      ["GET /v1/nodes/join-requests?limit=100", true],
+    ]);
+  });
+
   it("puts into a path only an id of the hub's form", async () => {
     const before = hub.requests.length;
     for (const call of [

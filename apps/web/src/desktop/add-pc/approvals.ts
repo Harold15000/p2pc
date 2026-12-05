@@ -203,11 +203,17 @@ export class Approvals {
     this.#session = session;
   }
 
-  /** Sends `request`; the body of a 2xx answer as JSON (none for `204`), or the hub's error. */
+  /**
+   * Sends `request`; the body of a 2xx answer as JSON (none for `204`), or the hub's error. Every body is read to its
+   * end, an empty one too: until then the answer holds one of the device connection's streams.
+   */
   async #call(request: HttpRequest, limit: number): Promise<unknown> {
     const response = await this.#session.request(request);
     if (response.status < 200 || response.status > 299) throw await apiError(response);
-    if (response.status === 204) return undefined;
+    if (response.status === 204) {
+      await response.bytes(MAX_PROBLEM_BYTES).catch(() => undefined);
+      return undefined;
+    }
     return await body(response, limit);
   }
 
