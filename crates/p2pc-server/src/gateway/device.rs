@@ -58,6 +58,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
 use super::Inner;
+use super::endpoint::UNAUTHENTICATED;
 use super::hub::CLOSE_BY_SERVER;
 use super::limits::StreamSlot;
 use crate::auth::DeviceConnection;
@@ -212,11 +213,13 @@ impl Drop for ConnectionSlot<'_> {
 async fn serve(inner: &Inner, conn: &Connection, device: &DeviceRow, mut session: DeviceSession) {
     let device_id = device.device_id;
     let admin = device.scopes.contains(&Scope::Admin);
-    // A connection never needs more streams than its device may hold; the budget below is what decides. The
-    // protocol has no unidirectional stream.
+    // Checked (R-17): the window of as many streams as the device may hold, and twice that many streams, so that a
+    // stream beyond a cap of the budget below still opens and is refused (§6.3) instead of waiting for QUIC credit.
+    // Before the check the connection had the endpoint's limits for a peer it does not know. The protocol has no
+    // unidirectional stream.
     let per_device = u32::try_from(inner.device_budget.limits().streams_per_device).unwrap_or(u32::MAX);
-    conn.set_max_concurrent_bi_streams(VarInt::from_u32(per_device));
-    conn.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+    let window = UNAUTHENTICATED.window_of(per_device);
+    p2pc_net::widen(conn, per_device.saturating_mul(2), window);
     let limits = StreamLimits::of(&inner.state.config);
     let attach = DeviceConnection { device_id };
     loop {

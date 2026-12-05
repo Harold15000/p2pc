@@ -7,7 +7,8 @@
 //! key is checked there, with the same slow-client limits (§10). Limits here: at most 64 streams at once per
 //! connection and the tunnel budget in total (an extra stream is reset at once), at most 256 connections at once
 //! and 8 per NodeId (NodeIds cost nothing, so one peer must not hold every slot), and new connections are
-//! rate-limited per NodeId.
+//! rate-limited per NodeId. QUIC grants a connection what the endpoint grants any unknown peer until it is admitted,
+//! then twice the cap's streams with the window of two ([`super::endpoint`]): the peer has no credential of its own.
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
 use super::Inner;
+use super::endpoint::UNAUTHENTICATED;
 use super::hub::CLOSE_BY_SERVER;
 
 /// Handles one `p2pc/http/1` connection until it ends.
@@ -39,6 +41,11 @@ pub(super) async fn handle(inner: Arc<Inner>, conn: Connection) {
         conn.close(VarInt::from_u32(CLOSE_BY_SERVER), b"");
         return;
     }
+    // Admitted, still with no credential (each request carries its own key), R-17: twice the cap's streams, so that a
+    // stream beyond the cap still opens and is refused at once (below) instead of waiting for QUIC credit, and the
+    // window of two streams, so that a request moves at a stream's pace while the peer can make the hub keep little.
+    let cap = u32::try_from(inner.limits.http_streams_per_connection).unwrap_or(u32::MAX);
+    p2pc_net::widen(&conn, cap.saturating_mul(2), UNAUTHENTICATED.window_of(2));
     let per_connection = Arc::new(Semaphore::new(inner.limits.http_streams_per_connection));
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let permits = (

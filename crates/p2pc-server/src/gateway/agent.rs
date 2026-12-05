@@ -34,6 +34,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
 
 use super::Inner;
+use super::endpoint::{AGENT_STREAMS, UNAUTHENTICATED};
 use super::hub::{CLOSE_BY_SERVER, OUTGOING_QUEUE, Registration};
 use crate::store::audit::NewEvent;
 use crate::store::nodes::{DisconnectOutcome, NewNode, NodeRow};
@@ -592,6 +593,9 @@ async fn session(
             return control.close();
         }
     };
+    // Known and live: the connection gets an agent's streams and their window (R-17), before the `Welcome` lets the
+    // agent open them.
+    p2pc_net::widen(&control.conn, AGENT_STREAMS, UNAUTHENTICATED.window_of(AGENT_STREAMS));
     let mut first = vec![ServerMsg::Welcome {
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         node_id: node.id,

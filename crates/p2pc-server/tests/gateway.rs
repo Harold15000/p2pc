@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use axum::http::{Method, StatusCode};
+use common::h2::{client_endpoint, fill, now};
 use common::{T0, TestApp, inventory};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
@@ -30,7 +31,7 @@ use p2pc_proto::{PROTOCOL_ALPN_AGENT, PROTOCOL_ALPN_HTTP};
 use p2pc_server::app::AppState;
 use p2pc_server::clock::Clock as _;
 use p2pc_server::config::Config;
-use p2pc_server::gateway::endpoint::bind;
+use p2pc_server::gateway::endpoint::UNAUTHENTICATED;
 use p2pc_server::gateway::{
     BoxFuture, EndpointOptions, Gateway, GatewayConfig, GatewayLimits, HubEvent, NodeEvents, OfflineReason,
 };
@@ -213,9 +214,7 @@ struct Agent {
 
 impl Agent {
     async fn connect(addr: EndpointAddr, key: &SecretKey, alpn: &[u8]) -> Agent {
-        let ep = bind(key.clone(), &EndpointOptions::loopback_without_relays())
-            .await
-            .unwrap();
+        let ep = client_endpoint(key).await;
         let conn = tokio::time::timeout(WAIT, ep.connect(addr, alpn))
             .await
             .unwrap()
@@ -761,6 +760,76 @@ async fn a_connection_that_sends_nothing_is_closed_at_the_deadline() {
     tokio::time::timeout(WAIT, silent.conn.closed())
         .await
         .expect("still open");
+}
+
+/// R-17 (S-1 of the H2 security pass), H2 §10.5: before its first message a `p2pc/agent/1` peer is unknown, and the
+/// hub's endpoint grants it only [`UNAUTHENTICATED`]: no unidirectional stream, a few bidirectional ones, and a window
+/// for the whole connection, which bounds what the hub keeps of bytes sent on streams it does not read. A stream over
+/// the limit is refused: it never opens, and the connection ends at the first-message deadline. Once the peer is known
+/// (its `Join` went through), its connection gets the streams of an agent.
+#[tokio::test]
+async fn an_unknown_peer_cannot_open_more_streams_than_granted_until_it_is_known() {
+    let h = start(GatewayLimits {
+        first_message_timeout: StdDuration::from_millis(300),
+        ..test_limits()
+    })
+    .await;
+    // The helper opened the control stream; the others come on top of it.
+    let stranger = h.agent(&SecretKey::generate()).await;
+    let conn = stranger.conn.clone();
+    assert!(now(conn.open_uni()).is_none(), "a unidirectional stream");
+    let mut streams: Vec<_> = (1..UNAUTHENTICATED.bidi_streams)
+        .map(|_| now(conn.open_bi()).expect("a granted stream").unwrap())
+        .collect();
+    let mut over = std::pin::pin!(conn.open_bi());
+    assert!(now(over.as_mut()).is_none(), "a stream over the limit");
+    // Whatever the stranger sends on streams the hub does not read, it can make the hub keep one connection window.
+    let sent: usize = streams.iter_mut().map(|(send, _)| fill(send)).sum();
+    assert_eq!(sent, UNAUTHENTICATED.connection_window as usize);
+    let refused = tokio::time::timeout(WAIT, over)
+        .await
+        .expect("the connection outlived its deadline");
+    assert!(refused.is_err(), "{refused:?}");
+
+    // A peer that joins: the stream over the limit opens once its `Join` went through.
+    let token = h.token(json!({})).await;
+    let mut agent = h.agent(&SecretKey::generate()).await;
+    let conn = agent.conn.clone();
+    let held: Vec<_> = (1..UNAUTHENTICATED.bidi_streams)
+        .map(|_| now(conn.open_bi()).expect("a granted stream").unwrap())
+        .collect();
+    let mut over = std::pin::pin!(conn.open_bi());
+    assert!(now(over.as_mut()).is_none(), "a stream over the limit before the Join");
+    agent.join(&token, "node-1").await;
+    agent.welcome().await;
+    let opened = tokio::time::timeout(WAIT, over)
+        .await
+        .expect("the connection was not widened");
+    assert!(opened.is_ok(), "{opened:?}");
+    drop(held);
+}
+
+/// R-17 (S-1 of the H2 security pass): a `p2pc/http/1` connection has no credential of its own (each request carries
+/// its API key). Once admitted it gets twice the tunnel's cap of streams, so that a stream over the cap still opens
+/// and the tunnel refuses it at once (`STREAM_REFUSED`), and the window of two streams: whatever the peer sends, the
+/// hub keeps that much of it unread, and no more.
+#[tokio::test]
+async fn an_admitted_tunnel_connection_gets_twice_its_stream_cap_and_a_small_window() {
+    let h = start(test_limits()).await;
+    let tunnel = Agent::connect(h.addr(), &SecretKey::generate(), PROTOCOL_ALPN_HTTP).await;
+    let conn = tunnel.conn.clone();
+    // The helper opened the first stream; none of them carries a byte, so the hub reads none.
+    let mut opened = Vec::new();
+    for _ in 1..2 * test_limits().http_streams_per_connection {
+        let stream = tokio::time::timeout(WAIT, conn.open_bi())
+            .await
+            .expect("the connection was not widened")
+            .unwrap();
+        opened.push(stream);
+    }
+    assert!(now(conn.open_bi()).is_none(), "a stream beyond twice the cap");
+    let sent: usize = opened.iter_mut().map(|(send, _)| fill(send)).sum();
+    assert_eq!(sent, UNAUTHENTICATED.window_of(2) as usize);
 }
 
 /// §6 "Before Join": failed `Join`s are limited per NodeId and in total; beyond that, close with no detail.
@@ -1319,7 +1388,9 @@ async fn unknown_messages_keep_the_connection_and_malformed_frames_close_it() {
     b.send(&json!({"type": "heartbeat", "seq": 1, "load": {"cpu_pct": 101, "mem_used_mb": 1}, "running": []}))
         .await;
     b.expect_closed().await;
-    // Before Join, frames over 64 KiB are refused.
+    // Before Join, frames over 64 KiB are refused. The hub reads the prefix and closes: the body may still be waiting
+    // for flow-control credit then, since an unknown peer gets no more than the hub's window for it (R-17), and its
+    // write ends with the close.
     let mut unknown = h.agent(&SecretKey::generate()).await;
     let body = vec![b' '; 64 * 1024 + 1];
     unknown
@@ -1327,7 +1398,7 @@ async fn unknown_messages_keep_the_connection_and_malformed_frames_close_it() {
         .write_all(&(body.len() as u32).to_be_bytes())
         .await
         .unwrap();
-    unknown.send.write_all(&body).await.unwrap();
+    let _ = unknown.send.write_all(&body).await;
     unknown.expect_closed().await;
     // The server is still fine.
     let mut c = h.agent(&key).await;

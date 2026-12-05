@@ -10,6 +10,13 @@
 //! - **What it accepts** (hard rule 4, H2 §10.5): `p2pc/agent/1`, `p2pc/http/1` and `p2pc/device/1` always, each
 //!   behind a join token, an API key or a paired NodeId, and `p2pc/pair/1` only while a pairing ticket is open. The
 //!   list is the TLS ALPN list, so a connection that offers anything else fails its handshake before any message.
+//! - **What a peer may send before it is known** (R-17): the QUIC limits of [`UNAUTHENTICATED`], granted at the
+//!   handshake: no unidirectional stream, a few bidirectional ones and a small window for the whole connection. Each
+//!   handler widens its connection once it has checked the peer (`p2pc_net::widen`): an agent after its `Join` or
+//!   `Hello` ([`AGENT_STREAMS`]), a device after its check (the window of its stream budget), a tunnel connection once
+//!   admitted (a window of two streams, as it has no credential of its own). A device or a tunnel connection gets
+//!   twice the streams of its cap, so that a stream beyond the cap is still refused at once rather than left waiting
+//!   for QUIC credit. `p2pc/pair/1` keeps them: its one `Pair` is at most 4 KiB.
 //! - The public address that the relay observes (QUIC address discovery) is still advertised: it is the
 //!   default route's own address as seen from the internet.
 //! - **Network changes** (T05 review, carry-over 6): when [`p2pc_net::watch_network`] reports a new selection (the
@@ -20,7 +27,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use iroh::{Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey};
-use p2pc_net::BindSpec;
+use p2pc_net::{BindSpec, PeerLimits};
 use p2pc_proto::api::ServerInfo;
 use p2pc_proto::auth::ServerAddress;
 use p2pc_proto::net::{DirectAddresses, IfAddr, SelectedAddr, select_addresses};
@@ -182,16 +189,40 @@ pub fn accepted_alpns(pair_open: bool) -> Vec<Vec<u8>> {
     alpns
 }
 
+/// What the hub's endpoint grants every peer at the handshake, before it knows who the peer is (R-17, H2 §10.5):
+///
+/// - **4 bidirectional streams and no unidirectional one.** An exchange before a credential takes one stream (a
+///   `Join` or a `Hello`, a `Pair`), and a device none before its check.
+/// - **64 KiB unread across the connection**: all that an unknown peer can make the hub keep, on however many streams.
+///   It is the largest first message of a NodeId that is not enrolled (`PRE_JOIN_MAX_FRAME_LEN`); that message, and
+///   an enrolled node's larger `Hello`, still arrive whole, since the hub reads them as they come.
+/// - **512 KiB unread per stream**, for the endpoint's whole life, since QUIC cannot widen it for one connection:
+///   under the library's 1.25 MB, and still about 40 Mbit/s per stream at a 100 ms round trip.
+///
+/// Each handler widens its connection once it has checked the peer ([`p2pc_net::widen`]): an agent after its `Join`
+/// or `Hello`, a device after its check, a tunnel connection once admitted (each of its requests then carries a key).
+pub const UNAUTHENTICATED: PeerLimits = PeerLimits {
+    bidi_streams: 4,
+    stream_window: 512 * 1024,
+    connection_window: 64 * 1024,
+};
+
+/// The streams of a known agent's connection, once its `Join` or `Hello` went through: its control stream, its uploads
+/// and its blob fetches (H2 §6.1: 8 at once), with room for streams that are still closing, so that the control
+/// stream and uploads can always open (§6.1 "Limits"). Each may hold its window: the connection's is theirs together.
+pub const AGENT_STREAMS: u32 = 32;
+
 /// Binds the server's endpoint: `p2pc_net::bind_endpoint` with the ALPNs the server always accepts
-/// ([`accepted_alpns`] with no pairing ticket open) and exactly the IP sockets of `options`. The gateway adds
-/// `p2pc/pair/1` while a ticket is open (`Endpoint::set_alpns`).
+/// ([`accepted_alpns`] with no pairing ticket open), exactly the IP sockets of `options`, and what every peer is
+/// granted before it is known ([`UNAUTHENTICATED`]). The gateway adds `p2pc/pair/1` while a ticket is open
+/// (`Endpoint::set_alpns`).
 pub async fn bind(secret_key: SecretKey, options: &EndpointOptions) -> Result<Endpoint, EndpointError> {
     let spec = BindSpec {
         relay_mode: options.relay_mode.clone(),
         addrs: options.bind.clone(),
         port: options.port,
         alpns: accepted_alpns(false),
-        limits: None,
+        limits: Some(UNAUTHENTICATED),
     };
     p2pc_net::bind_endpoint(secret_key, &spec).await
 }
@@ -253,6 +284,80 @@ mod tests {
             bind(SecretKey::generate(), &opts).await,
             Err(EndpointError::Unreachable)
         ));
+    }
+
+    /// Polls `fut` once: its output if it is ready without hearing from the peer.
+    fn now<F: Future>(fut: F) -> Option<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(fut).poll(&mut cx) {
+            std::task::Poll::Ready(out) => Some(out),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// Writes to `send` until the peer's flow control stops it, without waiting for the peer: what it granted.
+    fn fill(send: &mut iroh::endpoint::SendStream) -> usize {
+        let chunk = [0u8; 1024];
+        let mut sent = 0;
+        while let Some(written) = now(send.write(&chunk)) {
+            sent += written.unwrap();
+        }
+        sent
+    }
+
+    /// R-17 (S-1 of the H2 security pass), H2 §10.5: what the hub's endpoint grants a peer it does not know, read on
+    /// the peer's side of a `p2pc/agent/1` connection that nothing serves (so nothing is read): no unidirectional
+    /// stream, the streams of [`UNAUTHENTICATED`] and its window for the whole connection. Widened as a handler widens
+    /// a known peer's connection, each stream still holds only the endpoint's window per stream.
+    #[tokio::test]
+    async fn an_unknown_peer_is_granted_the_unauthenticated_limits() {
+        let hub = bind(SecretKey::generate(), &EndpointOptions::loopback_without_relays())
+            .await
+            .unwrap();
+        let client_spec = BindSpec {
+            relay_mode: RelayMode::Disabled,
+            addrs: EndpointOptions::loopback_without_relays().bind,
+            port: 0,
+            alpns: Vec::new(),
+            limits: None,
+        };
+        let client = p2pc_net::bind_endpoint(SecretKey::generate(), &client_spec)
+            .await
+            .unwrap();
+        let addr = iroh::EndpointAddr::new(hub.id()).with_ip_addr(hub.bound_sockets()[0]);
+        let both = async {
+            tokio::join!(client.connect(addr, PROTOCOL_ALPN_AGENT), async {
+                hub.accept().await.unwrap().await
+            })
+        };
+        let (conn, theirs) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+            .await
+            .unwrap();
+        let (conn, theirs) = (conn.unwrap(), theirs.unwrap());
+
+        assert!(now(conn.open_uni()).is_none(), "a unidirectional stream");
+        let mut streams: Vec<_> = (0..UNAUTHENTICATED.bidi_streams)
+            .map(|_| now(conn.open_bi()).expect("a granted stream").unwrap())
+            .collect();
+        assert!(now(conn.open_bi()).is_none(), "a stream over the limit");
+        // Nothing is read: the first stream takes the window of the connection, which is smaller than a stream's.
+        let sent: Vec<usize> = streams.iter_mut().map(|(send, _)| fill(send)).collect();
+        let (connection, stream) = (
+            UNAUTHENTICATED.connection_window as usize,
+            UNAUTHENTICATED.stream_window as usize,
+        );
+        assert_eq!(sent, [connection, 0, 0, 0]);
+
+        // Widened to two streams' windows: the first stream fills its own window and no more, the second its own.
+        p2pc_net::widen(&theirs, UNAUTHENTICATED.bidi_streams, UNAUTHENTICATED.window_of(2));
+        let rest = vec![0u8; stream - connection];
+        tokio::time::timeout(std::time::Duration::from_secs(10), streams[0].0.write_all(&rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fill(&mut streams[0].0), 0, "the first stream is at its window");
+        assert_eq!(fill(&mut streams[1].0), stream, "the second stream");
+        assert_eq!(fill(&mut streams[2].0), 0, "the connection is at its window");
     }
 
     /// Bound to loopback only, the endpoint advertises exactly that address: no other interface, no bridge.

@@ -27,7 +27,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use common::DeviceLimits;
-use common::h2::{HttpStream, Hub, Peer, WAIT, limits, tcp_request};
+use common::h2::{HttpStream, Hub, Peer, WAIT, fill, limits, now, tcp_request};
 use iroh::SecretKey;
 use p2pc_proto::api::{PHONE_PROFILE, Scope};
 use p2pc_proto::ids::DeviceId;
@@ -36,6 +36,7 @@ use p2pc_server::app::AppState;
 use p2pc_server::clock::Clock;
 use p2pc_server::devices_api::sweep_once;
 use p2pc_server::gateway::GatewayLimits;
+use p2pc_server::gateway::endpoint::UNAUTHENTICATED;
 use serde_json::json;
 use time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -738,6 +739,35 @@ async fn device_streams_and_tcp_connections_have_separate_budgets() {
     assert_eq!(r.status, 200, "{}", r.head);
     // The held device streams were never in the way, and are still served.
     assert_eq!(s_app.roundtrip("GET", "/v1/whoami", "").await.unwrap().status, 200);
+}
+
+/// R-17 (S-1 of the H2 security pass): a device's connection has the hub's limits for a peer it does not know until
+/// its check passes. Then it gets the window of its stream budget, each stream holding the hub's window per stream,
+/// and twice the budget's streams, so that a stream beyond a cap is still opened and refused (§6.3) rather than left
+/// waiting.
+#[tokio::test]
+async fn a_checked_device_gets_the_window_of_its_stream_budget() {
+    let hub = Hub::start().await;
+    let key = SecretKey::generate();
+    phone(&hub, &key).await;
+    let device = hub.device(&key).await;
+    // Opened with nothing sent, so the hub reads none of them: the first few before the check passes, the others once
+    // the hub has widened the connection.
+    let budget = p2pc_proto::device::DEFAULT_STREAMS_PER_DEVICE;
+    let mut streams = Vec::new();
+    for _ in 0..2 * budget {
+        let stream = tokio::time::timeout(WAIT, device.conn.open_bi())
+            .await
+            .expect("the connection was not widened")
+            .unwrap();
+        streams.push(stream);
+    }
+    assert!(now(device.conn.open_bi()).is_none(), "a stream beyond twice the budget");
+    // The budget's streams each fill their window, which is then the connection's whole window.
+    let sent: Vec<usize> = streams.iter_mut().map(|(send, _)| fill(send)).collect();
+    let window = UNAUTHENTICATED.stream_window as usize;
+    assert_eq!(sent[..budget], vec![window; budget], "{sent:?}");
+    assert!(sent[budget..].iter().all(|&s| s == 0), "{sent:?}");
 }
 
 /// SI-H2-11 (the probes of the hub's endpoint, here on loopback instead of through a relay), hard rule 4, H2 §10.5:
