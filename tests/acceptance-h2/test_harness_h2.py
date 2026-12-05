@@ -24,9 +24,11 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import h2core  # noqa: E402
+import h2local  # noqa: E402
 import h2manual  # noqa: E402
 import h2report  # noqa: E402
 import h2runner  # noqa: E402
+import h2si  # noqa: E402
 
 REPO = HERE.parents[1]
 SPEC_H2 = REPO / "docs" / "specs" / "H2-desktop-app.md"
@@ -792,6 +794,612 @@ class Runner(unittest.TestCase):
         options = self._report()["run"]["options"]
         self.assertEqual((options["h1_cli"], options["h1_sdk"], options["h1_machines"]), (True, True, "machines.toml"))
         self.assertNotIn(str(self.dir), json.dumps(self._report()))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# The local hub and the test devices
+# --------------------------------------------------------------------------------------------------------------
+
+# A stand-in for p2pc-device-test-client: it reads the ticket from stdin, says what it got (never the ticket itself),
+# then reports requests until its stdin closes, like the real client (crates/p2pc-device/src/bin/test_client.rs).
+FAKE_CLIENT = r'''#!/usr/bin/env python3
+import json, sys
+ticket = sys.stdin.readline().strip()
+def emit(**ev):
+    print(json.dumps(ev), flush=True)
+emit(event="paired", node_id="n" * 64, device_id="dev_FAKE", hub="h" * 64, hub_name="",
+     argv_has_ticket=any(ticket in a for a in sys.argv), ticket_len=len(ticket))
+emit(event="connected")
+for _ in range(3):
+    emit(event="request", status=200)
+print("not json", flush=True)
+sys.stdin.read()  # until the harness closes stdin
+emit(event="stopped", streams=0)
+sys.exit(0)
+'''
+
+
+class LocalHubConfig(unittest.TestCase):
+    def test_the_hub_config_is_hermetic_by_default(self):
+        text = h2local.hub_config(port=7000, data_dir=Path("/tmp/h2 hub"), relays=None, direct_addresses=None)
+        self.assertIn('bind = "127.0.0.1:7000"', text)
+        self.assertIn('data_dir = "/tmp/h2 hub"', text)
+        self.assertIn('relays = ["https://relay.example.invalid/"]', text)
+        self.assertIn('direct_addresses = ["127.0.0.0/8"]', text)
+        self.assertIn('web_app_origin = "https://web.example.invalid"', text)
+
+    def test_n0_means_an_empty_relay_list_and_none_means_no_direct_address(self):
+        text = h2local.hub_config(port=7000, data_dir=Path("/x"), relays=[], direct_addresses="none")
+        self.assertIn("relays = []", text)
+        self.assertIn('direct_addresses = "none"', text)
+
+    def test_a_quote_in_a_path_cannot_break_the_toml(self):
+        text = h2local.hub_config(port=1, data_dir=Path('/tmp/a"b'), relays=None, direct_addresses=None)
+        self.assertIn(r'data_dir = "/tmp/a\"b"', text)
+
+    def test_the_admin_key_is_read_from_init_and_registered_as_a_secret(self):
+        out = f"Initialised x\nADMIN API KEY (shown once): {FAKE_KEY}\nStore it now.\n"
+        self.assertEqual(h2local.parse_admin_key(out), FAKE_KEY)
+        self.assertIsNone(h2local.parse_admin_key("nothing here"))
+
+    def test_the_gateway_sockets_are_read_from_its_log_line(self):
+        line = (
+            "2026-12-05T14:38:58Z  INFO p2pc_server::gateway: node gateway listening node_id=e299 "
+            "sockets=[127.0.0.1:37091, [::1]:4000]"
+        )
+        self.assertEqual(h2local.parse_gateway_sockets(line), ["127.0.0.1:37091", "[::1]:4000"])
+        self.assertEqual(h2local.parse_gateway_sockets("... node gateway listening sockets=[]"), [])
+        self.assertIsNone(h2local.parse_gateway_sockets("p2pc-server listening bind=127.0.0.1:1"))
+
+
+class FakeTestDevice(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bin = Path(self.tmp.name)
+        exe = self.bin / "p2pc-device-test-client"
+        exe.write_text(FAKE_CLIENT, encoding="utf-8")
+        exe.chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_ticket_goes_through_stdin_and_events_are_read_as_they_come(self):
+        dev = h2local.TestDevice(self.bin / "p2pc-device-test-client", FAKE_PAIR, label="acc-a", hub_addrs=["127.0.0.1:1"])
+        dev.start()
+        try:
+            paired = dev.wait_for(lambda ev: ev.get("event") == "paired", timeout=20)
+            self.assertIsNotNone(paired)
+            self.assertFalse(paired["argv_has_ticket"])
+            self.assertEqual(paired["ticket_len"], len(FAKE_PAIR))
+            self.assertTrue(dev.wait_until(lambda: dev.count("request", status=200) >= 3, timeout=20))
+            self.assertIn("not json", dev.raw_lines())
+        finally:
+            code = dev.stop(timeout=20)
+        self.assertEqual(code, 0)
+        self.assertEqual(dev.events("stopped")[0]["streams"], 0)
+        self.assertNotIn(FAKE_PAIR, " ".join(dev.argv))
+
+    def test_a_missing_event_times_out_with_none(self):
+        dev = h2local.TestDevice(self.bin / "p2pc-device-test-client", FAKE_PAIR, label="acc-b", hub_addrs=[])
+        dev.start()
+        try:
+            self.assertIsNone(dev.wait_for(lambda ev: ev.get("event") == "refused", timeout=0.3))
+        finally:
+            dev.stop(timeout=20)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# The security invariants: which tests cite them, what cargo and vitest say about those tests
+# --------------------------------------------------------------------------------------------------------------
+
+RUST_FIXTURE = '''\
+//! The module.
+
+/// Not a test, although it cites SI-H2-9.
+fn helper() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SI-H2-4: revoking closes the streams.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn revoke_closes_streams() {
+        helper();
+    }
+
+    #[test]
+    fn si13_lease_timer_fires() {
+        assert!(true, "the agent stops first (SI-13)");
+    }
+
+    // SI-H2-10: the golden argv. Needs Podman.
+    #[test]
+    #[ignore = "needs podman"]
+    fn golden_argv_on_a_real_podman() {}
+
+    #[test]
+    fn unrelated() {
+        let s = "SI-H2-1x is not a citation, SI-H2-22 is";
+        let _ = s;
+    }
+
+    #[cfg(windows)]
+    mod windows_only {
+        /// SI-H2-11 on Windows.
+        #[test]
+        fn no_tcp_listener() {}
+    }
+}
+'''
+
+
+class SourceScan(unittest.TestCase):
+    def test_tests_and_their_citations_are_found(self):
+        found = {t.name: t for t in h2si.scan_rust(RUST_FIXTURE, "crates/a/src/conn.rs")}
+        self.assertEqual(
+            set(found), {"revoke_closes_streams", "si13_lease_timer_fires", "golden_argv_on_a_real_podman", "unrelated", "no_tcp_listener"}
+        )
+        self.assertEqual(found["revoke_closes_streams"].cites, frozenset({"SI-H2-4"}))
+        self.assertEqual(found["si13_lease_timer_fires"].cites, frozenset({"SI-13"}))
+        self.assertEqual(found["golden_argv_on_a_real_podman"].cites, frozenset({"SI-H2-10"}))
+        self.assertEqual(found["unrelated"].cites, frozenset({"SI-H2-22"}))
+        self.assertEqual(found["no_tcp_listener"].cites, frozenset({"SI-H2-11"}))
+
+    def test_ignore_cfg_and_module_path_are_recorded(self):
+        found = {t.name: t for t in h2si.scan_rust(RUST_FIXTURE, "crates/a/src/conn.rs")}
+        self.assertTrue(found["golden_argv_on_a_real_podman"].ignored)
+        self.assertFalse(found["revoke_closes_streams"].ignored)
+        self.assertEqual(found["no_tcp_listener"].cfg, "windows")
+        self.assertIsNone(found["revoke_closes_streams"].cfg)
+        self.assertEqual(found["no_tcp_listener"].inline_modules, ("tests", "windows_only"))
+        self.assertEqual(found["revoke_closes_streams"].line, 12)
+
+    def test_module_paths_follow_the_file_layout(self):
+        self.assertEqual(h2si.file_module("src/lib.rs"), ())
+        self.assertEqual(h2si.file_module("src/main.rs"), ())
+        self.assertEqual(h2si.file_module("src/connection/watchdog.rs"), ("connection", "watchdog"))
+        self.assertEqual(h2si.file_module("src/executor/mod.rs"), ("executor",))
+        self.assertEqual(h2si.file_module("tests/connection.rs"), ())
+        self.assertEqual(h2si.file_module("src/bin/test_client.rs"), ())
+
+    def test_web_titles_cite_rows(self):
+        text = (
+            'describe("hostile text (SI-H2-12)", () => {\n'
+            '  it("renders <script> inert", () => {});\n'
+            "});\n"
+            "// SI-H2-16 in a comment is not a title\n"
+            "test.each([1])('vectors of SI-H2-16 %s', () => {});\n"
+        )
+        self.assertEqual(h2si.scan_web_titles(text), {"SI-H2-12", "SI-H2-16"})
+
+    def test_spec_rows_are_read_from_the_tables(self):
+        spec = "| SI-H2-1 | a |\n| SI-H2-2 | b |\n| SI-H2-10 | c |\nSI-H2-99 in text\n"
+        self.assertEqual(h2si.spec_rows(spec, "SI-H2-"), ["SI-H2-1", "SI-H2-2", "SI-H2-10"])
+        self.assertEqual(h2si.spec_rows("| SI-1 | a |\n| SI-13 | b |\n| SI-H2-1 | c |\n", "SI-"), ["SI-1", "SI-13"])
+
+    def test_the_inventory_walks_the_rust_sources_and_the_web_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates" / "a" / "src").mkdir(parents=True)
+            (root / "crates" / "a" / "Cargo.toml").write_text('[package]\nname = "a"\n')
+            (root / "crates" / "a" / "src" / "conn.rs").write_text(RUST_FIXTURE)
+            (root / "target" / "debug").mkdir(parents=True)
+            (root / "target" / "debug" / "junk.rs").write_text(RUST_FIXTURE)
+            (root / "apps" / "web" / "src").mkdir(parents=True)
+            (root / "apps" / "web" / "src" / "x.test.ts").write_text('describe("y (SI-H2-12)", () => {});\n')
+            (root / "apps" / "web" / "node_modules" / "z").mkdir(parents=True)
+            (root / "apps" / "web" / "node_modules" / "z" / "q.test.ts").write_text('it("SI-H2-3", () => {});\n')
+            inv = h2si.inventory(root)
+        self.assertEqual({t.file for t in inv.rust}, {"crates/a/src/conn.rs"})
+        self.assertEqual({t.package for t in inv.rust}, {"crates/a"})
+        self.assertEqual(inv.web, {"apps/web/src/x.test.ts": {"SI-H2-12"}})
+        self.assertEqual(inv.cited("SI-H2-12"), ([], ["apps/web/src/x.test.ts"]))
+
+
+CARGO_OUT = """\
+{"reason":"compiler-artifact","package_id":"path+file:///R/crates/a#0.2.0","manifest_path":"/R/crates/a/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"a","src_path":"/R/crates/a/src/lib.rs","test":true},"profile":{"test":true},"features":[],"filenames":["/R/target/debug/deps/a-1111"],"executable":"/R/target/debug/deps/a-1111","fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///R/crates/a#0.2.0","manifest_path":"/R/crates/a/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"a","src_path":"/R/crates/a/src/lib.rs","test":true},"profile":{"test":false},"features":[],"filenames":["/R/target/debug/deps/liba-3333.rlib"],"executable":null,"fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///R/crates/a#0.2.0","manifest_path":"/R/crates/a/Cargo.toml","target":{"kind":["test"],"crate_types":["bin"],"name":"conn","src_path":"/R/crates/a/tests/conn.rs","test":true},"profile":{"test":true},"features":[],"filenames":["/R/target/debug/deps/conn-2222"],"executable":"/R/target/debug/deps/conn-2222","fresh":false}
+{"reason":"compiler-message","package_id":"path+file:///R/crates/b#0.2.0","manifest_path":"/R/crates/b/Cargo.toml","target":{"kind":["lib"],"name":"b","src_path":"/R/crates/b/src/lib.rs"},"message":{"level":"error","rendered":"error[E0425]: cannot find value `x` in this scope\\n --> crates/b/src/lib.rs:3:5\\n"}}
+{"reason":"build-finished","success":false}
+error: could not compile `b` (lib test) due to 1 previous error
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.31s
+     Running unittests src/lib.rs (target/debug/deps/a-1111)
+
+running 4 tests
+test conn::tests::revoke_closes_streams ... ok
+test conn::tests::si13_lease_timer_fires ... FAILED
+test conn::tests::golden_argv_on_a_real_podman ... ignored, needs podman
+test other::revoke_closes_streams ... ok
+
+failures:
+
+---- conn::tests::si13_lease_timer_fires stdout ----
+test conn::tests::fake ... ok
+
+failures:
+    conn::tests::si13_lease_timer_fires
+
+test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p a --lib`
+     Running tests/conn.rs (target/debug/deps/conn-2222)
+
+running 1 test
+test reconnects ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests a
+
+running 1 test
+test crates/a/src/lib.rs - (line 5) ... ok
+"""
+
+
+class CargoOutput(unittest.TestCase):
+    def setUp(self):
+        self.run = h2si.parse_cargo(CARGO_OUT, cwd=Path("/R"), repo=Path("/R"))
+
+    def test_test_binaries_are_mapped_to_their_package_and_source(self):
+        b = self.run.binaries["target/debug/deps/a-1111"]
+        self.assertEqual((b.package, b.src_path), ("crates/a", "crates/a/src/lib.rs"))
+        self.assertEqual(self.run.binaries["target/debug/deps/conn-2222"].src_path, "crates/a/tests/conn.rs")
+        self.assertEqual(len(self.run.binaries), 2)
+
+    def test_results_failures_and_compile_errors_are_read(self):
+        got = {(r.binary, r.name): r.status for r in self.run.results}
+        self.assertEqual(
+            got,
+            {
+                ("target/debug/deps/a-1111", "conn::tests::revoke_closes_streams"): "ok",
+                ("target/debug/deps/a-1111", "conn::tests::si13_lease_timer_fires"): "failed",
+                ("target/debug/deps/a-1111", "conn::tests::golden_argv_on_a_real_podman"): "ignored",
+                ("target/debug/deps/a-1111", "other::revoke_closes_streams"): "ok",
+                ("target/debug/deps/conn-2222", "reconnects"): "ok",
+            },
+        )
+        self.assertEqual(self.run.results[0].target, "unittests src/lib.rs")
+        self.assertTrue(any("could not compile `b`" in e for e in self.run.errors), self.run.errors)
+        self.assertTrue(any("E0425" in e for e in self.run.errors), self.run.errors)
+
+    def test_a_cited_test_is_found_by_package_file_and_module(self):
+        tests = {t.name: t for t in h2si.scan_rust(RUST_FIXTURE, "crates/a/src/conn.rs", package="crates/a")}
+        found = h2si.find_results(tests["revoke_closes_streams"], self.run)
+        self.assertEqual([r.name for r in found], ["conn::tests::revoke_closes_streams"])
+        self.assertEqual([r.status for r in h2si.find_results(tests["si13_lease_timer_fires"], self.run)], ["failed"])
+        self.assertEqual(h2si.find_results(tests["no_tcp_listener"], self.run), [])
+
+
+def _rt(name: str, cites: set[str], **over) -> "h2si.RustTest":
+    fields = dict(file="crates/a/src/conn.rs", package="crates/a", name=name, line=1, cites=frozenset(cites))
+    fields.update(over)
+    return h2si.RustTest(**fields)
+
+
+class RowVerdicts(unittest.TestCase):
+    def setUp(self):
+        self.run = h2si.parse_cargo(CARGO_OUT, cwd=Path("/R"), repo=Path("/R"))
+        self.suites = h2si.Suites(root=self.run, desktop=None, web=None, web_skip="apps/web/node_modules is missing")
+
+    def _judge(self, row, tests, web_files=(), **over):
+        inv = h2si.Inventory(rust=list(tests), web={f: {row} for f in web_files})
+        return h2si.judge_row(row, inv, self.suites, **over)
+
+    def test_a_row_with_no_test_fails(self):
+        v = self._judge("SI-H2-7", [])
+        self.assertEqual(v.status, h2core.FAIL)
+        self.assertIn("no test cites SI-H2-7", v.reason)
+
+    def test_a_row_whose_tests_pass_passes(self):
+        v = self._judge("SI-H2-4", [_rt("revoke_closes_streams", {"SI-H2-4"})])
+        self.assertEqual((v.status, v.evidence["passed"]), (h2core.PASS, 1))
+
+    def test_one_failing_test_fails_the_row_and_is_named(self):
+        tests = [_rt("revoke_closes_streams", {"SI-H2-4"}), _rt("si13_lease_timer_fires", {"SI-H2-4"})]
+        v = self._judge("SI-H2-4", tests)
+        self.assertEqual(v.status, h2core.FAIL)
+        self.assertIn("si13_lease_timer_fires", v.reason)
+
+    def test_an_ignored_test_is_a_skip_that_names_the_option(self):
+        tests = [_rt("revoke_closes_streams", {"SI-H2-10"}), _rt("golden_argv_on_a_real_podman", {"SI-H2-10"}, ignored=True)]
+        v = self._judge("SI-H2-10", tests)
+        self.assertEqual(v.status, h2core.SKIP)
+        self.assertIn("--include-ignored", v.reason)
+
+    def test_a_test_missing_from_the_run_fails_unless_a_cfg_leaves_it_out(self):
+        v = self._judge("SI-H2-11", [_rt("never_ran", {"SI-H2-11"})])
+        self.assertEqual(v.status, h2core.FAIL)
+        self.assertIn("not in the output", v.reason)
+        v = self._judge("SI-H2-11", [_rt("never_ran", {"SI-H2-11"}, cfg="windows")])
+        self.assertEqual(v.status, h2core.SKIP)
+        self.assertIn("windows", v.reason)
+
+    def test_web_tests_that_could_not_run_are_a_skip_with_the_install_command(self):
+        v = self._judge("SI-H2-12", [], web_files=["apps/web/src/x.test.ts"])
+        self.assertEqual(v.status, h2core.SKIP)
+        self.assertIn("node_modules", v.reason)
+
+    def test_web_results_are_matched_by_their_titles(self):
+        data = {
+            "testResults": [
+                {
+                    "name": "/R/apps/web/src/x.test.ts",
+                    "assertionResults": [
+                        {"ancestorTitles": ["hostile text (SI-H2-12)"], "title": "inert", "status": "passed"},
+                        {"ancestorTitles": ["other"], "title": "x", "status": "failed"},
+                    ],
+                }
+            ]
+        }
+        web = h2si.parse_vitest(data, repo=Path("/R"))
+        self.assertEqual(web[0].file, "apps/web/src/x.test.ts")
+        suites = h2si.Suites(root=self.run, desktop=None, web=web, web_lint_ok=True)
+        inv = h2si.Inventory(rust=[], web={"apps/web/src/x.test.ts": {"SI-H2-12"}})
+        v = h2si.judge_row("SI-H2-12", inv, suites)
+        # The titled test and the sink lint; the failing test titled "x" is not SI-H2-12's.
+        self.assertEqual((v.status, v.evidence["passed"]), (h2core.PASS, 2))
+        self.assertIn("apps/web: npm run lint (the sink lint)", v.evidence["tests"])
+        data["testResults"][0]["assertionResults"][0]["status"] = "failed"
+        v = h2si.judge_row("SI-H2-12", inv, h2si.Suites(root=self.run, desktop=None, web=h2si.parse_vitest(data, Path("/R")), web_lint_ok=True))
+        self.assertEqual(v.status, h2core.FAIL)
+
+    def test_the_sink_lint_is_part_of_si_h2_12(self):
+        inv = h2si.Inventory(rust=[], web={"apps/web/src/x.test.ts": {"SI-H2-12"}})
+        web = [h2si.WebResult("apps/web/src/x.test.ts", ("t (SI-H2-12)", "inert"), "passed")]
+        v = h2si.judge_row("SI-H2-12", inv, h2si.Suites(root=self.run, desktop=None, web=web, web_lint_ok=False))
+        self.assertEqual(v.status, h2core.FAIL)
+        self.assertIn("lint", v.reason)
+
+    def test_the_cargo_run_not_done_is_a_skip(self):
+        suites = h2si.Suites(root=None, desktop=None, web=None, root_skip="--no-cargo", web_skip="--no-cargo")
+        inv = h2si.Inventory(rust=[_rt("revoke_closes_streams", {"SI-H2-4"})], web={})
+        v = h2si.judge_row("SI-H2-4", inv, suites)
+        self.assertEqual(v.status, h2core.SKIP)
+        self.assertIn("--no-cargo", v.reason)
+
+
+class SelectedTests(unittest.TestCase):
+    def setUp(self):
+        run = h2si.parse_cargo(CARGO_OUT, cwd=Path("/R"), repo=Path("/R"))
+        self.suites = h2si.Suites(root=run, desktop=None, web=None)
+        tests = h2si.scan_rust(RUST_FIXTURE, "crates/a/src/conn.rs", package="crates/a")
+        self.inv = h2si.Inventory(rust=tests, web={})
+
+    def test_a_named_test_and_a_whole_file_are_selected(self):
+        v = h2si.judge_selected(self.inv, self.suites, ["crates/a/src/conn.rs::revoke_closes_streams"])
+        self.assertEqual((v.status, v.evidence["passed"]), (h2core.PASS, 1))
+        v = h2si.judge_selected(self.inv, self.suites, ["crates/a/src/conn.rs"])
+        self.assertEqual(v.status, h2core.FAIL)  # the file holds the failing si13_ test
+        self.assertIn("si13_lease_timer_fires", v.reason)
+
+    def test_a_selector_that_names_nothing_fails(self):
+        for sel in ("crates/a/src/conn.rs::renamed_test", "crates/a/src/gone.rs"):
+            v = h2si.judge_selected(self.inv, self.suites, [sel])
+            self.assertEqual(v.status, h2core.FAIL, sel)
+            self.assertIn("no test", v.reason)
+
+
+class _FakeSuiteCtx:
+    """What run_suites uses of a Context: options, state, repo and exec (which records instead of running)."""
+
+    def __init__(self, step_over=None, **opts):
+        self.repo = Path("/R")
+        self.state = {}
+        self.options = types.SimpleNamespace(**{"cargo": True, "include_ignored": False, **opts})
+        self.calls = []
+        self._over = step_over or {}
+
+    def exec(self, argv, *, label, timeout, env=None, input=None, cwd=None, merge_stderr=False):
+        self.calls.append(types.SimpleNamespace(argv=argv, env=env or {}, merge_stderr=merge_stderr, label=label, cwd=cwd))
+        fields = {"exit_code": 0, "stdout": CARGO_OUT, **self._over}
+        return h2core.Step(label=label, command=argv, **fields)
+
+
+class RunSuites(unittest.TestCase):
+    def test_both_workspaces_run_once_and_the_web_tests_skip_without_node_modules(self):
+        ctx = _FakeSuiteCtx()
+        suites = h2si.run_suites(ctx)
+        root, desktop = ctx.calls
+        for flag in ("--locked", "--workspace", "--all-features", "--no-fail-fast", "--message-format=json"):
+            self.assertIn(flag, root.argv)
+        self.assertNotIn("--include-ignored", root.argv)
+        self.assertTrue(root.merge_stderr and desktop.merge_stderr)
+        self.assertEqual(Path(desktop.argv[desktop.argv.index("--manifest-path") + 1]), Path("/R/apps/desktop/src-tauri/Cargo.toml"))
+        self.assertEqual(desktop.env["CARGO_TARGET_DIR"], str(Path("/R/target/desktop")))
+        self.assertTrue(suites.root.results)
+        self.assertIsNone(suites.web)
+        self.assertIn("npm --prefix apps/web ci", suites.web_skip)
+        self.assertIs(h2si.run_suites(ctx), suites)
+        self.assertEqual(len(ctx.calls), 2)
+
+    def test_include_ignored_reaches_the_test_binaries(self):
+        ctx = _FakeSuiteCtx(include_ignored=True)
+        h2si.run_suites(ctx)
+        for call in ctx.calls:
+            self.assertEqual(call.argv[-2:], ["--", "--include-ignored"])
+
+    def test_no_cargo_runs_nothing(self):
+        ctx = _FakeSuiteCtx(cargo=False)
+        suites = h2si.run_suites(ctx)
+        self.assertEqual(ctx.calls, [])
+        self.assertIsNone(suites.root)
+        self.assertIn("--no-cargo", suites.root_skip)
+
+    def test_cargo_missing_is_a_skip_and_a_timeout_an_error(self):
+        suites = h2si.run_suites(_FakeSuiteCtx(step_over={"exit_code": None, "stdout": "", "error": "FileNotFoundError: cargo"}))
+        self.assertIsNone(suites.root)
+        self.assertIn("cargo did not run", suites.root_skip)
+        suites = h2si.run_suites(_FakeSuiteCtx(step_over={"exit_code": None, "timed_out": True}))
+        self.assertTrue(any("timed out" in e for e in suites.root.errors))
+
+
+class H1Invariants(unittest.TestCase):
+    def test_h1_rows_take_the_h1_suites_patterns_the_convention_and_citations(self):
+        run = h2si.parse_cargo(CARGO_OUT, cwd=Path("/R"), repo=Path("/R"))
+        inv = h2si.Inventory(rust=[], web={})
+        v = h2si.judge_h1_row("SI-13", inv, h2si.Suites(root=run, desktop=None, web=None), patterns=())
+        self.assertEqual(v.status, h2core.FAIL)  # si13_lease_timer_fires failed
+        self.assertIn("si13_lease_timer_fires", v.reason)
+        v = h2si.judge_h1_row("SI-12", inv, h2si.Suites(root=run, desktop=None, web=None), patterns=())
+        self.assertEqual(v.status, h2core.FAIL)
+        self.assertIn("no test", v.reason)
+
+    def test_the_h1_suites_patterns_are_loaded_from_tests_acceptance(self):
+        pats = h2si.h1_patterns(REPO)
+        self.assertEqual(sorted(pats, key=lambda k: int(k[3:])), [f"SI-{n}" for n in range(1, 13)])
+        self.assertTrue(all(pats[k] for k in pats))
+
+
+class RepoCoverage(unittest.TestCase):
+    """Spec §15.1: each invariant MUST have a test. Checked on this checkout, without running anything."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.inv = h2si.inventory(REPO)
+
+    def test_every_si_h2_row_has_a_test_that_cites_it(self):
+        rows = h2si.spec_rows(SPEC_H2.read_text(encoding="utf-8"), "SI-H2-")
+        self.assertEqual(rows, [f"SI-H2-{n}" for n in range(1, 23)])
+        missing = [r for r in rows if self.inv.cited(r) == ([], [])]
+        self.assertEqual(missing, [])
+
+    def test_every_h1_row_has_a_test_by_pattern_convention_or_citation(self):
+        h1_spec = (REPO / "docs" / "specs" / "H1-personal-cloud.md").read_text(encoding="utf-8")
+        rows = h2si.spec_rows(h1_spec, "SI-")
+        self.assertEqual(rows, [f"SI-{n}" for n in range(1, 14)])
+        pats = h2si.h1_patterns(REPO)
+        missing = [r for r in rows if not h2si.h1_static_candidates(r, self.inv, pats.get(r, ()))]
+        self.assertEqual(missing, [])
+
+
+# --------------------------------------------------------------------------------------------------------------
+# check-headers.sh against a local server (the headers of deploy/web/_headers, then broken ones)
+# --------------------------------------------------------------------------------------------------------------
+
+CHECK_HEADERS = HERE / "check-headers.sh"
+
+
+def _deployed_headers() -> list[tuple[str, str]]:
+    """The ``/*`` block of deploy/web/_headers, which the web app's own tests check against §9.5."""
+    out, block = [], False
+    for line in (REPO / "deploy" / "web" / "_headers").read_text(encoding="utf-8").splitlines():
+        if not line.startswith(" ") and line.strip():
+            block = line.strip() == "/*"
+            continue
+        if block and ":" in line:
+            name, value = line.strip().split(":", 1)
+            out.append((name.strip(), value.strip()))
+    return out
+
+
+@unittest.skipUnless(
+    __import__("shutil").which("curl") and __import__("shutil").which("bash"), "needs curl and bash"
+)
+class CheckHeaders(unittest.TestCase):
+    def setUp(self):
+        import http.server
+        import threading
+
+        self.headers = _deployed_headers()
+        self.status = 200
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(test.status)
+                for name, value in test.headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(10)
+
+    def _check(self, *args):
+        import os
+        import subprocess
+
+        env = {**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        cp = subprocess.run(
+            ["bash", str(CHECK_HEADERS), *args], capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL
+        )
+        return cp.returncode, cp.stdout + cp.stderr
+
+    def _set(self, name, value):
+        self.headers = [(n, v) for n, v in self.headers if n.lower() != name.lower()]
+        if value is not None:
+            self.headers.append((name, value))
+
+    def test_the_committed_headers_pass(self):
+        self.assertTrue(any(n == "Content-Security-Policy" for n, _ in self.headers))
+        code, out = self._check(self.url, "/pair")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok", out)
+
+    def test_a_relay_the_build_must_allow(self):
+        code, out = self._check("--relay", "https://*.relay.n0.iroh.link", self.url)
+        self.assertEqual(code, 0, out)
+        code, out = self._check("--relay", "https://relay.example.invalid", self.url)
+        self.assertEqual(code, 1, out)
+        self.assertIn("relay.example.invalid", out)
+
+    def test_each_broken_header_is_named(self):
+        csp = dict(self.headers)["Content-Security-Policy"]
+        cases = [
+            ("Strict-Transport-Security", None, "Strict-Transport-Security"),
+            ("Referrer-Policy", "origin", "Referrer-Policy"),
+            ("Content-Security-Policy", csp.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'"), "script-src"),
+            ("Content-Security-Policy", csp.replace(" wss://*.relay.n0.iroh.link", ""), "connect-src"),
+            ("Content-Security-Policy", csp + "; upgrade-insecure-requests", "upgrade-insecure-requests"),
+            ("Content-Security-Policy", csp.replace("frame-ancestors 'none'; ", ""), "frame-ancestors"),
+        ]
+        original = list(self.headers)
+        for name, value, needle in cases:
+            with self.subTest(needle=needle):
+                self.headers = list(original)
+                self._set(name, value)
+                code, out = self._check(self.url)
+                self.assertEqual(code, 1, out)
+                self.assertIn(needle, out)
+
+    def test_a_header_sent_twice_fails(self):
+        self.headers.append(("X-Content-Type-Options", "nosniff"))
+        code, out = self._check(self.url)
+        self.assertEqual(code, 1, out)
+        self.assertIn("more than once", out)
+
+    def test_a_redirect_or_an_error_status_fails(self):
+        self.status = 404
+        code, out = self._check(self.url)
+        self.assertEqual(code, 1, out)
+        self.assertIn("404", out)
+
+    def test_usage_errors_exit_2(self):
+        for args in ((), ("ftp://example.invalid",), ("--relay",), ("https://example.invalid", "no-slash")):
+            with self.subTest(args=args):
+                code, out = self._check(*args)
+                self.assertEqual(code, 2, out)
+
+    def test_an_unreachable_origin_exits_2(self):
+        import socket
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        code, out = self._check(f"http://127.0.0.1:{port}")
+        self.assertEqual(code, 2, out)
 
 
 if __name__ == "__main__":
