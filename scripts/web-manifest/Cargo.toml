@@ -1,0 +1,36 @@
+[package]
+name = "web-manifest"
+description = "Writes, signs and verifies the web app's web-manifest.json (H2 spec §9.6). A release tool, not shipped."
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "web_manifest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "web-manifest"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+# minisign signing and verification: the release key's format (spec §5.1), as in scripts/templates-bundle.
+minisign.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
