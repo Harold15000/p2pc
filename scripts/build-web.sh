@@ -18,9 +18,10 @@
 # Needs:
 #   rustup target add wasm32-unknown-unknown
 #   a C compiler that targets wasm32, for `ring` (iroh's crypto provider): clang on the PATH, or the one named in
-#   CC_wasm32_unknown_unknown (cc-rs's variable)
+#   CC_wasm32_unknown_unknown (cc-rs's variable; CI names clang-18, and its archiver in AR_wasm32_unknown_unknown)
 #   wasm-bindgen-cli at the version of the wasm-bindgen crate in Cargo.lock (the script names the install command)
-#   Node.js and npm, at a version apps/web/package.json allows (CI uses the one in apps/web/.node-version)
+#   Node.js and npm, at a version apps/web/package.json allows. CI uses the one in apps/web/.node-version: another one
+#   draws a warning, and stops --check-reproducible
 # P2PC_WEB_RELAYS, if set, is the relay list of the build (apps/web/README.md).
 #
 # Sourcing this file only defines functions (deploy/tests/test-build-web.sh unit-tests them).
@@ -55,6 +56,18 @@ check_tools() {
   fi
 }
 
+# node_version_is <.node-version file>: whether `node` is the version that file names, the one CI builds with
+# (another Node.js may build other bytes). Says so when it is not.
+node_version_is() {
+  local want have
+  want="$(tr -d '[:space:]' <"$1")"
+  have="$(node --version 2>/dev/null || true)"
+  if [[ "$have" != "v$want" ]]; then
+    note "node ${have:-(not installed)} is not the v$want of ${1#"$ROOT_DIR"/}: this build may differ from CI's"
+    return 1
+  fi
+}
+
 # toolchain: the versions the build uses, to compare with another machine's build.
 toolchain() {
   echo "rustc         $(rustc --version)"
@@ -63,7 +76,7 @@ toolchain() {
   echo "node          $(node --version)"
   echo "npm           $(npm --version)"
   if [[ -n "${CC_wasm32_unknown_unknown:-}" ]]; then
-    echo "C compiler    CC_wasm32_unknown_unknown=$CC_wasm32_unknown_unknown"
+    echo "C compiler    CC_wasm32_unknown_unknown=$CC_wasm32_unknown_unknown: $("$CC_wasm32_unknown_unknown" --version | sed -n 1p)"
   else
     echo "C compiler    $(clang --version | sed -n 1p)"
   fi
@@ -178,6 +191,11 @@ main() {
     return 1
   fi
   check_tools "$want"
+  # A local build only warns; the reproducible one (CI's, and a release's) uses CI's Node.js or stops.
+  if ! node_version_is "$APP_DIR/.node-version" && ((repro)); then
+    note "--check-reproducible builds with the Node.js of apps/web/.node-version, as CI does"
+    return 1
+  fi
   echo "== toolchain"
   toolchain
 
