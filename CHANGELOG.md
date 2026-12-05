@@ -35,6 +35,12 @@ changes; they are listed under **Changed** or **Removed**.
 - Server: blobs (H2 §7.5): `POST`/`HEAD`/`DELETE /v1/blobs/{sha256}` and `GET /v1/blobs`, per-account storage with
   account and device quotas, a tombstone GC and a staging sweep; blob `inputs` on jobs; `BlobFetch` delivers them to
   agents.
+- Server: the template bundle with an anti-rollback high-water mark, `GET /v1/templates` and
+  `POST /v1/templates/{id}/launch`; `GET /v1/volumes` and `DELETE /v1/volumes/{node_id}/{name}`; the hub's own model
+  pull for template services, reported as `service.setup`; `volumes` on service jobs (H2 §7.3, §7.6).
+- Server: `Leave` removes the node (audited `node_left`); placement skips paused nodes and honours volume holders and
+  the `volumes_mb` budget; `PATCH /v1/server` sets `hub_name`, and `GET /v1/server` reports `api_version` 2, `hub_name`
+  and `max_blob_mb`.
 - Agent: service jobs run in the same sandbox under H1's wall-clock limit, up to 30 days, with health checks
   (`starting`/`healthy`/`unhealthy`, stopped as `health_check_failed`), `ServiceHealth` reports, a 64 MiB log ring, and
   `used_cpu_ms`/`max_rss_mb` in heartbeats.
@@ -50,6 +56,9 @@ changes; they are listed under **Changed** or **Removed**.
   set` (live share changes and the owner's pause: refused leases answered `draining`, a resume reconnects), `leave`
   (bounded and confirmed), `Welcome.pending_approval` and `NodeApproved` handling, and the `BlobFetch` client (H2 §5.5,
   §6.1, §8.4, §8.7).
+- Agent: declares `share_update` and reports `owner_paused` and `volumes_mb`; fetches, verifies and places blob inputs
+  at job start (`blob_inputs`), which count against the job's disk limit; a service without a `health` block that
+  never accepts a connection is stopped at the end of its start period (`health_check_failed`).
 - `p2pc-wsl`: WSL checks, pinned image download with resume and SHA-256 verification, distro import and the "P2PC node"
   scheduled task, ported from `install.ps1` with a parity test.
 - Desktop app shell (Tauri 2): tray with the H2 §8.4 states, single instance, start at sign-in (opt-out),
@@ -58,6 +67,32 @@ changes; they are listed under **Changed** or **Removed**.
   image download and import, the share with the disk arithmetic, "Create my cloud" with the hub's blob quota and a
   pre-approved token for the hub PC's own node, "Add my phone"), resumable from `setup.json`, with the H2 §8.8 errors
   and the mirrored-networking warning.
+- Desktop app: keeps the PC awake while sharing (opt-in, only on AC power on a laptop), keeps the hub running when the
+  hub PC's own node is removed, and sends the GPU share as `all` or `none`.
+- Desktop app: the distro upgrade keeps the hub's data, and the uninstall removes the node and keeps any failed
+  upgrade's backup unless asked. App updates are signed and never downgrade, with automatic checks only when you opted
+  in. The app also verifies the web app against its signed manifest and delivers signed template bundles to the hub.
+- Device: the `p2pc-device` crate (H2 §4.1), one code base for the desktop app and, compiled to WebAssembly, the web
+  app: pairing over `p2pc/pair/1`, the phone's side of a phone-assisted join over `p2pc/invite/1`, the device
+  connection over `p2pc/device/1` with HTTP/1.1 on its streams, and `open_port`. A native test client,
+  `p2pc-device-test-client` (feature `test-client`), serves the revocation check. CI builds the crate natively and
+  for `wasm32-unknown-unknown`.
+- Web app (H2 §9): the installable web app for phones and browsers. It pairs from the QR link, the camera or a pasted
+  link, keeps the device key sealed in IndexedDB, and has Settings with "Forget this cloud". It applies the version rule
+  of §14.3, and builds with §9.5's headers, CSP and SRI. A lint refuses HTML and code sinks (SI-H2-12). Its build ships
+  `THIRD-PARTY-NOTICES.txt` with the license of every npm package and crate it bundles. `scripts/build-web.sh` builds
+  it with `p2pc-device` compiled to WebAssembly (`crates/p2pc-device-wasm`).
+- Web app: reproducible builds with a signed `web-manifest.json` (`scripts/web-manifest`), a service worker that caches
+  the app shell, and Cloudflare Pages, Vercel and nginx configs generated from the CSP (`deploy/web/`).
+- Web app: the home page (hub, PCs, running services, shortcuts), a read-only jobs page, and the private chat. The chat
+  starts with a chosen model, shows the model download, and streams answers rendered through a Markdown subset that
+  never makes HTML from text; an answer can be stopped while it streams. Its history is kept on the device, encrypted.
+  The service can be stopped and restarted.
+- Web app: `/transcribe` uploads a recording to the hub (with its progress, and the hub's size limit and quotas),
+  launches the `transcribe` template, follows the job, and shows the transcript with downloads (text, SRT, VTT) and the
+  share sheet. `/invite` adds a PC from the phone: it scans or takes the QR code of the new PC, exchanges the nonces,
+  waits for the approval on the hub PC, hands over the join token and shows the hub phrase. `p2pc-device-wasm` exports
+  the phone's side of an invite and uploads whose body is written in pieces (H2 §5.4, §7.5, §9.4).
 - Templates: the Private AI chat and Transcribe audio templates, and `templates-bundle`, the tool that checks, compiles
   and signs the template bundle (H2 §7.6).
 - CLI and client: `p2pc service`, `blobs`, `volumes`, `templates`, `devices` and `nodes approve`, `run --input`, and the
@@ -65,6 +100,15 @@ changes; they are listed under **Changed** or **Removed**.
 - MCP: new tool `p2pc_blob_put` (Unix only for now; reads only the `--upload-dir`, default `~/p2pc-uploads`, never
   through a symbolic link) and `inputs` by blob digest in `p2pc_run`/`p2pc_estimate`. Python SDK: `blobs.put`, job
   `inputs`, `services.run`/`connect`, `templates.list`/`launch`.
+- Relays: `deploy/relay/` runs `iroh-relay` 1.4.1 in plain-HTTP mode behind a PaaS TLS edge (E12 config, digest-pinned
+  image, PaaS and TLS+UDP-host guides). `p2pc-net` validates relay maps (schemes, hosts, address discovery for nodes,
+  browser reach and the web app's CSP for the hub). `p2pc-agent doctor` reports each relay's reachability, latency and
+  address discovery, and `p2pc-agent run` warns at start when no relay offers address discovery (H2 §10.2-§10.3).
+- Release: the desktop app's release pipeline (`scripts/release/`, `.github/workflows/release.yml`): one Tauri
+  `latest.json` per channel signed with the release key, the node image pinned by SHA-256 at a version every release
+  raises (`deploy/wsl/image-version`), a gate that stops a release not above its channel before anything is built, the
+  signed web build deployed before the app update, the signed template bundle, signing only where the tag is the built
+  commit, and a dry run of two releases with a throwaway key.
 
 ### Changed
 
@@ -86,6 +130,9 @@ changes; they are listed under **Changed** or **Removed**.
 ### Security
 
 - RUSTSEC-2026-0462: upgraded `rmcp` to 3.9.0 (unbounded response buffering in its Streamable HTTP clients).
+- Upgrade `curve25519-dalek` to 5.1.0 (RUSTSEC-2026-0620) and `url` to 2.5.9 (RUSTSEC-2026-0592), plus `cookie` to
+  0.18.3 in the desktop app (RUSTSEC-2026-0594). Replace the unmaintained `humantime` with a built-in duration parser in
+  the CLI (RUSTSEC-2026-0542), and drop `chrono` from the MCP server by upgrading `rmcp` to 3.12.1 (RUSTSEC-2026-0543).
 - RUSTSEC-2026-0459 (bundled SQLite in `libsqlite3-sys` 0.37): not yet fixed upstream for `sqlx`. The server opens only
   its own database, so the exposure is limited to restoring a database backup from an untrusted source: don't. The
   advisory is ignored in `deny.toml` until a `sqlx` release allows `libsqlite3-sys` 0.39.
