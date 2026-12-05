@@ -332,6 +332,32 @@ input {
   gap: 0.5rem 1rem;
 }
 
+/* Lists of PCs, jobs and templates (home, jobs). */
+
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cards > li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.card-title {
+  font-weight: 600;
+}
+
 dl {
   display: grid;
   grid-template-columns: max-content 1fr;
