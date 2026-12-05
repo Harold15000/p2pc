@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """A real hub and real test devices on this Linux machine, started by the harness.
 
-**Hermetic by default.** The hub binds its REST API and its iroh endpoint to loopback only (``127.0.0.0/8``), and the
-test devices (``p2pc-device-test-client``) dial it at those loopback sockets with relays off: nothing leaves the
-machine. A hub must name an ``https`` relay (spec H2 §10.3: ``p2pc-server serve`` refuses a map a phone cannot use,
-and an empty map means n0's public relays), so its map holds a placeholder, ``https://relay.example.invalid/``, that
-nobody can reach. Its endpoint still tries to resolve that name now and then: a resolver answers that ``.invalid``
-names do not exist (RFC 6761); with no resolver at all (a sandbox with no network), iroh falls back to public
-DNS-over-HTTPS resolvers, which then fail too. No relay and no other service is ever contacted.
+**On loopback by default, but not hermetic.** The hub binds its REST API and its iroh endpoint to loopback only
+(``127.0.0.0/8``), and the test devices (``p2pc-device-test-client``) dial it at those loopback sockets with relays
+off: their traffic stays on this machine. Their name lookups do not. A hub must name an ``https`` relay (spec H2 §10.3:
+``p2pc-server serve`` refuses a map a phone cannot use, and an empty map means n0's public relays), so its map holds a
+placeholder, ``https://relay.example.invalid/``, that nobody can reach, and the iroh endpoints try to resolve names
+now and then: a resolver answers that ``.invalid`` names do not exist (RFC 6761); with no local resolver (a sandbox
+with no network), iroh asks public DNS-over-HTTPS resolvers, on port 443, which then fail too. No relay and no other
+service is contacted and nothing private is sent, but these are connections out of the machine: the self-tests that
+start a hub run only with ``P2PC_ACCEPTANCE_NET=1``.
 
 **With a real relay** (``--relay``, AC-H2-13) the hub uses that relay and the devices reach it through the relay
 only, with no direct address: that is the one mode that needs the internet.

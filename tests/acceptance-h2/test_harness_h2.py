@@ -4,8 +4,9 @@
 Run with:  python3 -m unittest discover -s tests/acceptance-h2
 or, from the repository root, as part of:  uv run --project sdk/python --no-sync pytest -q
 
-The tests that need the product's binaries (a real hub and real test devices on loopback) are skipped, with the command
-that builds them, when ``target/debug`` does not hold them.
+The tests that start the product's binaries (a real hub and real test devices on loopback) run only with
+``P2PC_ACCEPTANCE_NET=1``: their iroh endpoints look names up, at public DNS-over-HTTPS resolvers when there is no local
+resolver. With it, they are skipped, with the command that builds them, when ``target/debug`` does not hold them.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import types
@@ -1977,8 +1979,22 @@ class CheckHeaders(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------------------------------------------
-# Against the real binaries (skipped, with the build command, when target/debug does not hold them)
+# Against the real binaries (only with P2PC_ACCEPTANCE_NET=1; skipped, with the build command, when target/debug does
+# not hold them)
 # --------------------------------------------------------------------------------------------------------------
+
+
+class NetworkOptIn(unittest.TestCase):
+    def test_the_tests_that_start_a_hub_are_skipped_unless_the_network_is_allowed(self):
+        # The hub's and the devices' iroh endpoints look names up, with public DNS-over-HTTPS resolvers when there is
+        # no local one: a default run of the self-tests must not start them.
+        if os.environ.get("P2PC_ACCEPTANCE_NET") == "1":
+            self.skipTest("P2PC_ACCEPTANCE_NET=1: the tests that start a hub run")
+        for cls in (RealRevocation, RealPairing):
+            with self.subTest(cls=cls.__name__):
+                self.assertTrue(getattr(cls, "__unittest_skip__", False))
+                self.assertIn("P2PC_ACCEPTANCE_NET=1", cls.__unittest_skip_why__)
+
 
 BIN_DIR = REPO / "target" / "debug"
 
@@ -1991,6 +2007,16 @@ def _real_context() -> h2context.Context:
     return h2context.Context(h2context.Options(repo=REPO, bin_dir=BIN_DIR))
 
 
+# The hub and the test devices stay on loopback, but their iroh endpoints look names up: with no local resolver, at
+# public DNS-over-HTTPS resolvers. So the tests that start them run only when asked to.
+NETWORK_ALLOWED = os.environ.get("P2PC_ACCEPTANCE_NET") == "1"
+NETWORK_REASON = (
+    "starts a hub and test devices on loopback, whose iroh endpoints look names up (with no local resolver, at public "
+    "DNS-over-HTTPS resolvers): set P2PC_ACCEPTANCE_NET=1 to run it"
+)
+
+
+@unittest.skipUnless(NETWORK_ALLOWED, NETWORK_REASON)
 @unittest.skipUnless(
     _built("p2pc-server", "p2pc-device-test-client"),
     "needs target/debug/p2pc-server and p2pc-device-test-client: cargo build -p p2pc-server && "
@@ -2016,6 +2042,7 @@ class RealRevocation(unittest.TestCase):
         self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
 
 
+@unittest.skipUnless(NETWORK_ALLOWED, NETWORK_REASON)
 @unittest.skipUnless(
     _built("p2pc-server", "p2pc-device-test-client"),
     "needs target/debug/p2pc-server and p2pc-device-test-client: cargo build -p p2pc-server && "

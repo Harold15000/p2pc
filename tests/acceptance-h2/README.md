@@ -154,5 +154,13 @@ python3 -m unittest discover -s tests/acceptance-h2
 The root `pytest` run collects them too (`test_harness_h2.py`). They need no network, no Windows and no phone. They
 cover the statuses, the sheet and its privacy rules, the recorder, the report, the registry (every module against its
 spec row, every test a criterion names still in the sources, `MANUAL.md` and the table above still generated), the
-local hub's config, and real runs of the scripted criteria against the built binaries (skipped when they are not
-built).
+local hub's config, and real runs of the scripted criteria against the built binaries.
+
+The real runs (AC-H2-3 and AC-H2-7) start a hub and test devices on loopback, but their iroh endpoints look names up,
+at public DNS-over-HTTPS resolvers when there is no local resolver, so they run only when asked to:
+
+```sh
+P2PC_ACCEPTANCE_NET=1 python3 -m unittest discover -s tests/acceptance-h2
+```
+
+Without it they are skipped, and so they are when the binaries are not built (the skip says how to build them).
