@@ -69,7 +69,8 @@ pub enum RunningLeases {
 /// The node's status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatus {
-    /// The node joined a cloud (`[server]` is set in its config).
+    /// The node joined a cloud (`[server]` is set in its config). `true` when the agent does not say: only an
+    /// agent that says it is in no cloud is shown as removed from one.
     pub enrolled: bool,
     /// This node's id on its hub.
     pub node_id: Option<String>,
@@ -98,7 +99,7 @@ impl AgentStatus {
         let text = |key: &str| object.get(key).and_then(Value::as_str);
         let flag = |key: &str| object.get(key).and_then(Value::as_bool);
         Some(Self {
-            enrolled: flag("enrolled").unwrap_or(false),
+            enrolled: flag("enrolled").unwrap_or(true),
             node_id: text("node_id").filter(|id| is_id(id)).map(str::to_owned),
             node_phrase: text("node_phrase").and_then(clean_phrase),
             agent_running: flag("agent_running").unwrap_or(true),
@@ -243,12 +244,13 @@ mod tests {
 
     #[test]
     fn what_the_agent_does_not_say_takes_the_careful_default() {
-        // An older agent, or one that never joined: nothing is known.
+        // An agent that says nothing this app reads: nothing is known. (Today's agent prints every key.)
         for body in [json!({}), json!({"agent_version": "0.1.0", "from_a_newer_agent": [1]})] {
             assert_eq!(
                 parse(&body),
                 Some(AgentStatus {
-                    enrolled: false,
+                    // Unknown: taken as enrolled, so "removed from your cloud" is never shown on a guess.
+                    enrolled: true,
                     node_id: None,
                     node_phrase: None,
                     // Unknown: taken as running, so nothing is interrupted on a guess.
@@ -280,7 +282,7 @@ mod tests {
         let status = parse(&nulls).expect("a status");
         assert_eq!(
             (status.enrolled, status.agent_running, status.owner_paused),
-            (false, true, None)
+            (true, true, None)
         );
         assert_eq!(
             (status.node_id, status.node_phrase, status.server_version),
