@@ -2,7 +2,7 @@
 name = "p2pc-desktop"
 description = "P2PC desktop app (H2 §8): the Tauri 2 shell, its states, tray, single instance, autostart and device key."
 license = "Apache-2.0"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -59,14 +59,14 @@ iroh = { version = "~1.4.1", default-features = false, features = ["tls-ring"] }
 iroh-base = { version = "~1.4.1", default-features = false, features = ["key"] }
 # The app's own device connection to its hub (H2 §6.3, §8.4): `p2pc/device/1`, one HTTP/1.1 exchange per stream,
 # authenticated by the device key. First run, the uninstaller, the template bundles and the hub PC's controls use it.
-p2pc-device = { version = "0.1.0", path = "../../../crates/p2pc-device" }
+p2pc-device = { version = "0.2.0-beta.1", path = "../../../crates/p2pc-device" }
 # Binds the device endpoint under the §10 address rules (no port mapping, default-route addresses only, no address
 # lookup) and checks the hub's relay list before "Create my cloud" writes it (H2 §10.3).
-p2pc-net = { version = "0.1.0", path = "../../../crates/p2pc-net" }
+p2pc-net = { version = "0.2.0-beta.1", path = "../../../crates/p2pc-net" }
 # The wire types of the hub's REST API and the hub's address (`p2pc_srv_…`): no second copy of them here.
-p2pc-proto = { version = "0.1.0", path = "../../../crates/p2pc-proto" }
+p2pc-proto = { version = "0.2.0-beta.1", path = "../../../crates/p2pc-proto" }
 # The WSL side of first run (H2 §8.3, T2-40): checks, image download, import, the scheduled task, `wsl.exe` runs.
-p2pc-wsl = { version = "0.1.0", path = "../../../crates/p2pc-wsl" }
+p2pc-wsl = { version = "0.2.0-beta.1", path = "../../../crates/p2pc-wsl" }
 # The pairing QR code of first-run step 5 (H2 §8.2), as a module matrix the window draws: the ticket never reaches the
 # webview as text. The CLI's version, without its image renderers.
 qrcode = { version = "0.14.1", default-features = false }

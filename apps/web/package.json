@@ -1,6 +1,6 @@
 {
   "name": "p2pc-web",
-  "version": "0.1.0",
+  "version": "0.2.0-beta.1",
   "description": "The P2PC web app: pairing, device key storage and the device connection to the hub (H2 spec §9).",
   "license": "Apache-2.0",
   "private": true,

@@ -2498,7 +2498,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "p2pc-agent"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-cli"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-client"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "bytes",
  "http-body",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-device"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-device-wasm"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-net"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "iroh",
  "n0-watcher",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-proto"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -2673,7 +2673,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-server"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2714,7 +2714,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-shim"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "assert_cmd",
  "predicates",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "p2pc-wsl"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "data-encoding",
  "reqwest",
@@ -3149,7 +3149,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "release-pipeline"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "templates-bundle"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -4764,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "web-manifest"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "anyhow",
  "assert_cmd",

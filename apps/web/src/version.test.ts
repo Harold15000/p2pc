@@ -78,6 +78,20 @@ describe("this build's min_hub_version (package.json p2pc.minHubVersion, §14.3)
       expect(checkCompat({ version: hub }, build).kind, hub).toBe("ok");
     }
   });
+
+  it("lets in the hub built from this tree, which reports the workspace's version", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version: string;
+      p2pc: { minHubVersion: string };
+    };
+    // The hub's `GET /v1/server` version is its crate's, `[workspace.package] version` in the root Cargo.toml.
+    const cargo = readFileSync(new URL("../../../Cargo.toml", import.meta.url), "utf8");
+    const section = cargo.split(/^\[workspace\.package\]$/m)[1]?.split(/^\[/m)[0] ?? "";
+    const hub = /^version = "([^"]+)"$/m.exec(section)?.[1];
+    expect(hub, "[workspace.package] version in Cargo.toml").toBeDefined();
+    const build = { webVersion: pkg.version, minHubVersion: pkg.p2pc.minHubVersion };
+    expect(checkCompat({ version: hub as string }, build), `hub ${hub}`).toEqual({ kind: "ok" });
+  });
 });
 
 describe("checkCompat (H2 §14.3, web app ↔ hub)", () => {
