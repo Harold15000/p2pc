@@ -113,6 +113,14 @@ describe("/invite on a paired phone", () => {
     expectNoSecret();
   });
 
+  it("asks to add the PC to \"your cloud\" when nobody named the hub (§5.3 step 3)", async () => {
+    hub.name = "";
+    holdPendingInvite(pc.invite());
+    await open();
+    await app.until(() => app.has("Add this PC"), "the question");
+    expect(app.root.querySelector("h1")?.textContent).toBe("Add a PC to your cloud?");
+  });
+
   it("does not use an invite of a link that the owner turns down", async () => {
     holdPendingInvite(pc.invite());
     await open();

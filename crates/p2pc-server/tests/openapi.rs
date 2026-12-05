@@ -197,6 +197,26 @@ fn the_job_endpoints_document_their_contract() {
     }
 }
 
+/// T2-19: `GET /v1/jobs` documents `status` as a parameter that may be repeated, and `Job.reason_code` is optional
+/// and names every code the hub sends, so a client can put each one in words.
+#[test]
+fn the_repeated_status_and_every_reason_code_are_documented() {
+    let doc: serde_json::Value = serde_json::from_str(&p2pc_server::openapi::document()).unwrap();
+    let params = doc["paths"]["/v1/jobs"]["get"]["parameters"].as_array().unwrap();
+    let status = params.iter().find(|p| p["name"] == "status").unwrap();
+    assert!(
+        status["schema"]["type"] == "array" && status["style"] == "form" && status["explode"] == true,
+        "{status}"
+    );
+    let job = &doc["components"]["schemas"]["Job"];
+    let required = job["required"].as_array().unwrap();
+    assert!(!required.iter().any(|r| r == "reason_code"), "{required:?}");
+    let text = job["properties"]["reason_code"]["description"].as_str().unwrap();
+    for code in p2pc_proto::api::reason_code::ALL {
+        assert!(text.contains(&format!("`{code}`")), "{code}: {text}");
+    }
+}
+
 /// T2-13 (H2 §7.3, §7.4, §7.7): the port connection documents the upgrade, every status it answers and the error
 /// codes H2 adds for it, each with its HTTP status.
 #[test]

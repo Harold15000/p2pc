@@ -19,6 +19,16 @@ pub const NOT_PAIRED: &str = "not_paired";
 /// Error `code` of `400` for a request on a device stream that carries an `Authorization` header: mixing two
 /// principals on one request is refused (§6.3).
 pub const UNEXPECTED_AUTHORIZATION: &str = "unexpected_authorization";
+/// QUIC reset code of a stream the hub refuses because it is over a stream cap (§6.3): the stream is reset with it,
+/// and the connection stays. A device reads it as "the hub is busy". The hub resets a `p2pc/http/1` stream over the
+/// tunnel budget with the same number (H1 §10).
+pub const STREAM_REFUSED: u32 = 1;
+
+/// How long the hub gives a service's node to answer a `PortOpen` before it answers `502 node_unreachable` (§7.4).
+/// A device's wait for the answer to its port request must be longer.
+pub const PORT_OPEN_WAIT: Duration = Duration::from_secs(45);
+/// How long `?wait_ready=true` waits for a service that is still `starting`, before the hub opens the port (§7.4).
+pub const PORT_READY_WAIT: Duration = Duration::from_secs(30);
 
 /// Most `p2pc/device/1` connections per device NodeId (§6.3).
 pub const MAX_CONNECTIONS_PER_DEVICE: usize = 2;
@@ -131,6 +141,15 @@ mod tests {
         assert_eq!(REVOCATION_CLOSE_DEADLINE, Duration::from_secs(5));
         assert_eq!(NOT_PAIRED, "not_paired");
         assert_eq!(UNEXPECTED_AUTHORIZATION, "unexpected_authorization");
+        // §7.4: the hub's waits, which a device's own timeouts must outlast.
+        assert_eq!(PORT_OPEN_WAIT, Duration::from_secs(45));
+        assert_eq!(PORT_READY_WAIT, Duration::from_secs(30));
+    }
+
+    /// Devices key on the number (§6.3: a refused stream is reset with code 1, and the connection stays).
+    #[test]
+    fn the_refused_stream_code_is_stable() {
+        assert_eq!(STREAM_REFUSED, 1);
     }
 
     #[test]

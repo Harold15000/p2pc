@@ -956,15 +956,19 @@ pub(crate) fn check_display_text(field: &'static str, s: &str, max: usize) -> Re
     if s.len() > max {
         return Err(violation(field, "too long"));
     }
-    let invisible = |c: char| {
-        matches!(c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
-    };
-    if s.chars().any(|c| c.is_control() || invisible(c)) {
+    if s.chars().any(hides_text) {
         return Err(violation(field, "control, invisible or bidirectional characters"));
     }
     Ok(())
+}
+
+/// Whether `c` is a control character, or an invisible or direction-changing one: what [`check_display_text`]
+/// refuses. `UpdateServer::validate` applies it to `hub_name` too, the name `Paired` carries.
+pub(crate) fn hides_text(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
 }
 
 fn check_pct(field: &'static str, v: u32) -> Result<(), ProtocolViolation> {

@@ -20,6 +20,7 @@ use common::{FakeHub, Reply, bounded, paired_client};
 use http_body_util::Empty;
 use p2pc_device::device::{DeviceError, DeviceOptions, Status};
 use p2pc_proto::api::Problem;
+use p2pc_proto::device::{PORT_OPEN_WAIT, PORT_READY_WAIT};
 use p2pc_proto::ids::JobId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -425,11 +426,17 @@ async fn a_hub_that_never_answers_the_request_for_a_port_ends_at_the_limit_of_a_
 #[test]
 fn by_default_the_request_for_a_port_outwaits_the_hub() {
     let options = DeviceOptions::default();
-    // The hub gives the service's node up to 45 s to answer (the hub's own number), after it waited up to 30 s for
-    // the service if `wait_ready` asks for that (§7.4).
-    assert!(options.port_open_timeout > Duration::from_secs(45), "{options:?}");
+    // The hub gives the service's node up to 45 s to answer, after it waited up to 30 s for the service if
+    // `wait_ready` asks for that (§7.4). Both are the hub's own constants.
+    assert!(options.port_open_timeout > PORT_OPEN_WAIT, "{options:?}");
     assert!(
-        options.port_wait_ready_timeout > Duration::from_secs(45 + 30),
+        options.port_wait_ready_timeout > PORT_OPEN_WAIT + PORT_READY_WAIT,
         "{options:?}"
+    );
+    // A few seconds above the hub, not minutes: a hub that never answers is still noticed.
+    assert_eq!(options.port_open_timeout, PORT_OPEN_WAIT + Duration::from_secs(5));
+    assert_eq!(
+        options.port_wait_ready_timeout,
+        PORT_OPEN_WAIT + PORT_READY_WAIT + Duration::from_secs(5)
     );
 }

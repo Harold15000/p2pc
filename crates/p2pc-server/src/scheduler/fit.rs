@@ -44,7 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p2pc_proto::api::{Capacity, Inventory, JobKind, POOL_MINE};
+use p2pc_proto::api::{Capacity, Inventory, JobKind, POOL_MINE, reason_code};
 use p2pc_proto::ids::NodeId;
 use p2pc_proto::protocol::capability;
 use serde::{Deserialize, Serialize};
@@ -208,6 +208,9 @@ pub struct Candidate {
     pub labels: BTreeMap<String, String>,
     /// Online, not draining, and connected now.
     pub available: bool,
+    /// Online and connected, but draining or paused by its owner (H2 §8.4): it takes no new work, and the job waits
+    /// for that rather than for the node to come on ([`why_waiting`]). Never set together with `available`.
+    pub paused: bool,
     /// Whether an `admin` approved the node (H2 §5.5). A `pending_approval` node gets no lease (SI-H2-19).
     pub approved: bool,
     /// The capabilities its agent declared in its last `Hello` (H2 §6.1).
@@ -451,6 +454,102 @@ pub fn why_nowhere(candidates: &[Candidate], req: &Request) -> Option<Misfit> {
         .copied()
 }
 
+/// Why a queued job that no node takes now waits: its `Job.reason_code` (T2-19, [`Wait::code`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// No node could ever take it as it stands: there is none, or none matches its placement, offers enough or has a
+    /// ready sandbox.
+    NoMatchingNode,
+    /// Only nodes that wait for approval could run it (H2 §5.5).
+    PendingApproval,
+    /// Only nodes whose agent lacks a capability it needs could run it (H2 §6.1): the capability.
+    MissingCapability(&'static str),
+    /// Only nodes whose volume share is too small for its volumes could run it (H2 §11.3).
+    NoVolumeSpace,
+    /// A node would take it now, but may not be offered it yet (§8 "Offer cap").
+    OfferCooldown,
+    /// The nodes that could run it are on, and every GPU they offer is held.
+    GpuBusy,
+    /// The nodes that could run it are on, and too busy for it now.
+    NodeBusy,
+    /// The nodes that could run it are on, but draining or paused by their owner.
+    NodePaused,
+    /// It needs a GPU, and no node that could run it is on and connected.
+    NoGpuNodeOnline,
+    /// No node that could run it is on and connected.
+    NoNodeOnline,
+}
+
+impl Wait {
+    /// Its `Job.reason_code` ([`reason_code`]).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Wait::NoMatchingNode => reason_code::NO_MATCHING_NODE,
+            Wait::PendingApproval => reason_code::PENDING_APPROVAL,
+            Wait::MissingCapability(_) => reason_code::MISSING_CAPABILITY,
+            Wait::NoVolumeSpace => reason_code::NO_VOLUME_SPACE,
+            Wait::OfferCooldown => reason_code::OFFER_COOLDOWN,
+            Wait::GpuBusy => reason_code::GPU_BUSY,
+            Wait::NodeBusy => reason_code::NODE_BUSY,
+            Wait::NodePaused => reason_code::NODE_PAUSED,
+            Wait::NoGpuNodeOnline => reason_code::NO_GPU_NODE_ONLINE,
+            Wait::NoNodeOnline => reason_code::NO_NODE_ONLINE,
+        }
+    }
+}
+
+/// Why no node takes `req` now, for a job [`choose`] found no node for (`candidates`: every node of the account, the
+/// cooling ones included; `cooling`: whether a node may not be offered this job right now, §8 "Offer cap").
+///
+/// When no node is eligible, what the owner can act on as [`why_nowhere`] names it, else [`Wait::NoMatchingNode`].
+/// Otherwise the eligible node closest to running the job decides: one that fits but is cooling
+/// ([`Wait::OfferCooldown`]); then a busy one ([`Wait::GpuBusy`] for a GPU job when no busy node has a free GPU, else
+/// [`Wait::NodeBusy`]); then one that is on but draining or paused ([`Wait::NodePaused`]); else every eligible node is
+/// off or not connected ([`Wait::NoGpuNodeOnline`] for a GPU job, else [`Wait::NoNodeOnline`]).
+#[must_use]
+pub fn why_waiting(candidates: &[Candidate], req: &Request, cooling: &dyn Fn(NodeId) -> bool) -> Wait {
+    let verdicts: Vec<(&Candidate, Result<Option<String>, Misfit>)> =
+        candidates.iter().map(|c| (c, fits(c, req))).collect();
+    if verdicts.iter().all(|(_, v)| matches!(v, Err(m) if m.is_static())) {
+        return match why_nowhere(candidates, req) {
+            Some(Misfit::PendingApproval) => Wait::PendingApproval,
+            Some(Misfit::MissingCapability(capability)) => Wait::MissingCapability(capability),
+            Some(Misfit::NoVolumeSpace) => Wait::NoVolumeSpace,
+            _ => Wait::NoMatchingNode,
+        };
+    }
+    if verdicts.iter().any(|(c, v)| v.is_ok() && cooling(c.node_id)) {
+        return Wait::OfferCooldown;
+    }
+    let busy: Vec<&Candidate> = verdicts
+        .iter()
+        .filter(|(_, v)| matches!(v, Err(Misfit::Busy)))
+        .map(|(c, _)| *c)
+        .collect();
+    if !busy.is_empty() {
+        let free_gpus = |c: &Candidate| {
+            offered_gpus(&c.inventory)
+                .iter()
+                .filter(|g| !c.held.gpus.contains(*g))
+                .count()
+        };
+        let gpu_held = req.gpu > 0 && busy.iter().all(|c| free_gpus(c) < req.gpu as usize);
+        return if gpu_held { Wait::GpuBusy } else { Wait::NodeBusy };
+    }
+    if verdicts
+        .iter()
+        .any(|(c, v)| c.paused && matches!(v, Err(Misfit::Unavailable)))
+    {
+        return Wait::NodePaused;
+    }
+    if req.gpu > 0 {
+        Wait::NoGpuNodeOnline
+    } else {
+        Wait::NoNodeOnline
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
@@ -492,6 +591,7 @@ mod tests {
             inventory: inv(cpu, mem, gpus),
             labels: BTreeMap::new(),
             available: true,
+            paused: false,
             approved: true,
             features: Vec::new(),
             held: Held::default(),
@@ -852,6 +952,127 @@ mod tests {
         assert_eq!(why_nowhere(&[h1, offline], &service), None, "it fits");
         // Too small is nothing the reasons explain.
         assert_eq!(why_nowhere(&[node(0.5, 8192, 0)], &req(1.0, 1024, 0)), None);
+    }
+
+    /// T2-19 (`Job.reason_code`, H2 §9.4): why a job that no node takes now waits, as close to running as it gets: a
+    /// node it may not be offered yet, then a busy node, then a paused one, then an offline one; and when no node could
+    /// ever take it, what the owner can act on.
+    #[test]
+    fn why_waiting_names_what_the_job_waits_for() {
+        let gpu_job = req(1.0, 1024, 1);
+        let cpu_job = req(1.0, 1024, 0);
+        let never = |_: NodeId| false;
+        // No node, or none that could ever take it (no GPU, too small).
+        assert_eq!(why_waiting(&[], &gpu_job, &never), Wait::NoMatchingNode);
+        assert_eq!(
+            why_waiting(&[node(8.0, 8192, 0)], &gpu_job, &never),
+            Wait::NoMatchingNode
+        );
+        assert_eq!(
+            why_waiting(&[node(0.5, 8192, 0)], &cpu_job, &never),
+            Wait::NoMatchingNode
+        );
+        // The GPU PC is off (or not connected).
+        let mut off = node(4.0, 8192, 1);
+        off.available = false;
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&off), &gpu_job, &never),
+            Wait::NoGpuNodeOnline
+        );
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&off), &cpu_job, &never),
+            Wait::NoNodeOnline
+        );
+        // Its GPU is held by another lease.
+        let mut gpu_held = node(4.0, 8192, 1);
+        hold(&mut gpu_held, 1.0, 1024, Some("GPU-0"));
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&gpu_held), &gpu_job, &never),
+            Wait::GpuBusy
+        );
+        // The GPU is free, but not enough memory is: busy, not the GPU.
+        let mut mem_held = node(4.0, 8192, 1);
+        hold(&mut mem_held, 1.0, 8000, None);
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&mem_held), &gpu_job, &never),
+            Wait::NodeBusy
+        );
+        assert_eq!(
+            why_waiting(&[gpu_held.clone(), mem_held], &gpu_job, &never),
+            Wait::NodeBusy
+        );
+        let mut cpu_held = node(4.0, 8192, 0);
+        hold(&mut cpu_held, 3.5, 0, None);
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&cpu_held), &cpu_job, &never),
+            Wait::NodeBusy
+        );
+        // A busy node counts before an offline one.
+        assert_eq!(
+            why_waiting(&[off.clone(), gpu_held.clone()], &gpu_job, &never),
+            Wait::GpuBusy
+        );
+        // Online, but paused by its owner or draining: before an offline node, after a busy one.
+        let mut paused = node(4.0, 8192, 1);
+        paused.available = false;
+        paused.paused = true;
+        assert_eq!(
+            why_waiting(&[off.clone(), paused.clone()], &gpu_job, &never),
+            Wait::NodePaused
+        );
+        assert_eq!(
+            why_waiting(&[paused.clone(), gpu_held.clone()], &gpu_job, &never),
+            Wait::GpuBusy
+        );
+        // A node that would take it now, but was offered it a moment ago (§8 "Offer cap"): before everything else.
+        let free = node(4.0, 8192, 1);
+        let cooling = |n: NodeId| n == free.node_id;
+        assert_eq!(
+            why_waiting(&[gpu_held, paused, free.clone()], &gpu_job, &cooling),
+            Wait::OfferCooldown
+        );
+        // What only the owner can change: as `why_nowhere` names it, and only when no node is eligible.
+        let mut pending = node(4.0, 8192, 1);
+        pending.approved = false;
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&pending), &gpu_job, &never),
+            Wait::PendingApproval
+        );
+        assert_eq!(why_waiting(&[pending, off], &gpu_job, &never), Wait::NoGpuNodeOnline);
+        let mut service = cpu_job.clone();
+        service.needs = needs(JobKind::Service, false, false);
+        assert_eq!(
+            why_waiting(&[node(4.0, 8192, 0)], &service, &never),
+            Wait::MissingCapability("service_jobs")
+        );
+        let mut with_volume = cpu_job.clone();
+        with_volume.volumes = vec![volume("models", 20_480)];
+        let mut small_share = node(4.0, 8192, 0);
+        small_share.inventory.volumes_mb = Some(1024);
+        assert_eq!(why_waiting(&[small_share], &with_volume, &never), Wait::NoVolumeSpace);
+    }
+
+    /// The codes on the wire (`Job.reason_code`): each wait has its own, and they are the ones of `p2pc-proto`.
+    #[test]
+    fn every_wait_has_its_own_code() {
+        let all = [
+            Wait::NoMatchingNode,
+            Wait::PendingApproval,
+            Wait::MissingCapability("volumes"),
+            Wait::NoVolumeSpace,
+            Wait::OfferCooldown,
+            Wait::GpuBusy,
+            Wait::NodeBusy,
+            Wait::NodePaused,
+            Wait::NoGpuNodeOnline,
+            Wait::NoNodeOnline,
+        ];
+        let codes: BTreeSet<&str> = all.iter().map(|w| w.code()).collect();
+        assert_eq!(codes.len(), all.len());
+        assert!(codes.iter().all(|c| reason_code::ALL.contains(c)), "{codes:?}");
+        assert_eq!(Wait::GpuBusy.code(), "gpu_busy");
+        assert_eq!(Wait::NoGpuNodeOnline.code(), "no_gpu_node_online");
+        assert_eq!(Wait::PendingApproval.code(), "pending_approval");
     }
 
     /// H2 §7.2 "Waiting for the same node".

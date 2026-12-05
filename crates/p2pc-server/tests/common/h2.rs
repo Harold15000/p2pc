@@ -15,9 +15,10 @@ use std::time::Duration as StdDuration;
 
 use axum::Router;
 use axum::http::{Method, StatusCode};
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use p2pc_proto::api::Scope;
+use p2pc_proto::device::STREAM_REFUSED;
 use p2pc_proto::ids::DeviceId;
 use p2pc_proto::pair::{PAIR_MAX_FRAME_LEN, PairRequest, PairResponse, PairingTicket};
 use p2pc_proto::protocol::{read_frame_with_limit, write_frame};
@@ -432,10 +433,13 @@ impl HttpStream {
         tokio::time::timeout(WAIT, end).await.expect("the stream is still open");
     }
 
-    /// Whether the hub reset this stream instead of serving it: sends a request and reads the outcome.
+    /// Whether the hub refused this stream instead of serving it: sends a request and reads the outcome, a reset with
+    /// [`STREAM_REFUSED`], the code devices read as "busy" (§6.3).
     pub async fn is_refused(&mut self) -> bool {
         let _ = self.send_request("GET", "/v1/whoami", "", "").await;
-        self.response().await.is_err()
+        let mut chunk = [0u8; 4096];
+        let read = tokio::time::timeout(WAIT, self.recv.read(&mut chunk)).await;
+        matches!(read, Ok(Err(ReadError::Reset(code))) if code.into_inner() == u64::from(STREAM_REFUSED))
     }
 
     /// Raw bytes after an upgrade: writes `bytes` and reads exactly as many back (the test route echoes).

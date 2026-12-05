@@ -16,6 +16,8 @@ use crate::api::{
     ApiKeyInfo, CreateApiKey, CreateJoinRequest, CreatePairingTicket, DeviceInfo, LaunchTemplate, PHONE_PROFILE,
     RevealJoinRequest, Scope, UpdateServer,
 };
+use crate::pair::MAX_HUB_NAME_LEN;
+use crate::protocol::hides_text;
 use crate::units::Units;
 
 /// Default `expires_in_s` of a pairing ticket (H2 §5.2): 10 minutes.
@@ -260,20 +262,23 @@ impl RevealJoinRequest {
 }
 
 impl UpdateServer {
-    /// Validates `PATCH /v1/server` (H2 §7.3): `hub_name` is 1-64 printable characters.
+    /// Validates `PATCH /v1/server` (H2 §7.3): `hub_name` is 1-64 printable characters, at most
+    /// [`MAX_HUB_NAME_LEN`] bytes in UTF-8, with no control, invisible or bidirectional character. That is the rule a
+    /// device applies to the name in `Paired` (§5.3) and `Invite` (§5.4), so a name it accepts never makes a pairing
+    /// fail on the device.
     pub fn validate(&self) -> Result<(), ValidationErrors> {
-        let n = self.hub_name.chars().count();
-        if n == 0 || self.hub_name.chars().any(char::is_control) {
+        let name = &self.hub_name;
+        if name.is_empty() || name.chars().any(hides_text) {
             Err(ValidationErrors::single(
                 "hub_name",
                 ErrorCode::InvalidFormat,
-                "must be non-empty, without control characters",
+                "must be non-empty, without control, invisible or bidirectional characters",
             ))
-        } else if n > MAX_HUB_NAME_CHARS {
+        } else if name.chars().count() > MAX_HUB_NAME_CHARS || name.len() > MAX_HUB_NAME_LEN {
             Err(ValidationErrors::single(
                 "hub_name",
                 ErrorCode::TooLarge,
-                "must be at most 64 characters",
+                "must be at most 64 characters and 128 bytes in UTF-8",
             ))
         } else {
             Ok(())
@@ -547,13 +552,21 @@ mod tests {
 
     #[test]
     fn hub_name_and_launch_bodies() {
-        for ok in ["Home", "Family cloud ☀", &"é".repeat(64)] {
+        // 64 two-byte characters, and 32 four-byte ones: exactly the 128 bytes `Paired.hub_name` carries.
+        for ok in ["Home", "Family cloud ☀", &"é".repeat(64), &"\u{1F600}".repeat(32)] {
             assert_eq!(UpdateServer { hub_name: ok.into() }.validate(), Ok(()), "{ok}");
         }
         for (bad, code) in [
             ("", InvalidFormat),
             ("a\u{1b}[2J", InvalidFormat),
             (&"x".repeat(65)[..], TooLarge),
+            // Invisible and bidirectional characters are not printable, and a device refuses them in `Paired`.
+            ("abc\u{202e}cba", InvalidFormat),
+            ("zero\u{200b}width", InvalidFormat),
+            ("\u{feff}Home", InvalidFormat),
+            ("soft\u{00ad}hyphen", InvalidFormat),
+            // 33 characters, but 132 bytes in UTF-8.
+            (&"\u{1F600}".repeat(33)[..], TooLarge),
         ] {
             let errs = UpdateServer { hub_name: bad.into() }.validate().unwrap_err();
             assert!(errs.contains("hub_name", code), "{bad:?}: {errs}");

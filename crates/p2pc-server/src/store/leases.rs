@@ -711,6 +711,8 @@ pub struct QueuedJob {
     pub has_volumes: bool,
     /// Its user-visible `reason` (why it waits), if any.
     pub reason: Option<String>,
+    /// The code of why it waits (`Job.reason_code`, T2-19), if placement wrote one.
+    pub reason_code: Option<String>,
     /// When it last became `queued`: its creation, or its latest requeue (the start of the affinity wait, H2 §7.2).
     pub queued_at: OffsetDateTime,
 }
@@ -744,6 +746,7 @@ struct RawQueued {
     volumes: Option<String>,
     blob_inputs: Option<i64>,
     reason: Option<String>,
+    reason_code: Option<String>,
     queued_at: Option<i64>,
 }
 
@@ -776,7 +779,7 @@ macro_rules! select_queued {
              json_extract(spec_view, '$.placement') AS placement, \
              json_extract(spec_view, '$.timeout_s') AS timeout_s, created_at, kind, \
              json_extract(spec_view, '$.volumes') AS volumes, \
-             json_array_length(spec_view, '$.inputs') AS blob_inputs, reason, \
+             json_array_length(spec_view, '$.inputs') AS blob_inputs, reason, reason_code, \
              (SELECT MAX(e.at) FROM job_events e WHERE e.job_id = jobs.job_id AND e.to_status = 'queued') \
                  AS queued_at \
              FROM jobs WHERE status = 'queued' AND offer_count < ?1 \
@@ -827,6 +830,7 @@ fn decode_queued(raw: RawQueued) -> Result<QueuedJob, StoreError> {
         kind,
         has_volumes,
         reason: raw.reason,
+        reason_code: raw.reason_code,
         queued_at: from_ts(raw.queued_at.unwrap_or(raw.created_at), "job_events.at")?,
         position: QueuePosition {
             created_at: raw.created_at,
@@ -899,13 +903,13 @@ pub async fn bump_epoch(conn: &mut Conn, job_id: JobId, expected: u64) -> Result
 
 /// §8 "Offer cap" (amended 2026-11-05): an eligible node of `account_id` changed (it connected or reconnected, sent
 /// an `InventoryUpdate`, was resumed, or joined). Every queued job of the account gets a fresh offer budget and loses
-/// its cap reason, so a job is never stuck once the node it waited for is ready. (A queued job under the cap may
-/// carry another reason, why it waits, H2 §5.5 and §7.2: placement writes it again at its next pass if it still
+/// its cap reason and code, so a job is never stuck once the node it waited for is ready. (A queued job under the cap
+/// may carry another reason, why it waits, H2 §5.5 and §7.2: placement writes it again at its next pass if it still
 /// holds, [`set_queue_reason`].) One statement: one atomic step. Returns how many jobs were re-armed. Only this
 /// account's jobs change.
 pub async fn rearm_offers(conn: &mut Conn, account_id: AccountId) -> Result<u64, StoreError> {
     Ok(sqlx::query(
-        "UPDATE jobs SET offer_count = 0, reason = NULL \
+        "UPDATE jobs SET offer_count = 0, reason = NULL, reason_code = NULL \
          WHERE account_id = ? AND status = 'queued' AND offer_count > 0",
     )
     .bind(account_id.to_string())
@@ -924,14 +928,21 @@ pub async fn count_failed_offer(conn: &mut Conn, job_id: JobId) -> Result<u32, S
     u32_col(n, "jobs.offer_count")
 }
 
-/// Sets the user-visible `reason` (after the transition, which clears it). A terminal job keeps its own (T06 review:
-/// an offer that expires after a cancel must not write the offer cap's reason onto the cancelled job).
-pub async fn set_reason(conn: &mut Conn, job_id: JobId, reason: Option<&str>) -> Result<(), StoreError> {
+/// Sets the user-visible `reason` and its `reason_code` (after the transition, which clears both). A terminal job
+/// keeps its own (T06 review: an offer that expires after a cancel must not write the offer cap's reason onto the
+/// cancelled job).
+pub async fn set_reason(
+    conn: &mut Conn,
+    job_id: JobId,
+    reason: Option<&str>,
+    code: Option<&str>,
+) -> Result<(), StoreError> {
     sqlx::query(
-        "UPDATE jobs SET reason = ? WHERE job_id = ? \
+        "UPDATE jobs SET reason = ?, reason_code = ? WHERE job_id = ? \
          AND status NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'lost')",
     )
     .bind(reason)
+    .bind(code)
     .bind(job_id.to_string())
     .execute(&mut *conn)
     .await?;
@@ -939,15 +950,24 @@ pub async fn set_reason(conn: &mut Conn, job_id: JobId, reason: Option<&str>) ->
 }
 
 /// Sets why a **queued** job waits (H2 §5.5, §6.1, §7.2: for approval, for a capability, for the node that holds its
-/// volume), or clears it. Only a job that is still queued changes, and only when the text differs, so a tick that
-/// finds nothing new writes nothing. Whether it changed.
-pub async fn set_queue_reason(conn: &mut Conn, job_id: JobId, reason: Option<&str>) -> Result<bool, StoreError> {
-    let n = sqlx::query("UPDATE jobs SET reason = ?1 WHERE job_id = ?2 AND status = 'queued' AND reason IS NOT ?1")
-        .bind(reason)
-        .bind(job_id.to_string())
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+/// volume) and its code (T2-19), or clears them. Only a job that is still queued changes, and only when the text or
+/// the code differs, so a tick that finds nothing new writes nothing. Whether it changed.
+pub async fn set_queue_reason(
+    conn: &mut Conn,
+    job_id: JobId,
+    reason: Option<&str>,
+    code: Option<&str>,
+) -> Result<bool, StoreError> {
+    let n = sqlx::query(
+        "UPDATE jobs SET reason = ?1, reason_code = ?2 \
+         WHERE job_id = ?3 AND status = 'queued' AND (reason IS NOT ?1 OR reason_code IS NOT ?2)",
+    )
+    .bind(reason)
+    .bind(code)
+    .bind(job_id.to_string())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     Ok(n == 1)
 }
 

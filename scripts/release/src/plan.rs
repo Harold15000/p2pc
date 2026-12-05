@@ -76,6 +76,16 @@ fn is_hex_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The first H2 hub: the first version that serves `p2pc/device/1`, which the web app needs (§6.3, §14.3).
+pub const FIRST_H2_HUB: Version = Version::new(0, 2, 0);
+
+/// Whether a web build with this `min_hub_version` would work with an H1 hub (0.1.x), which it cannot talk to. The
+/// floor is compared without its pre-release part: the beta's hubs are pre-releases of 0.2.0 (`0.2.0-beta.N`), which
+/// semver puts below 0.2.0, so a floor of `0.2.0-0` lets them in and still keeps every H1 hub out.
+fn accepts_h1_hub(min_hub_version: &Version) -> bool {
+    Version::new(min_hub_version.major, min_hub_version.minor, min_hub_version.patch) < FIRST_H2_HUB
+}
+
 /// The template bundle (§7.6), as the app and the hub name it.
 pub const TEMPLATES_JSON: &str = "templates.json";
 /// The channel's file that names the current installer (Tauri's updater format).
@@ -181,6 +191,12 @@ pub enum PlanError {
          {hub}"
     )]
     WebNeedsNewerHub { min_hub_version: Version, hub: Version },
+    #[error(
+        "the web build's min_hub_version is {min_hub_version}, which lets in an H1 hub, and an H1 hub has no \
+         p2pc/device/1: an H2 web build needs a hub of at least {FIRST_H2_HUB} or one of its pre-releases (H2 §14.3). \
+         Raise p2pc.minHubVersion in apps/web/package.json"
+    )]
+    WebAcceptsH1Hub { min_hub_version: Version },
     #[error("{0:?} is not a node image as deploy/wsl/build-rootfs.sh names it: p2pc-node-<MAJOR.MINOR.PATCH>.tar.gz")]
     BadImageName(String),
     #[error("the node image pin is not one the app accepts: {0}")]
@@ -238,6 +254,11 @@ fn plan_of(p: Primary) -> Result<Plan, PlanError> {
     let channel = Channel::of(&p.version);
     if channel == Channel::Stable && !p.authenticode {
         return Err(PlanError::StableNeedsAuthenticode(p.version));
+    }
+    if accepts_h1_hub(&p.web_min_hub_version) {
+        return Err(PlanError::WebAcceptsH1Hub {
+            min_hub_version: p.web_min_hub_version,
+        });
     }
     if p.web_min_hub_version > p.version {
         return Err(PlanError::WebNeedsNewerHub {
@@ -441,6 +462,8 @@ pub(crate) mod tests {
     pub(crate) const IMAGE_SHA: &str = "4f1c0e7e9a4b7d1f0c2e3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d";
     /// A release's commit, as `git rev-parse HEAD` prints it.
     pub(crate) const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    /// A web build's `min_hub_version`: the first H2 hub, its pre-releases included (`apps/web/package.json`).
+    pub(crate) const WEB_MIN_HUB: &str = "0.2.0-0";
 
     pub(crate) fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
@@ -504,7 +527,7 @@ pub(crate) mod tests {
     #[test]
     fn the_plan_records_the_commit_and_the_ci_run_it_is_built_from() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         let base = inputs("v0.2.0-beta.1", &pair.pk, &web);
         let plan = make_plan(&base, root.path()).unwrap();
@@ -549,7 +572,7 @@ pub(crate) mod tests {
     #[test]
     fn a_beta_plan_pins_the_image_and_names_the_channels_files() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         let plan = make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap();
 
@@ -582,7 +605,7 @@ pub(crate) mod tests {
             WebPlan {
                 origin: ORIGIN.to_owned(),
                 version: v("0.1.0"),
-                min_hub_version: v("0.1.0"),
+                min_hub_version: v(WEB_MIN_HUB),
                 manifest_sha256: web_manifest::manifest::sha256_hex(&web),
                 tarball: "p2pc-web-0.1.0.tar.gz".to_owned(),
             }
@@ -595,7 +618,7 @@ pub(crate) mod tests {
     #[test]
     fn the_app_env_is_what_the_app_compiles_in_and_each_value_passes_its_checks() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         let upper = "AB".repeat(32);
         let mut input = inputs("v0.2.0-beta.1", &pair.pk, &web);
@@ -654,7 +677,7 @@ pub(crate) mod tests {
     #[test]
     fn a_stable_release_needs_an_authenticode_signed_installer() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0");
         let mut input = inputs("v0.2.0", &pair.pk, &web);
         assert!(matches!(
@@ -671,7 +694,7 @@ pub(crate) mod tests {
     #[test]
     fn the_repositorys_versions_must_be_the_tags() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.1.0");
         assert!(matches!(
             make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()),
@@ -682,7 +705,7 @@ pub(crate) mod tests {
     #[test]
     fn the_image_is_the_version_the_repository_tracks() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         // The release tracks 0.3.1, and the image was built without `--version`, at the image builder's default.
         set_image_version(root.path(), "0.3.1");
@@ -714,7 +737,7 @@ pub(crate) mod tests {
     #[test]
     fn inputs_the_app_would_not_use_are_refused() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         let base = inputs("v0.2.0-beta.1", &pair.pk, &web);
         let refused = |input: PlanInputs<'_>| make_plan(&input, root.path()).unwrap_err();
@@ -778,9 +801,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_web_build_that_accepts_an_h1_hub_is_refused() {
+        let pair = KeyPair::generate_unencrypted_keypair().unwrap();
+        let root = repo("0.2.0-beta.1");
+        // An H1 hub (0.1.x) has no `p2pc/device/1`: a web build whose floor lets one in is not an H2 build (§14.3).
+        for floor in ["0.1.0", "0.1.9", "0.1.99-rc.1", "0.0.1"] {
+            let web = manifest("0.2.0", floor);
+            let err = make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap_err();
+            assert!(
+                matches!(&err, PlanError::WebAcceptsH1Hub { min_hub_version } if *min_hub_version == v(floor)),
+                "{floor}: {err}"
+            );
+            assert!(err.to_string().contains("apps/web/package.json"), "{err}");
+        }
+        // The first H2 hub, its pre-releases included: the beta's hubs are 0.2.0-beta.N.
+        for floor in [WEB_MIN_HUB, "0.2.0-beta.1", "0.2.0-alpha"] {
+            let web = manifest("0.2.0", floor);
+            let plan = make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap();
+            assert_eq!(plan.web.min_hub_version, v(floor));
+        }
+        // The repository's own web build passes: its floor is the first H2 hub.
+        assert_eq!(repository_web_floor(), WEB_MIN_HUB);
+
+        // plan.json changed by hand to an H1 floor is refused too.
+        let web = manifest("0.2.0", WEB_MIN_HUB);
+        let plan = make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap();
+        let text = String::from_utf8(plan.to_json().unwrap()).unwrap();
+        let tampered = text.replace(
+            &format!("\"min_hub_version\": \"{WEB_MIN_HUB}\""),
+            "\"min_hub_version\": \"0.1.0\"",
+        );
+        assert_ne!(tampered, text);
+        assert!(matches!(
+            Plan::from_json(tampered.as_bytes()),
+            Err(PlanError::WebAcceptsH1Hub { .. })
+        ));
+    }
+
+    /// `p2pc.minHubVersion` in the repository's `apps/web/package.json`.
+    fn repository_web_floor() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/package.json");
+        let package: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        package["p2pc"]["minHubVersion"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
     fn a_plan_reads_back_as_it_was_written() {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         let plan = make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap();
         let json = plan.to_json().unwrap();

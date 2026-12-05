@@ -39,7 +39,7 @@ byte for byte; `build/build.test.ts` checks the same of the build without the mo
 | `P2PC_WEB_RELAYS` | The relay origins this copy may connect to, comma-separated (`https://relay.example.com`, `https://*.example.com`). They become the CSP's `connect-src` (§9.5). Unset: n0's public relays, as in the beta. A pairing ticket with other relays is refused with the message of §9.5. |
 | `P2PC_WEB_WITHOUT_WASM=1` | Builds without the WebAssembly module, for checks on a machine without a wasm32 toolchain. That app starts but cannot connect. |
 | `package.json` `version` | The web app's version (`web_version`, §14.3). |
-| `package.json` `p2pc.minHubVersion` | The oldest hub this build works with (`min_hub_version`, §14.3). Below it, the app asks to update the hub and makes no request other than `GET /v1/server`. |
+| `package.json` `p2pc.minHubVersion` | The oldest hub this build works with (`min_hub_version`, §14.3). Below it, the app asks to update the hub and makes no request other than `GET /v1/server`. It is `0.2.0-0`, the first H2 hub with its pre-releases (the beta's hubs are `0.2.0-beta.N`): an H1 hub (0.1.x) has no `p2pc/device/1`, and the release pipeline's `plan` refuses a web build whose floor is below 0.2.0. |
 
 ## What the build writes
 
@@ -47,6 +47,8 @@ byte for byte; `build/build.test.ts` checks the same of the build without the mo
 
 - `index.html`, with the CSP in a `<meta>` right after the charset, and SRI on its script and stylesheet;
 - `pair/index.html`, the same page, which the pairing QR code opens (`https://<origin>/pair#p2pc_pair_…`, §5.2);
+- `invite/index.html`, the same page, which a new PC's QR code opens (`https://<origin>/invite#p2pc_inv_…`, §5.4
+  step 2). `build/pages.ts` lists these pages, and the service worker answers each of their paths with the page;
 - `assets/`: one script (the build fails if there would be more, since SRI would not cover them), one stylesheet,
   and the WebAssembly file, which the app fetches with its SHA-384 as the fetch's integrity;
 - `_headers`: the headers of §9.5 in Cloudflare Pages' format (`build/hosts.ts`, from `build/csp.ts`; `deploy/web/`

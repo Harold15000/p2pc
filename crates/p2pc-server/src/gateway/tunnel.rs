@@ -12,14 +12,13 @@
 use std::sync::Arc;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+// The QUIC stream error code of a stream refused over a cap: the same number as a device stream (H2 §6.3).
+use p2pc_proto::device::STREAM_REFUSED;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
 use super::Inner;
 use super::hub::CLOSE_BY_SERVER;
-
-/// QUIC stream error code for a stream refused over the cap.
-pub const STREAM_REFUSED: u32 = 1;
 
 /// Handles one `p2pc/http/1` connection until it ends.
 pub(super) async fn handle(inner: Arc<Inner>, conn: Connection) {

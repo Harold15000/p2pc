@@ -28,6 +28,7 @@ const FILES = new Map<string, Uint8Array>([
   ["icons/icon-192.png", encode("png")],
   ["index.html", PAGE],
   ["pair/index.html", PAGE],
+  ["invite/index.html", PAGE],
   ["THIRD-PARTY-NOTICES.txt", encode("notices")],
   ["_headers", encode("/*")],
   ["sw.js", encode("old")],
@@ -50,7 +51,16 @@ describe("shellConfig", () => {
     const config = shellConfig("0.3.0", PAGE, FILES, WORKER);
     expect(config.page).toEqual({ url: "/", integrity: integrityOf(PAGE) });
     expect(config.navigations).toEqual(NAVIGATIONS);
-    expect(NAVIGATIONS).toEqual(["/", "/index.html", "/pair", "/pair/", "/pair/index.html"]);
+    expect(NAVIGATIONS).toEqual([
+      "/",
+      "/index.html",
+      "/pair",
+      "/pair/",
+      "/pair/index.html",
+      "/invite",
+      "/invite/",
+      "/invite/index.html",
+    ]);
     expect(config.files).toEqual(
       ["assets/index-1a2b.js", "assets/index-3c4d.css", "icons/icon-192.png", "manifest.webmanifest"].map((path) => ({
         url: `/${path}`,

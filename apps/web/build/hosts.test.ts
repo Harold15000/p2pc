@@ -19,6 +19,7 @@ import {
   parseCloudflareHeaders,
   vercelConfig,
 } from "./hosts";
+import { NAVIGATIONS, PAGE_FILES } from "./pages";
 
 const DEPLOY = fileURLToPath(new URL("../../../deploy/web/", import.meta.url));
 const RELAYS = ["https://relay.example.com"];
@@ -127,6 +128,73 @@ function nestedAddHeaders(directives: Directive[], depth = 0): string[] {
   ]);
 }
 
+/**
+ * The block of the location nginx picks for a path in a server: an exact (`=`) match, else the first regular expression
+ * (`~`) that matches, else the longest prefix. Enough for this sample, which has no `^~` and no `~*`.
+ */
+function nginxLocation(server: Directive[], path: string): Directive[] {
+  const locations = named(server, "location");
+  const exact = locations.find((l) => l.args[0] === "=" && l.args[1] === path);
+  if (exact !== undefined) return exact.block ?? [];
+  const regex = locations.find((l) => l.args[0] === "~" && new RegExp(l.args[1] ?? "(?!)").test(path));
+  if (regex !== undefined) return regex.block ?? [];
+  const prefixes = locations.filter((l) => l.args.length === 1 && path.startsWith(l.args[0] ?? "\0"));
+  const longest = prefixes.sort((a, b) => (b.args[0]?.length ?? 0) - (a.args[0]?.length ?? 0))[0];
+  expect(longest, `no location for ${path}`).toBeDefined();
+  return longest?.block ?? [];
+}
+
+/**
+ * What a location's `try_files $uri $uri/ =404` serves for a path from the files of a build: the file, else the
+ * directory's `index` file, else the status.
+ */
+function nginxTryFiles(server: Directive[], location: Directive[], path: string, build: Set<string>): string | number {
+  const index = only(server, "index").args;
+  const file = path.slice(1);
+  for (const option of only(location, "try_files").args) {
+    if (option === "$uri") {
+      if (build.has(file)) return file;
+    } else if (option === "$uri/") {
+      const dir = file === "" || file.endsWith("/") ? file : `${file}/`;
+      const found = index.map((name) => `${dir}${name}`).find((name) => build.has(name));
+      if (found !== undefined) return found;
+    } else if (option.startsWith("=")) {
+      return Number(option.slice(1));
+    } else {
+      throw new Error(`nginx: try_files ${option} is not modelled`);
+    }
+  }
+  throw new Error("nginx: try_files ends without a status");
+}
+
+/** Whether a Cloudflare Pages rule (`/*`-style splat) or a Vercel source (`/(.*)`-style pattern) matches a path. */
+function hostRuleMatches(rule: string, path: string, host: "cloudflare" | "vercel"): boolean {
+  const pattern =
+    host === "cloudflare"
+      ? rule.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")
+      : rule.replace(/\./g, "\\.").replace(/\\\.\*/g, ".*");
+  return new RegExp(`^${pattern}$`).test(path);
+}
+
+describe("every host, on the pages a link opens", () => {
+  it("sends the headers of §9.5 on /, /pair and /invite, and never the assets' immutable caching", () => {
+    const cloudflare = parseCloudflareHeaders(cloudflareHeaders(RELAYS));
+    const vercel = vercelRules(vercelConfig(RELAYS));
+    for (const path of NAVIGATIONS) {
+      for (const [host, rules] of [
+        ["cloudflare", cloudflare],
+        ["vercel", vercel],
+      ] as const) {
+        const matched = Object.entries(rules).filter(([rule]) => hostRuleMatches(rule, path, host));
+        const headers = Object.assign({}, ...matched.map(([, value]) => value)) as Record<string, string>;
+        expect(headers, `${host} ${path}`).toEqual(specHeaders(CONNECT));
+      }
+    }
+    expect(hostRuleMatches("/assets/*", "/assets/index-1a2b.js", "cloudflare")).toBe(true);
+    expect(hostRuleMatches("/assets/(.*)", "/assets/index-1a2b.js", "vercel")).toBe(true);
+  });
+});
+
 describe("cloudflareHeaders (Cloudflare Pages)", () => {
   it("sets every header of §9.5 on every path, and caches the hashed assets for good", () => {
     expect(parseCloudflareHeaders(cloudflareHeaders(RELAYS))).toEqual({
@@ -195,6 +263,24 @@ describe("nginxConfig (the nginx sample)", () => {
     const manifest = only(server, "location", "=", "/manifest.webmanifest").block ?? [];
     expect(only(only(manifest, "types").block ?? [], "application/manifest+json").args).toEqual(["webmanifest"]);
     expect(only(manifest, "expires").args).toEqual(["-1"]);
+  });
+
+  it("answers every path a link opens with the page, revalidated, and a link without its page with 404", () => {
+    const tls = named(parseNginx(nginxConfig(RELAYS)), "server").find(
+      (server) => named(server.block ?? [], "listen", "443", "ssl").length > 0,
+    );
+    const server = tls?.block ?? [];
+    const build = new Set([...PAGE_FILES, "assets/index-1a2b.js", "manifest.webmanifest"]);
+    for (const path of NAVIGATIONS) {
+      const location = nginxLocation(server, path);
+      expect(only(location, "expires").args, path).toEqual(["-1"]);
+      const served = nginxTryFiles(server, location, path, build);
+      expect(served, path).toMatch(/(^|\/)index\.html$/);
+      expect(PAGE_FILES, path).toContain(served);
+    }
+    expect(nginxTryFiles(server, nginxLocation(server, "/invite"), "/invite", build)).toBe("invite/index.html");
+    const withoutInvite = new Set([...build].filter((file) => file !== "invite/index.html"));
+    expect(nginxTryFiles(server, nginxLocation(server, "/invite"), "/invite", withoutInvite)).toBe(404);
   });
 
   it("refuses a value that nginx would not read as one quoted word", () => {

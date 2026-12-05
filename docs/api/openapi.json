@@ -960,11 +960,16 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Only jobs in this state: `queued`, `assigned`, `running`, `succeeded`, `failed`, `timed_out`, `cancelled` or\n`lost`.",
+            "description": "Only jobs in one of these states: `queued`, `assigned`, `running`, `succeeded`, `failed`, `timed_out`,\n`cancelled` or `lost`. Repeat the parameter for several states (`status=queued&status=running`); one value\nthat is not a state is a `422`.",
             "required": false,
             "schema": {
-              "type": "string"
-            }
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
           },
           {
             "name": "node_id",
@@ -3045,7 +3050,7 @@
         "tags": [
           "server"
         ],
-        "summary": "Names the hub (H2 §7.3): `hub_name` is 1-64 printable characters, shown by the apps and sent to devices in\n`Paired`. `admin` only. Returns what `GET /v1/server` returns now.",
+        "summary": "Names the hub (H2 §7.3): `hub_name` is 1-64 printable characters, at most 128 bytes in UTF-8, shown by the apps and\nsent to devices in `Paired`. `admin` only. Returns what `GET /v1/server` returns now.",
         "operationId": "patch_server",
         "requestBody": {
           "content": {
@@ -3089,7 +3094,7 @@
             }
           },
           "422": {
-            "description": "`hub_name` is not 1-64 printable characters.",
+            "description": "`hub_name` is not 1-64 printable characters, or is over 128 bytes in UTF-8.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4830,6 +4835,13 @@
             ],
             "description": "Why the job is in its current state, when there is something to tell the user, for example why a queued job\nis not being placed (§8 \"Offer cap\"). User-visible; never contains secrets."
           },
+          "reason_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or\n`not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a\nclient shows one it does not know as \"waiting\"."
+          },
           "service": {
             "oneOf": [
               {
@@ -6056,6 +6068,13 @@
                     "null"
                   ],
                   "description": "Why the job is in its current state, when there is something to tell the user, for example why a queued job\nis not being placed (§8 \"Offer cap\"). User-visible; never contains secrets."
+                },
+                "reason_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or\n`not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a\nclient shows one it does not know as \"waiting\"."
                 },
                 "service": {
                   "oneOf": [
@@ -7879,7 +7898,7 @@
         "properties": {
           "hub_name": {
             "type": "string",
-            "description": "The hub's display name: 1-64 printable characters."
+            "description": "The hub's display name: 1-64 printable characters, at most 128 bytes in UTF-8 (what `Paired` carries)."
           }
         },
         "additionalProperties": false

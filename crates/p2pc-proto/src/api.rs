@@ -931,6 +931,13 @@ pub struct Job {
     /// is not being placed (§8 "Offer cap"). User-visible; never contains secrets.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of
+    /// `no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,
+    /// `no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or
+    /// `not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a
+    /// client shows one it does not know as "waiting".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
     /// When a cancel was requested for a job that was already `assigned` or `running` (the scheduler delivers it to
     /// the node, and the job ends `cancelled`). `null` if none was requested, or if the job was queued and
     /// cancelled at once.
@@ -990,6 +997,7 @@ impl Job {
             spec,
             node_id: None,
             reason: None,
+            reason_code: None,
             cancel_requested_at: None,
             exit_code: None,
             error: None,
@@ -1001,6 +1009,53 @@ impl Job {
             service: None,
         }
     }
+}
+
+/// The values of `Job.reason_code` (T2-19): why a `queued` job waits, as the hub's placement tells the cases apart.
+/// Stable snake_case words, at most 64 bytes; a newer hub may add codes, which an older client shows as "waiting".
+pub mod reason_code {
+    /// No node could ever take the job as it stands: there is none, or none matches its placement, offers enough or
+    /// has a ready sandbox.
+    pub const NO_MATCHING_NODE: &str = "no_matching_node";
+    /// Only nodes that wait for approval on the hub PC could run it (H2 §5.5).
+    pub const PENDING_APPROVAL: &str = "pending_approval";
+    /// Only nodes whose agent lacks a capability the job needs could run it (H2 §6.1): the agent needs an update.
+    pub const MISSING_CAPABILITY: &str = "missing_capability";
+    /// Only nodes whose volume share is too small for the job's volumes could run it (H2 §11.3).
+    pub const NO_VOLUME_SPACE: &str = "no_volume_space";
+    /// A requeued service waits for the node that holds its volume (H2 §7.2 "Waiting for the same node").
+    pub const WAITING_FOR_VOLUME_NODE: &str = "waiting_for_volume_node";
+    /// It needs a GPU, and no node that offers one is on and connected.
+    pub const NO_GPU_NODE_ONLINE: &str = "no_gpu_node_online";
+    /// No node that could run it is on and connected.
+    pub const NO_NODE_ONLINE: &str = "no_node_online";
+    /// The nodes that could run it are on, but draining or paused by their owner (H2 §8.4).
+    pub const NODE_PAUSED: &str = "node_paused";
+    /// The nodes that could run it are on, and every GPU they offer is held by other work.
+    pub const GPU_BUSY: &str = "gpu_busy";
+    /// The nodes that could run it are on, and too busy for it now (CPU, memory, disk or a volume in use).
+    pub const NODE_BUSY: &str = "node_busy";
+    /// A node would take it now, but refused or did not answer its offer a moment ago (§8 "Offer cap": a cooldown of
+    /// the pair).
+    pub const OFFER_COOLDOWN: &str = "offer_cooldown";
+    /// Its offers failed up to the cap (§8 "Offer cap"); `reason` says why. It is offered again when a node changes.
+    pub const NOT_ACCEPTED: &str = "not_accepted";
+
+    /// Every code.
+    pub const ALL: [&str; 12] = [
+        NO_MATCHING_NODE,
+        PENDING_APPROVAL,
+        MISSING_CAPABILITY,
+        NO_VOLUME_SPACE,
+        WAITING_FOR_VOLUME_NODE,
+        NO_GPU_NODE_ONLINE,
+        NO_NODE_ONLINE,
+        NODE_PAUSED,
+        GPU_BUSY,
+        NODE_BUSY,
+        OFFER_COOLDOWN,
+        NOT_ACCEPTED,
+    ];
 }
 
 /// `Job.reason` of a service stopped by a principal (H2 §7.2); the job ends `cancelled`.
@@ -2300,7 +2355,7 @@ impl ServerInfo {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateServer {
-    /// The hub's display name: 1-64 printable characters.
+    /// The hub's display name: 1-64 printable characters, at most 128 bytes in UTF-8 (what `Paired` carries).
     pub hub_name: String,
 }
 
@@ -3667,6 +3722,7 @@ mod tests {
             spec: view.clone(),
             node_id: None,
             reason: None,
+            reason_code: None,
             cancel_requested_at: None,
             exit_code: None,
             error: None,
@@ -3839,6 +3895,7 @@ mod tests {
             spec: view,
             node_id: None,
             reason: None,
+            reason_code: None,
             cancel_requested_at: None,
             exit_code: None,
             error: None,
@@ -3876,6 +3933,7 @@ mod tests {
             spec,
             node_id: None,
             reason: Some("no node has a free GPU".to_string()),
+            reason_code: None,
             cancel_requested_at: Some(time::macros::datetime!(2026-11-05 10:00:01 UTC)),
             exit_code: None,
             error: None,
@@ -3895,6 +3953,42 @@ mod tests {
         obj.remove("cancel_requested_at");
         let old: Job = serde_json::from_value(v).unwrap();
         assert_eq!((old.reason, old.cancel_requested_at), (None, None));
+    }
+
+    /// T2-19: `reason_code` is additive and optional on `Job`: left out while unset, and a job without it (an older
+    /// server) parses. The codes are stable snake_case words, each once.
+    #[test]
+    fn job_reason_code_is_additive_and_its_codes_are_stable_words() {
+        let spec = JobSpecView::from_stored(&serde_json::from_value::<JobSpec>(spec_json()).unwrap()).unwrap();
+        let mut job = Job::new(
+            JobId::generate(),
+            ProjectId::generate(),
+            JobStatus::Queued,
+            0,
+            spec,
+            Units::ZERO,
+            time::macros::datetime!(2026-11-05 10:00:00 UTC),
+        );
+        assert_eq!(job.reason_code, None);
+        let v = serde_json::to_value(&job).unwrap();
+        assert!(v.get("reason_code").is_none(), "{v}");
+        assert_eq!(serde_json::from_value::<Job>(v).unwrap(), job);
+        job.reason_code = Some(reason_code::GPU_BUSY.to_string());
+        let v = serde_json::to_value(&job).unwrap();
+        assert_eq!(v["reason_code"], "gpu_busy");
+        assert_eq!(v["reason"], serde_json::Value::Null, "the free text stays what it was");
+        assert_eq!(serde_json::from_value::<Job>(v).unwrap(), job);
+
+        assert_eq!(reason_code::NO_GPU_NODE_ONLINE, "no_gpu_node_online");
+        assert_eq!(reason_code::PENDING_APPROVAL, "pending_approval");
+        let unique: std::collections::BTreeSet<&str> = reason_code::ALL.into_iter().collect();
+        assert_eq!(unique.len(), reason_code::ALL.len());
+        for code in reason_code::ALL {
+            assert!(
+                (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{code}"
+            );
+        }
     }
 
     /// Spec §7 `GET /healthz`: liveness only, `{"status":"ok"}`.

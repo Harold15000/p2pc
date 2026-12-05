@@ -429,6 +429,27 @@ def test_list_defaults_and_status_enum(client: Client, server: FakeServer) -> No
     assert server.query() == {"limit": "50", "status": "queued"}
 
 
+def test_list_takes_several_states(client: Client, server: FakeServer) -> None:
+    # T2-19: several states are a repeated `status`; every page keeps them.
+    def handler(req: httpx.Request) -> httpx.Response:
+        cursor = req.url.params.get("cursor")
+        return json_response(_page(["a"], "c2") if cursor is None else _page(["b"], None))
+
+    server.on("GET", "/v1/jobs", handler)
+    jobs = list(client.jobs.list(status=[JobStatus.QUEUED, "running"], node_id="node_a"))
+    assert [j.id for j in jobs] == ["a", "b"]
+    for req in server.requests:
+        assert req.url.params.get_list("status") == ["queued", "running"]
+        assert req.url.params["node_id"] == "node_a"
+    # One state in a list is one `status`, as before.
+    server.on("GET", "/v1/jobs", _page([], None))
+    assert list(client.jobs.list(status=("succeeded",))) == []
+    assert server.requests[-1].url.params.get_list("status") == ["succeeded"]
+    # No state at all is a mistake, not "every state".
+    with pytest.raises(ValueError, match="status"):
+        list(client.jobs.list(status=[]))
+
+
 def test_list_validates_limit_and_detects_cursor_loops(client: Client, server: FakeServer) -> None:
     for bad in (0, 101):
         with pytest.raises(ValueError, match="limit"):

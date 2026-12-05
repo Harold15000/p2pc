@@ -128,7 +128,7 @@ class Client:
         method: str,
         path: str,
         *,
-        params: Mapping[str, str] | None = None,
+        params: c.QueryParams | None = None,
         json: Any = None,
         content: Any = None,
         extra_headers: Mapping[str, str] | None = None,
@@ -178,7 +178,7 @@ class Client:
                 raise c.FollowIdleTimeout from None
             raise self._connection_error(exc) from None
 
-    def _pages(self, path: str, model: type[M], params: Mapping[str, str]) -> Iterator[Page[M]]:
+    def _pages(self, path: str, model: type[M], params: c.QueryParams) -> Iterator[Page[M]]:
         query = dict(params)
         seen: set[str] = set()
         while True:
@@ -349,11 +349,14 @@ class JobsResource:
 
     def list(
         self,
-        status: JobStatus | str | None = None,
+        status: JobStatus | str | Sequence[JobStatus | str] | None = None,
         node_id: str | None = None,
         limit: int = 50,
     ) -> Iterator[Job]:
-        """Iterate jobs, fetching cursor pages lazily. ``limit`` is the page size (≤ 100)."""
+        """Iterate jobs, fetching cursor pages lazily. ``limit`` is the page size (≤ 100).
+
+        ``status`` is one state, or several as a list (the jobs in any of them); ``None`` lists
+        every state. An empty list is a ``ValueError``."""
         params = c.jobs_list_params(status, node_id, limit)
         return (
             job._bind(self._c)
