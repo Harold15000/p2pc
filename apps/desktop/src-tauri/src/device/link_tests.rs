@@ -78,6 +78,7 @@ impl FakeHub {
                     addrs: loopback(),
                     port: 0,
                     alpns: vec![PROTOCOL_ALPN_DEVICE.to_vec()],
+                    limits: None,
                 },
             ))
             .expect("bind the hub on loopback");
