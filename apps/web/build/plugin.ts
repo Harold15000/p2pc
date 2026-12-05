@@ -7,7 +7,9 @@
 // - `pair/index.html`, the same page, for the pairing link `https://<origin>/pair#…` (§5.2);
 // - `_headers` with the headers of §9.5 (Cloudflare Pages' file, as deploy/web/ has it: hosts.ts), the web app
 //   manifest and its icons;
-// - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts).
+// - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts);
+// - sw.js, the service worker of §9.6 item 5 with the shell of this build (service-worker.ts), in the browser's build
+//   only.
 
 import type { Plugin } from "vite";
 
@@ -16,6 +18,7 @@ import { HtmlError, addIntegrity, withCspMeta } from "./html.ts";
 import { iconPng } from "./icons.ts";
 import { APPLE_TOUCH_ICON, ICONS, webManifest } from "./manifest.ts";
 import { NoticeError } from "./notices.ts";
+import { ServiceWorkerError, serviceWorkerFile } from "./service-worker.ts";
 import { WASM_MODULE_ID, wasmAssetModule } from "./wasm-asset.ts";
 
 export interface P2pcBuildOptions {
@@ -25,6 +28,8 @@ export interface P2pcBuildOptions {
   wasm: { path: string; bytes: Uint8Array } | null;
   /** The text of THIRD-PARTY-NOTICES.txt, made when the build writes its files. */
   notices: () => string;
+  /** The service worker's web version (package.json `version`), or `null` in a build without a service worker. */
+  serviceWorker: { webVersion: string } | null;
 }
 
 /** The files the build adds besides the bundle and the headers, by their path in the output. */
@@ -116,7 +121,20 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
             throw error;
           }
           this.emitFile({ type: "asset", fileName: "_headers", source: headers });
-          for (const [fileName, source] of staticFiles()) this.emitFile({ type: "asset", fileName, source });
+          for (const [fileName, source] of staticFiles()) {
+            this.emitFile({ type: "asset", fileName, source });
+            files.set(fileName, typeof source === "string" ? encoder.encode(source) : source);
+          }
+          if (options.serviceWorker !== null) {
+            let script: string;
+            try {
+              script = serviceWorkerFile(options.serviceWorker.webVersion, encoder.encode(html), files);
+            } catch (error) {
+              if (error instanceof ServiceWorkerError) this.error(error.message);
+              throw error;
+            }
+            this.emitFile({ type: "asset", fileName: "sw.js", source: script });
+          }
           let notices: string;
           try {
             notices = options.notices();

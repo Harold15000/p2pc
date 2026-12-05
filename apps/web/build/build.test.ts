@@ -2,8 +2,8 @@
 //
 // Builds the web app (without the WebAssembly module) and checks what a static host would serve (H2 §9.5): the CSP
 // <meta> before anything it governs, SRI on every script and stylesheet, one script bundle, /pair served by the same
-// page, the headers file, and the web app manifest with its icons. Then builds it again, to check that the same
-// sources give the same bytes (T2-34).
+// page, the headers file, the web app manifest with its icons, and the service worker (§9.6 item 5). Then builds it
+// again, to check that the same sources give the same bytes (T2-34), and builds the desktop app's pages.
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,9 +13,11 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { CACHE_PREFIX, type ShellConfig } from "../src/sw/worker";
 import { contentSecurityPolicy, securityHeaders } from "./csp";
 import { ASSET_CACHE_CONTROL, cloudflareHeaders, parseCloudflareHeaders } from "./hosts";
 import { integrityOf } from "./html";
+import { isShellFile } from "./service-worker";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RELAYS = ["https://relay.example.com"];
@@ -143,6 +145,18 @@ describe("the built web app (H2 §9.5)", () => {
     expect(pngSize(read(touch))).toEqual({ width: 180, height: 180 });
   });
 
+  it("ships the service worker with the shell of this build: the page, assets/, the manifest and its icons (§9.6)", () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
+    const start = /^exports\.startServiceWorker\(self, (.*)\);$/m.exec(text("sw.js"));
+    const config = JSON.parse(start?.[1] ?? "null") as ShellConfig;
+    expect(config.cache.startsWith(`${CACHE_PREFIX}${pkg.version}-`)).toBe(true);
+    expect(config.page).toEqual({ url: "/", integrity: integrityOf(read("index.html")) });
+    const shell = files(out).filter(isShellFile).sort();
+    expect(shell).toContain("manifest.webmanifest");
+    expect(shell.filter((path) => path.startsWith("assets/")).length).toBeGreaterThanOrEqual(2);
+    expect(config.files).toEqual(shell.map((path) => ({ url: `/${path}`, integrity: integrityOf(read(path)) })));
+  });
+
   it("ships the notices of the npm packages it bundles, each with its SPDX license and license text", () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { dependencies: Record<string, string> };
     const notices = text("THIRD-PARTY-NOTICES.txt");
@@ -165,5 +179,13 @@ describe("a reproducible build (T2-34)", () => {
       expect(bytes.equals(read(name, again)), name).toBe(true);
       for (const path of [repository, out, again]) expect(bytes.includes(path), `${name} names ${path}`).toBe(false);
     }
+  }, 120_000);
+});
+
+describe("the desktop app's build", () => {
+  it("has no service worker, which is the browser's (§9.6 item 5)", async () => {
+    const desktop = await buildApp("desktop");
+    expect(files(desktop)).toContain("index.html");
+    expect(files(desktop)).not.toContain("sw.js");
   }, 120_000);
 });
