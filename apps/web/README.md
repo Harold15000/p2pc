@@ -39,7 +39,7 @@ byte for byte; `build/build.test.ts` checks the same of the build without the mo
 | `P2PC_WEB_RELAYS` | The relay origins this copy may connect to, comma-separated (`https://relay.example.com`, `https://*.example.com`). They become the CSP's `connect-src` (§9.5). Unset: n0's public relays, as in the beta. A pairing ticket with other relays is refused with the message of §9.5. |
 | `P2PC_WEB_WITHOUT_WASM=1` | Builds without the WebAssembly module, for checks on a machine without a wasm32 toolchain. That app starts but cannot connect. |
 | `package.json` `version` | The web app's version (`web_version`, §14.3). |
-| `package.json` `p2pc.minHubVersion` | The oldest hub this build works with (`min_hub_version`, §14.3). Below it, the app asks to update the hub and makes no request other than `GET /v1/server`. |
+| `package.json` `p2pc.minHubVersion` | The oldest hub this build works with (`min_hub_version`, §14.3). Below it, the app asks to update the hub and makes no request other than `GET /v1/server`. It is `0.2.0-0`, the first H2 hub with its pre-releases (the beta's hubs are `0.2.0-beta.N`): an H1 hub (0.1.x) has no `p2pc/device/1`, and the release pipeline's `plan` refuses a web build whose floor is below 0.2.0. |
 
 ## What the build writes
 
