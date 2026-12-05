@@ -2,10 +2,13 @@
 //
 // The browser's DeviceTransport: p2pc-device compiled to WebAssembly (crates/p2pc-device-wasm). The binding passes
 // bytes as Uint8Array, and everything else as JSON text: the hub's answers in snake case, and failures as
-// `{"code": "...", "field"?, "status"?, "api_code"?}`. This module turns both into the transport's types, and checks
-// every value it reads, since a module from another build could answer anything.
+// `{"code": "...", "field"?, "status"?, "api_code"?}`, or for a phone-assisted join as
+// `{"code": "...", "field"?, "state"?, "reason"?, "hub"?: <a failure>}`. This module turns both into the transport's
+// types, and checks every value it reads, since a module from another build could answer anything.
 
 import {
+  type AssistedJoin,
+  type BodyUpload,
   type ConnectionStatus,
   type DeviceConnection,
   DeviceError,
@@ -14,12 +17,17 @@ import {
   type HttpRequest,
   type HttpResponse,
   type HubAddress,
+  type InviteRefusal,
+  JoinError,
+  type JoinFailure,
+  type JoinRequestState,
   PairError,
   type PairFailure,
   type PairRequest,
   type Paired,
   type PortStream,
   type ServerInfo,
+  type UploadRequest,
 } from "./types";
 
 /** The exports of crates/p2pc-device-wasm, as wasm-bindgen makes them (`--target web`). */
@@ -42,6 +50,34 @@ export interface WasmConnection {
   relay(): string | undefined;
   status(): string;
   statusChanged(current: string): Promise<string>;
+  close(): void;
+  /** Starts a phone-assisted join with the invite `p2pc_inv_…` (§5.4 step 3). */
+  join(invite: string): Promise<WasmJoin>;
+  /**
+   * Starts an upload (§7.5): a `POST` whose body of `length` bytes, a decimal number, is then written in pieces.
+   * `headers`: names and values in turn. It throws for a request that cannot be made.
+   */
+  upload(path: string, headers: string[], length: string): WasmUpload;
+}
+
+/** The binding's `Upload`: its request is on its way, and takes its body piece by piece. */
+export interface WasmUpload {
+  /** `true` once there is room for another piece; `false` when the request takes no more of the body. */
+  write(piece: Uint8Array): Promise<boolean>;
+  /** The hub's answer: the same promise at every call. */
+  answer(): Promise<WasmResponse>;
+  abort(): void;
+}
+
+/** The binding's `Join`: a phone-assisted join, from its join request on. */
+export interface WasmJoin {
+  id(): string;
+  /** The six words of the hub phrase. */
+  hubPhrase(): string[];
+  reveal(): Promise<void>;
+  approved(): Promise<void>;
+  deliver(): Promise<void>;
+  withdraw(): Promise<void>;
   close(): void;
 }
 
@@ -170,6 +206,32 @@ const DEVICE_FAILURES: ReadonlySet<string> = new Set<DeviceFailure>([
 
 const STATUSES: ReadonlySet<string> = new Set<ConnectionStatus>(["disconnected", "connected", "not_paired", "closed"]);
 
+const JOIN_FAILURES: ReadonlySet<string> = new Set<JoinFailure>([
+  "invalid_input",
+  "request",
+  "refused",
+  "unreachable",
+  "protocol",
+  "closed",
+]);
+
+const JOIN_STATES: ReadonlySet<string> = new Set<JoinRequestState>([
+  "awaiting_reveal",
+  "pending",
+  "approved",
+  "rejected",
+  "expired",
+  "delivered",
+]);
+
+const INVITE_REFUSALS: ReadonlySet<string> = new Set<InviteRefusal>([
+  "invalid_code",
+  "expired",
+  "already_open",
+  "hub_mismatch",
+  "unknown",
+]);
+
 /** The binding's failure, or `null` when `reason` is not one (a broken module, a bug). */
 function failureOf(reason: unknown): Record<string, unknown> | null {
   try {
@@ -190,15 +252,66 @@ function pairErrorOf(reason: unknown): PairError {
   return new PairError(code as PairFailure, code === "invalid_input" ? field : undefined);
 }
 
-function deviceErrorOf(reason: unknown): DeviceError {
-  if (reason instanceof Malformed) return new DeviceError("protocol");
-  const failure = failureOf(reason);
+/** The DeviceError of a failure the binding sent; one that is not the binding's is `other`. */
+function deviceErrorFrom(failure: Record<string, unknown> | null): DeviceError {
   const code = failure?.code;
   if (typeof code !== "string" || !DEVICE_FAILURES.has(code)) return new DeviceError("other");
   if (code !== "api") return new DeviceError(code as DeviceFailure);
   const status = typeof failure?.status === "number" ? failure.status : undefined;
   const apiCode = typeof failure?.api_code === "string" ? failure.api_code : undefined;
   return new DeviceError("api", status, apiCode);
+}
+
+function deviceErrorOf(reason: unknown): DeviceError {
+  if (reason instanceof Malformed) return new DeviceError("protocol");
+  return deviceErrorFrom(failureOf(reason));
+}
+
+/**
+ * Why a step of a join failed. A call of the hub that failed (`hub`) is the DeviceError that a request would give,
+ * and so is anything that is not the binding's failure; the rest is a JoinError.
+ */
+function joinErrorOf(reason: unknown): JoinError | DeviceError {
+  if (reason instanceof Malformed) return new DeviceError("protocol");
+  const failure = failureOf(reason);
+  const code = failure?.code;
+  if (code === "hub") {
+    const hub = failure?.hub;
+    return deviceErrorFrom(typeof hub === "object" && hub !== null ? (hub as Record<string, unknown>) : null);
+  }
+  if (typeof code !== "string" || !JOIN_FAILURES.has(code)) return new DeviceError("other");
+  switch (code as JoinFailure) {
+    case "invalid_input":
+      return new JoinError("invalid_input", { field: typeof failure?.field === "string" ? failure.field : undefined });
+    case "request": {
+      const state = failure?.state;
+      if (typeof state !== "string" || !JOIN_STATES.has(state)) return new DeviceError("other");
+      return new JoinError("request", { state: state as JoinRequestState });
+    }
+    case "refused": {
+      const reason = failure?.reason;
+      const known = typeof reason === "string" && INVITE_REFUSALS.has(reason);
+      return new JoinError("refused", { reason: known ? (reason as InviteRefusal) : "unknown" });
+    }
+    default:
+      return new JoinError(code as JoinFailure);
+  }
+}
+
+/** Runs a step of a join, turning whatever it throws into a JoinError or a DeviceError. */
+async function joining<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw error instanceof JoinError || error instanceof DeviceError ? error : joinErrorOf(error);
+  }
+}
+
+/** A check phrase as the binding gives it (§5.4 step 7): six words of the fixed list, which is lowercase letters. */
+function phraseOf(value: unknown): string[] {
+  const words = strings(value);
+  if (words.length !== 6 || !words.every((word) => /^[a-z]{1,16}$/.test(word))) throw new Malformed();
+  return words;
 }
 
 /** Runs `call`, turning whatever it throws into a DeviceError. */
@@ -246,6 +359,30 @@ class WasmHttpResponse implements HttpResponse {
   }
 }
 
+class WasmBodyUpload implements BodyUpload {
+  readonly #inner: WasmUpload;
+  readonly #answer: Promise<HttpResponse>;
+
+  constructor(inner: WasmUpload) {
+    this.#inner = inner;
+    this.#answer = device(async () => new WasmHttpResponse(await inner.answer()));
+    // Whoever gives an upload up may never ask for its answer: its failure is then nobody's to handle.
+    this.#answer.catch(() => {});
+  }
+
+  write(bytes: Uint8Array): Promise<boolean> {
+    return device(async () => (await this.#inner.write(bytes)) === true);
+  }
+
+  response(): Promise<HttpResponse> {
+    return this.#answer;
+  }
+
+  abort(): void {
+    this.#inner.abort();
+  }
+}
+
 class WasmPortStream implements PortStream {
   readonly #inner: WasmPort;
 
@@ -263,6 +400,45 @@ class WasmPortStream implements PortStream {
 
   shutdown(): Promise<void> {
     return device(() => this.#inner.shutdown());
+  }
+
+  close(): void {
+    this.#inner.close();
+  }
+}
+
+class WasmAssistedJoin implements AssistedJoin {
+  readonly id: string;
+  readonly hubPhrase: readonly string[];
+  readonly #inner: WasmJoin;
+
+  constructor(inner: WasmJoin) {
+    this.#inner = inner;
+    this.id = string(inner.id());
+    this.hubPhrase = phraseOf(inner.hubPhrase());
+  }
+
+  /** Runs one step. Whatever the binding resolves with stays here: a step gives nothing. */
+  #step(step: () => Promise<unknown>): Promise<void> {
+    return joining(async () => {
+      await step();
+    });
+  }
+
+  reveal(): Promise<void> {
+    return this.#step(() => this.#inner.reveal());
+  }
+
+  approved(): Promise<void> {
+    return this.#step(() => this.#inner.approved());
+  }
+
+  deliver(): Promise<void> {
+    return this.#step(() => this.#inner.deliver());
+  }
+
+  withdraw(): Promise<void> {
+    return this.#step(() => this.#inner.withdraw());
   }
 
   close(): void {
@@ -315,6 +491,20 @@ class WasmDeviceConnection implements DeviceConnection {
 
   async close(): Promise<void> {
     this.#inner.close();
+  }
+
+  join(invite: string): Promise<AssistedJoin> {
+    return joining(async () => new WasmAssistedJoin(await this.#inner.join(invite)));
+  }
+
+  upload(request: UploadRequest): Promise<BodyUpload> {
+    return device(async () => {
+      if (!Number.isSafeInteger(request.length) || request.length < 0) throw new DeviceError("invalid_request");
+      // Connected first: a hub out of reach fails this call, not the answer of an upload that never started.
+      await this.#inner.connect();
+      const headers = (request.headers ?? []).flat();
+      return new WasmBodyUpload(this.#inner.upload(request.path, headers, String(request.length)));
+    });
   }
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Ending what waits on a service port once the web app closes it.
+//! Ending what waits on a service port, or on a step of a join, once the web app closes it.
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
@@ -8,8 +8,8 @@ use std::task::Poll;
 
 use tokio::sync::watch;
 
-/// Runs `op` until it finishes (`Some`) or `closed` turns true (`None`). A port that is already closed runs nothing,
-/// and so does one whose sender is gone.
+/// Runs `op` until it finishes (`Some`) or `closed` turns true (`None`). A port or a join that is already closed runs
+/// nothing, and so does one whose sender is gone.
 pub(crate) async fn unless_closed<T>(closed: &watch::Receiver<bool>, op: impl Future<Output = T>) -> Option<T> {
     let mut closed = closed.clone();
     let mut ended = pin!(async move {

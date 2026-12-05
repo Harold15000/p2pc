@@ -7,6 +7,8 @@
 
 import { base32Encode } from "../pairing/base32";
 import {
+  type AssistedJoin,
+  type BodyUpload,
   type ConnectionStatus,
   type DeviceConnection,
   DeviceError,
@@ -20,6 +22,7 @@ import {
   type Paired,
   type PortStream,
   type ServerInfo,
+  type UploadRequest,
 } from "../transport/types";
 
 export const FAKE_HUB_ID = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
@@ -84,6 +87,8 @@ export class FakeHub implements DeviceTransport {
   revokeProblem: { status: number; code: string } | null = null;
   /** Runs inside `pair`, before the hub answers: to look at the device's state while it dials. */
   duringPair: (() => Promise<void>) | null = null;
+  /** Runs inside an upload's `write`, once the hub took the piece, with the bytes it has: to look at it meanwhile. */
+  duringUpload: ((received: number, request: UploadRequest) => Promise<void>) | null = null;
   /** Every `Pair` received, with a copy of the key. */
   readonly pairs: PairRequest[] = [];
   /** Every request received on a device connection, `GET /v1/server` of each new connection included. */
@@ -157,6 +162,23 @@ export class FakeHub implements DeviceTransport {
     return problem(404, "not_found");
   }
 
+  /**
+   * Starts a phone-assisted join for a live device (§5.4). This hub knows no new PC: a test that has one overrides
+   * this (src/invite/testing.ts).
+   */
+  async join(_device: string, _invite: string): Promise<AssistedJoin> {
+    throw new DeviceError("other");
+  }
+
+  /**
+   * The hub's answer to an upload before it reads the body (§7.5 "Checks before reading the body"), or `null` to
+   * read it. This hub reads every body, and then serves it as one `POST`: a test with blobs overrides this
+   * (src/upload/testing.ts).
+   */
+  uploadRefusal(_device: string, _request: UploadRequest): HttpResponse | null {
+    return null;
+  }
+
   /** `GET /v1/server` as the hub sends it (snake case). */
   serverInfoJson(): unknown {
     return {
@@ -167,6 +189,91 @@ export class FakeHub implements DeviceTransport {
       min_web_version: this.minWebVersion,
       hub_name: this.name,
     };
+  }
+}
+
+/** An upload to the fake hub: its pieces are kept until the body is whole, and then served as one `POST`. */
+class FakeUpload implements BodyUpload {
+  readonly #hub: FakeHub;
+  readonly #device: string;
+  readonly #request: UploadRequest;
+  readonly #pieces: Uint8Array[] = [];
+  #received = 0;
+  /** The request takes no more of the body. */
+  #over = false;
+  #resolve: (response: HttpResponse) => void = () => {};
+  #reject: (error: unknown) => void = () => {};
+  readonly #answer: Promise<HttpResponse>;
+
+  constructor(hub: FakeHub, device: string, request: UploadRequest) {
+    this.#hub = hub;
+    this.#device = device;
+    this.#request = request;
+    this.#answer = new Promise((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    // As in the transport: whoever gives an upload up may never ask for its answer.
+    this.#answer.catch(() => {});
+    const refusal = hub.uploadRefusal(device, request);
+    if (refusal !== null) this.#answered(() => refusal);
+    else if (request.length === 0) this.#answered(() => this.#serve());
+  }
+
+  #answered(answer: () => HttpResponse): void {
+    this.#over = true;
+    try {
+      this.#resolve(answer());
+    } catch (error) {
+      this.#reject(error);
+    }
+  }
+
+  #failed(error: DeviceError): void {
+    this.#over = true;
+    this.#reject(error);
+  }
+
+  #serve(): HttpResponse {
+    const body = new Uint8Array(this.#received);
+    let at = 0;
+    for (const piece of this.#pieces) {
+      body.set(piece, at);
+      at += piece.length;
+    }
+    return this.#hub.serve(this.#device, {
+      method: "POST",
+      path: this.#request.path,
+      headers: [...(this.#request.headers ?? []), ["content-length", String(this.#request.length)]],
+      body,
+    });
+  }
+
+  async write(bytes: Uint8Array): Promise<boolean> {
+    if (this.#over) return false;
+    if (!this.#hub.reachable) {
+      // The connection broke under the upload.
+      this.#failed(new DeviceError("unreachable"));
+      return false;
+    }
+    this.#pieces.push(bytes.slice());
+    this.#received += bytes.length;
+    if (this.#received > this.#request.length) {
+      this.#failed(new DeviceError("request_body"));
+      return false;
+    }
+    await this.#hub.duringUpload?.(this.#received, this.#request);
+    if (this.#over) return false;
+    if (this.#received === this.#request.length) this.#answered(() => this.#serve());
+    return true;
+  }
+
+  response(): Promise<HttpResponse> {
+    return this.#answer;
+  }
+
+  abort(): void {
+    if (!this.#over) this.#failed(new DeviceError("request_body"));
   }
 }
 
@@ -246,5 +353,15 @@ class FakeConnection implements DeviceConnection {
   async close(): Promise<void> {
     this.#info = null;
     this.#set("closed");
+  }
+
+  async join(invite: string): Promise<AssistedJoin> {
+    await this.connect();
+    return this.#hub.join(this.#device, invite);
+  }
+
+  async upload(request: UploadRequest): Promise<BodyUpload> {
+    await this.connect();
+    return new FakeUpload(this.#hub, this.#device, request);
   }
 }
