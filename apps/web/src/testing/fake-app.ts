@@ -179,6 +179,9 @@ export class FakeApp {
         return { outcome: "done", lines: ["Removed."], kept_backups: [], log: "C:\\P2PC\\uninstall.log" };
       case "uninstall_finish":
         return null;
+      case "start_uninstaller":
+        // The app quits once its uninstaller started.
+        return null;
       default:
         if (command.startsWith("setup_")) return this.setup;
         if (command.startsWith("join_")) return this.join;

@@ -39,6 +39,10 @@ export const ATTENTION: Record<AttentionCode, string> = {
   node_removed: "This PC was removed from your cloud.",
 };
 
+/** §8.8 `hub_gone`'s "Remove" when the app's uninstaller did not start: how to remove P2PC without it. */
+export const REMOVE_FAILED =
+  "P2PC's uninstaller did not start. To remove P2PC, open Settings > Apps > Installed apps and uninstall P2PC.";
+
 export const CLOUD_READY = "Your cloud is ready.";
 
 export const STARTING = "Starting P2PC...";

@@ -80,6 +80,11 @@ export class NativeApp {
     return this.#call("join_again");
   }
 
+  /** "Remove" on a joined PC whose cloud is gone (§8.8 `hub_gone`): the app starts its uninstaller, then quits. */
+  startUninstaller(): Promise<void> {
+    return this.#call("start_uninstaller");
+  }
+
   settings(): Promise<Settings> {
     return this.#call("settings");
   }
