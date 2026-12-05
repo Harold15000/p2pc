@@ -559,10 +559,21 @@ def format_time(value: datetime | str | None) -> str | None:
     return value.isoformat()
 
 
-def jobs_list_params(status: Any, node_id: str | None, limit: int) -> dict[str, str]:
-    params = {"limit": str(check_limit(limit))}
-    if status is not None:
+QueryParams = Mapping[str, str | Sequence[str]]
+"""Query parameters; a sequence value is a repeated parameter (``status=a&status=b``)."""
+
+
+def jobs_list_params(status: Any, node_id: str | None, limit: int) -> dict[str, str | list[str]]:
+    """The query of ``GET /v1/jobs``. ``status`` is one state, or several as a sequence (the
+    parameter is then repeated, and the server lists the jobs in any of them)."""
+    params: dict[str, str | list[str]] = {"limit": str(check_limit(limit))}
+    if isinstance(status, str):  # a JobStatus is a str too
         params["status"] = str(getattr(status, "value", status))
+    elif status is not None:
+        states = [str(getattr(s, "value", s)) for s in status]
+        if not states:
+            raise ValueError("status must name at least one state (or be None for every state)")
+        params["status"] = states
     if node_id is not None:
         params["node_id"] = node_id
     return params

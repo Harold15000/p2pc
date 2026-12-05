@@ -152,7 +152,7 @@ class AsyncClient:
         method: str,
         path: str,
         *,
-        params: Mapping[str, str] | None = None,
+        params: c.QueryParams | None = None,
         json: Any = None,
         content: Any = None,
         extra_headers: Mapping[str, str] | None = None,
@@ -203,7 +203,7 @@ class AsyncClient:
             raise self._connection_error(exc) from None
 
     async def _pages(
-        self, path: str, model: type[M], params: Mapping[str, str]
+        self, path: str, model: type[M], params: c.QueryParams
     ) -> AsyncIterator[Page[M]]:
         query = dict(params)
         seen: set[str] = set()
@@ -377,14 +377,17 @@ class AsyncJobsResource:
 
     def list(
         self,
-        status: JobStatus | str | None = None,
+        status: JobStatus | str | Sequence[JobStatus | str] | None = None,
         node_id: str | None = None,
         limit: int = 50,
     ) -> AsyncGenerator[AsyncJob, None]:
-        """Iterate jobs, fetching cursor pages lazily. ``limit`` is the page size (≤ 100)."""
+        """Iterate jobs, fetching cursor pages lazily. ``limit`` is the page size (≤ 100).
+
+        ``status`` is one state, or several as a list (the jobs in any of them); ``None`` lists
+        every state. An empty list is a ``ValueError``."""
         return self._list(c.jobs_list_params(status, node_id, limit))
 
-    async def _list(self, params: Mapping[str, str]) -> AsyncGenerator[AsyncJob, None]:
+    async def _list(self, params: c.QueryParams) -> AsyncGenerator[AsyncJob, None]:
         async for page in self._c._pages("/v1/jobs", AsyncJob, params):
             for job in page.items:
                 yield job._bind(self._c)

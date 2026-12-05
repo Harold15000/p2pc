@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::config::Config;
+use crate::executor::status::LeasesState;
 
 /// The file name inside the data dir.
 pub const STATE_FILE: &str = "agent-state.json";
@@ -364,6 +365,10 @@ pub struct StatusJson {
     pub server_node_id: Option<String>,
     /// Whether `p2pc-agent run` holds the data dir now.
     pub agent_running: bool,
+    /// How many leases the running agent runs now, whatever their phase (H2 §14.2: the app updates the node when
+    /// nothing runs). 0 when no agent runs. `null` when an agent runs but its leases file cannot be read: unknown,
+    /// which counts as something running.
+    pub running_leases: Option<u32>,
     /// The last connection state of this enrollment.
     pub connection: Option<ConnectionState>,
     /// Since when.
@@ -380,13 +385,15 @@ pub struct StatusJson {
     pub owner_paused: bool,
 }
 
-/// Builds [`StatusJson`] from the config, the state file and the identity.
+/// Builds [`StatusJson`] from the config, the state file, the identity and the leases file (`leases`: `None` when it
+/// is missing or unreadable).
 #[must_use]
 pub fn status_json(
     config: &Config,
     state: Option<&AgentState>,
     iroh_node_id: Option<&iroh_base::PublicKey>,
     agent_running: bool,
+    leases: Option<&LeasesState>,
 ) -> StatusJson {
     let server = config.server.as_ref();
     let state = current_state(config, state);
@@ -399,6 +406,12 @@ pub fn status_json(
         account_id: server.map(|s| s.account_id.to_string()),
         server_node_id: server.map(|s| s.node_id.clone()),
         agent_running,
+        // Only the running agent keeps the file current: an earlier run's file says nothing about now.
+        running_leases: if agent_running {
+            leases.map(|l| u32::try_from(l.leases.len()).unwrap_or(u32::MAX))
+        } else {
+            Some(0)
+        },
         connection: state.map(|s| s.connection),
         connection_since: state.map(|s| s.since),
         last_welcome_at: state.and_then(|s| s.last_welcome_at),
@@ -495,7 +508,7 @@ mod tests {
     #[test]
     fn status_json_before_enrollment_has_the_node_id_and_the_node_phrase() {
         let c = config();
-        let status = status_json(&c, None, Some(&key()), false);
+        let status = status_json(&c, None, Some(&key()), false, None);
         let v = serde_json::to_value(&status).unwrap();
         assert_eq!(v["iroh_node_id"], key().to_string());
         assert_eq!(v["iroh_node_id"].as_str().unwrap().len(), 64);
@@ -504,6 +517,8 @@ mod tests {
         assert_eq!(v["node_phrase"].as_str().unwrap().split(' ').count(), 6);
         assert_eq!(v["enrolled"], false);
         assert_eq!(v["owner_paused"], false);
+        // No agent runs, so nothing runs (H2 §14.2).
+        assert_eq!(v["running_leases"], 0);
         assert_eq!(v["agent_version"], env!("CARGO_PKG_VERSION"));
         for key in [
             "node_id",
@@ -518,7 +533,32 @@ mod tests {
             assert!(v.get(key).is_some_and(serde_json::Value::is_null), "{key}: {v}");
         }
         // Nothing secret: the only key material is the public NodeId.
-        assert_eq!(v.as_object().unwrap().len(), 14);
+        assert_eq!(v.as_object().unwrap().len(), 15);
+    }
+
+    fn leases(n: usize) -> LeasesState {
+        let lease = r#"{"lease_id":"lse_01JBQ6Z5E8Y1V8Y6Y3C8V9N2W4","epoch":1,"phase":"running",
+            "accepted_at":"2027-01-15T07:00:00Z","started_at":"2027-01-15T07:00:05Z","log_bytes_sent":0}"#;
+        let list = vec![lease; n].join(",");
+        serde_json::from_str(&format!(r#"{{"updated_at":"2027-01-15T08:00:00Z","leases":[{list}]}}"#)).unwrap()
+    }
+
+    /// H2 §14.2: `running_leases` is what the desktop app reads before it restarts the agent. The running agent's
+    /// leases file counts; without a running agent nothing runs, whatever an earlier run's file says; a running agent
+    /// whose file cannot be read is unknown (`null`), which the app counts as something running.
+    #[test]
+    fn status_json_counts_the_leases_of_the_running_agent_only() {
+        let mut c = config();
+        enrolled(&mut c);
+        let running = |agent_running, file: Option<&LeasesState>| {
+            let v = serde_json::to_value(status_json(&c, None, Some(&key()), agent_running, file)).unwrap();
+            v["running_leases"].clone()
+        };
+        assert_eq!(running(true, Some(&leases(2))), 2);
+        assert_eq!(running(true, Some(&leases(0))), 0);
+        assert!(running(true, None).is_null());
+        assert_eq!(running(false, Some(&leases(3))), 0);
+        assert_eq!(running(false, None), 0);
     }
 
     #[test]
@@ -531,7 +571,7 @@ mod tests {
         state.last_welcome_at = Some(at);
         state.server_version = Some("0.2.0".into());
         state.pending_approval = Some(true);
-        let v = serde_json::to_value(status_json(&c, Some(&state), Some(&key()), true)).unwrap();
+        let v = serde_json::to_value(status_json(&c, Some(&state), Some(&key()), true, None)).unwrap();
         assert_eq!(v["enrolled"], true);
         assert_eq!(v["agent_running"], true);
         assert_eq!(v["connection"], "connected");
@@ -546,7 +586,7 @@ mod tests {
             agent_node_id: Some(p2pc_proto::ids::NodeId::generate().to_string()),
             ..state
         };
-        let v = serde_json::to_value(status_json(&c, Some(&old), Some(&key()), false)).unwrap();
+        let v = serde_json::to_value(status_json(&c, Some(&old), Some(&key()), false, None)).unwrap();
         assert!(v["connection"].is_null() && v["pending_approval"].is_null() && v["server_version"].is_null());
     }
 

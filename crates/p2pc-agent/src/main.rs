@@ -517,7 +517,8 @@ fn status_cmd(cli: &Cli, env: &Env, json: bool) -> anyhow::Result<ExitCode> {
             .ok();
         let running = p2pc_agent::node::agent_running(&config.data_dir);
         let node_id = identity.as_ref().map(Identity::node_id);
-        let status = status_json(&config, state.as_ref(), node_id.as_ref(), running);
+        let leases = LeasesFile::in_dir(&config.data_dir).read();
+        let status = status_json(&config, state.as_ref(), node_id.as_ref(), running, leases.as_ref());
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(ExitCode::SUCCESS);
     }

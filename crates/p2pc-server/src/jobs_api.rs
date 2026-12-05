@@ -27,6 +27,7 @@ use p2pc_proto::ids::{JobId, NodeId};
 use p2pc_proto::units::{Units, estimate_units};
 use p2pc_proto::validate::{ErrorCode, H2Features, ImageRef, Limits, image_allowed};
 use serde::Deserialize;
+use serde::de::{MapAccess, Visitor};
 use time::{Duration, OffsetDateTime};
 use utoipa::IntoParams;
 
@@ -347,22 +348,90 @@ pub async fn create_job(
     job_response(StatusCode::CREATED, &row)
 }
 
-/// `status`, `node_id`, `kind`, `limit` and `cursor`.
-#[derive(Debug, Deserialize, IntoParams)]
-#[serde(deny_unknown_fields)]
+/// `status` (repeatable), `node_id`, `kind`, `limit` and `cursor`.
+///
+/// Deserialized by hand: `status` may come several times (T2-19), every other parameter at most once, and an unknown
+/// one is refused (`400 invalid_query`, "unknown field `…`"), as the derived `deny_unknown_fields` did.
+#[derive(Debug, Default, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobListParams {
     /// Page size, 1-100 (default 50).
     pub limit: Option<u32>,
     /// `next_cursor` of the previous page (opaque).
     pub cursor: Option<String>,
-    /// Only jobs in this state: `queued`, `assigned`, `running`, `succeeded`, `failed`, `timed_out`, `cancelled` or
-    /// `lost`.
-    pub status: Option<String>,
+    /// Only jobs in one of these states: `queued`, `assigned`, `running`, `succeeded`, `failed`, `timed_out`,
+    /// `cancelled` or `lost`. Repeat the parameter for several states (`status=queued&status=running`); one value
+    /// that is not a state is a `422`.
+    #[param(style = Form, explode)]
+    pub status: Option<Vec<String>>,
     /// Only jobs of this node.
     pub node_id: Option<String>,
     /// Only jobs of this kind: `batch` or `service`.
     pub kind: Option<String>,
+}
+
+impl JobListParams {
+    const FIELDS: &'static [&'static str] = &["limit", "cursor", "status", "node_id", "kind"];
+}
+
+impl<'de> Deserialize<'de> for JobListParams {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Params;
+
+        /// Sets a parameter that may come once.
+        fn once<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+            slot: &mut Option<T>,
+            name: &'static str,
+            map: &mut A,
+        ) -> Result<(), A::Error> {
+            if slot.is_some() {
+                return Err(serde::de::Error::duplicate_field(name));
+            }
+            *slot = Some(map.next_value()?);
+            Ok(())
+        }
+
+        impl<'de> Visitor<'de> for Params {
+            type Value = JobListParams;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the query parameters of GET /v1/jobs")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JobListParams, A::Error> {
+                let mut q = JobListParams::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "limit" => once(&mut q.limit, "limit", &mut map)?,
+                        "cursor" => once(&mut q.cursor, "cursor", &mut map)?,
+                        "node_id" => once(&mut q.node_id, "node_id", &mut map)?,
+                        "kind" => once(&mut q.kind, "kind", &mut map)?,
+                        "status" => q.status.get_or_insert_with(Vec::new).push(map.next_value()?),
+                        other => return Err(serde::de::Error::unknown_field(other, JobListParams::FIELDS)),
+                    }
+                }
+                Ok(q)
+            }
+        }
+
+        deserializer.deserialize_map(Params)
+    }
+}
+
+/// The states of a `status` filter, each once, in the order given: empty for every state. One value that is not a
+/// state refuses the whole filter.
+fn status_filter(values: &[String]) -> Result<Vec<JobStatus>, ApiError> {
+    let mut statuses = Vec::new();
+    for value in values {
+        let status = JobStatus::ALL
+            .into_iter()
+            .find(|v| v.as_str() == value)
+            .ok_or_else(|| ApiError::field("status", ErrorCode::InvalidFormat, "not a job status"))?;
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    }
+    Ok(statuses)
 }
 
 /// Lists the caller's jobs, newest first (`created_at` descending, then `id`), with cursor pagination.
@@ -393,16 +462,7 @@ pub async fn list_jobs(
         .as_deref()
         .map(|c| JobCursor::decode(c).ok_or_else(bad_cursor))
         .transpose()?;
-    let status = q
-        .status
-        .as_deref()
-        .map(|s| {
-            JobStatus::ALL
-                .into_iter()
-                .find(|v| v.as_str() == s)
-                .ok_or_else(|| ApiError::field("status", ErrorCode::InvalidFormat, "not a job status"))
-        })
-        .transpose()?;
+    let statuses = status_filter(q.status.as_deref().unwrap_or_default())?;
     let node_id = q
         .node_id
         .as_deref()
@@ -429,7 +489,11 @@ pub async fn list_jobs(
         p.account_id,
         p.project_id,
         &visible,
-        ListFilter { status, node_id, kind },
+        ListFilter {
+            statuses,
+            node_id,
+            kind,
+        },
         after,
         limit + 1,
     )

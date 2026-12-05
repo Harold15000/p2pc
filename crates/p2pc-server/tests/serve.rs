@@ -70,6 +70,25 @@ async fn serve_refuses_a_missing_database() {
     assert!(err.to_string().contains("p2pc-server init"), "{err}");
 }
 
+/// H2 §10.3: a hub whose relay map phones cannot use does not start, and it finds out before it binds its listener.
+#[tokio::test]
+async fn serve_refuses_a_relay_map_that_phones_cannot_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = p2pc_server::init::init(&tmp.path().join("data"), &SystemClock)
+        .await
+        .unwrap();
+    let mut config = Config::load(&out.config_path).unwrap();
+    config.iroh.relays = vec!["http://relay.example.invalid/".into()];
+    // The address is taken: binding it first would fail with another error.
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.bind = taken.local_addr().unwrap();
+    let err = p2pc_server::serve::serve(config).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("relay_not_browser_reachable"), "{text}");
+    assert!(text.contains("http://relay.example.invalid/"), "{text}");
+    assert!(!text.contains("cannot listen"), "{text}");
+}
+
 /// H2 §12: a hub that cannot catch up its metering does not start, and it finds out before it binds its listener.
 #[tokio::test]
 async fn serve_refuses_to_start_when_the_metering_cannot_catch_up() {

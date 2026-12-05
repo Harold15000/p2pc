@@ -27,6 +27,26 @@ async fn get_server_says_api_version_2_and_the_blob_limit() {
     assert!(v.get("hub_name").is_none(), "{v}");
 }
 
+/// H2 §14.3: `min_web_version`, the lowest web app version this hub serves, is `[devices] min_web_version`; absent
+/// (the default) until the owner sets one.
+#[tokio::test]
+async fn get_server_says_the_lowest_web_app_version_once_one_is_set() {
+    let app = TestApp::new().await;
+    let v = app.get("/v1/server", &app.admin).await.json();
+    assert!(v.get("min_web_version").is_none(), "{v}");
+
+    let app = TestApp::with_config(|c| c.devices.min_web_version = Some("0.3.0".into())).await;
+    let v = app.get("/v1/server", &app.admin).await.json();
+    assert_eq!(v["min_web_version"], "0.3.0", "{v}");
+    // Every principal reads it, a phone too: the web app asks before anything else.
+    let phone = app.add_device(&PHONE_PROFILE, DeviceLimits::default()).await;
+    let r = app.device_call(phone, Method::GET, "/v1/server", None).await;
+    assert_eq!(r.json()["min_web_version"], "0.3.0");
+    // `PATCH /v1/server` answers the same body.
+    let r = patch(&app, &app.admin, json!({"hub_name": "Home"})).await;
+    assert_eq!(r.json()["min_web_version"], "0.3.0");
+}
+
 #[tokio::test]
 async fn an_admin_names_the_hub_and_every_principal_reads_the_name() {
     let app = TestApp::new().await;

@@ -11,7 +11,7 @@ mod props;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
-use p2pc_proto::api::{JobSpec, JobStatus, OutputFile, Scope};
+use p2pc_proto::api::{JobSpec, JobStatus, OutputFile, Scope, reason_code};
 use p2pc_proto::auth::{ApiKey, Secret, hash_secret};
 use p2pc_proto::ids::{AccountId, JobId, JoinTokenId, KeyId, LeaseId, NodeId, ProjectId};
 use p2pc_proto::protocol::{AgentMsg, LeaseRejectReason, LogData, Outcome, RunningLease, ServerMsg, Usage};
@@ -512,7 +512,8 @@ macro_rules! mt_test {
     };
 }
 
-// After `mt_test!`, which it uses.
+// After `mt_test!`, which they use.
+mod queue_reasons;
 mod services;
 
 // --- Placement -------------------------------------------------------------------------------------------------
@@ -682,10 +683,13 @@ mt_test!(a_rejected_offer_is_not_an_attempt_and_cools_the_pair_for_60_s, async {
     assert_eq!((row.status, row.attempt), (JobStatus::Queued, 1));
     assert_eq!(fx.lease(lease).await.state, LeaseState::Revoked);
     assert_eq!(fx.held(a).await, 0, "a refused offer holds nothing");
-    // Same node: not before 60 s.
+    // Same node: not before 60 s. The job says it waits for that (T2-19), and the H1 reason stays empty.
     fx.advance(59);
     fx.sched.tick().await.clean();
     assert!(fx.sent().leases.is_empty());
+    let row = fx.row(job).await;
+    assert_eq!(row.reason_code.as_deref(), Some(reason_code::OFFER_COOLDOWN));
+    assert_eq!(row.reason, None);
     // Another node is fine meanwhile.
     let b = fx.node(4.0, 8192, 0).await;
     fx.sched.tick().await.clean();
@@ -706,6 +710,7 @@ mt_test!(a_rejected_offer_is_not_an_attempt_and_cools_the_pair_for_60_s, async {
     fx.sched.tick().await.clean();
     let sent = fx.sent().leases;
     assert_eq!((sent.len(), sent[0].0, sent[0].2), (1, a, 3), "a's cooldown is over");
+    assert_eq!(fx.row(job).await.reason_code, None, "offered: it no longer waits");
     let mut conn = fx.db.acquire().await.unwrap();
     assert!(leases::attempts(&mut conn, job).await.unwrap().is_empty());
 });
@@ -813,9 +818,16 @@ mt_test!(after_10_failed_offers_the_job_stays_queued_with_a_reason, async {
         row.reason.as_deref(),
         Some("no node accepted the job: gpu_selection_unsupported")
     );
+    assert_eq!(row.reason_code.as_deref(), Some(reason_code::NOT_ACCEPTED));
     assert_eq!(row.to_job().reason, row.reason, "GET /v1/jobs/{{id}} shows it");
+    assert_eq!(row.to_job().reason_code, row.reason_code);
     fx.sched.tick().await.clean();
     assert!(fx.sent().leases.is_empty(), "no eleventh offer");
+    assert_eq!(
+        fx.row(job).await.reason_code.as_deref(),
+        Some(reason_code::NOT_ACCEPTED),
+        "it stays"
+    );
 });
 
 // --- Fencing (SI-8) and idempotency -----------------------------------------------------------------------------

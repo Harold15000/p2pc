@@ -42,7 +42,7 @@ use p2pc_proto::api::{
     Scope, ServerInfo,
 };
 use p2pc_proto::auth::{JoinToken, ServerAddress};
-use p2pc_proto::device::{CLOSE_NOT_PAIRED, NOT_PAIRED};
+use p2pc_proto::device::{CLOSE_NOT_PAIRED, NOT_PAIRED, STREAM_REFUSED};
 use p2pc_proto::ids::{AccountId, DeviceId, JoinRequestId};
 use p2pc_proto::invite::{HubNonce, INVITE_TTL, ListenerCommitment, ListenerNonce};
 use p2pc_proto::pair::{EndpointKey, PAIR_MAX_FRAME_LEN, PairRequest, PairResponse, PairingTicket};
@@ -55,8 +55,6 @@ use url::Url;
 
 /// QUIC close code of a connection the hub closes with no detail (H1's "closed by the server").
 pub const CLOSE_BY_SERVER: u32 = 1;
-/// QUIC reset code of a stream the hub refuses because it is over its stream budget (§6.3).
-pub const STREAM_REFUSED: u32 = 1;
 
 /// The longest any single step of a test may take. A test that waits longer fails instead of hanging.
 pub const STEP_LIMIT: Duration = Duration::from_secs(20);

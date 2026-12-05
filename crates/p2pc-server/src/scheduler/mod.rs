@@ -53,7 +53,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use p2pc_proto::api::{
-    JobKind, JobSpec, JobStatus, LogStream, NodeApproval, OutputFile, UsageRecord, transition_allowed,
+    JobKind, JobSpec, JobStatus, LogStream, NodeApproval, OutputFile, UsageRecord, reason_code, transition_allowed,
 };
 use p2pc_proto::ids::{AccountId, JobId, LeaseId, NodeId};
 use p2pc_proto::protocol::{
@@ -399,8 +399,32 @@ struct Inner {
 enum Decision {
     /// Offer it to this node.
     Place(fit::Choice),
-    /// No offer now, with the `reason` the job shows while it waits (`None`: it just waits for room, as in H1).
-    Wait(Option<String>),
+    /// No offer now, and why.
+    Wait(Waiting),
+}
+
+/// Why a queued job waits, as it shows it while it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Waiting {
+    /// `Job.reason_code` (T2-19): always set.
+    code: &'static str,
+    /// `Job.reason`, the H1 text: `None` when it just waits for room, as in H1.
+    text: Option<String>,
+}
+
+impl Waiting {
+    /// Why [`fit::why_waiting`] says it waits, with the text the owner can act on (H2 §5.5, §6.1, §11.3).
+    fn of(why: fit::Wait) -> Self {
+        let text = match why {
+            fit::Wait::PendingApproval => Some(REASON_WAITING_FOR_APPROVAL.to_string()),
+            fit::Wait::MissingCapability(cap) => Some(format!(
+                "no node can run it: its agent does not support `{cap}` (update the agent)"
+            )),
+            fit::Wait::NoVolumeSpace => Some(REASON_NO_VOLUME_SPACE.to_string()),
+            _ => None,
+        };
+        Self { code: why.code(), text }
+    }
 }
 
 /// `Job.reason` of a queued job that only `pending_approval` nodes could run (H2 §5.5).
@@ -409,18 +433,6 @@ pub const REASON_WAITING_FOR_APPROVAL: &str = "waiting for approval on the hub P
 /// `Job.reason` of a queued job whose volumes no node's volume share can hold (H2 §11.3 "Budget").
 pub const REASON_NO_VOLUME_SPACE: &str = "no node has enough volume space for it: give a node a volume share \
      (`volumes_mb`) of at least the sum of its volumes' `max_mb`";
-
-/// `Job.reason` of a queued job that no node will take however long it waits, as far as the owner can act on it.
-fn nowhere_reason(why: fit::Misfit) -> Option<String> {
-    match why {
-        fit::Misfit::PendingApproval => Some(REASON_WAITING_FOR_APPROVAL.to_string()),
-        fit::Misfit::MissingCapability(cap) => Some(format!(
-            "no node can run it: its agent does not support `{cap}` (update the agent)"
-        )),
-        fit::Misfit::NoVolumeSpace => Some(REASON_NO_VOLUME_SPACE.to_string()),
-        _ => None,
-    }
-}
 
 /// A lease just created by placement, to be sent.
 #[derive(Debug)]
@@ -726,7 +738,7 @@ impl Scheduler {
             leases::set_cooldown(tx, lease.job_id, lease.node_id, now + OFFER_COOLDOWN).await?;
             if count >= OFFER_CAP {
                 let reason = format!("no node accepted the job: {}", cap_reason(why));
-                leases::set_reason(tx, lease.job_id, Some(&reason)).await?;
+                leases::set_reason(tx, lease.job_id, Some(&reason), Some(reason_code::NOT_ACCEPTED)).await?;
                 tracing::info!(job_id = %lease.job_id, "offer cap reached; the job stays queued");
             }
         }
@@ -1753,7 +1765,7 @@ impl Scheduler {
 
     /// The candidates of `account_id`: its live nodes, their held reservations, the volumes in use on them and when
     /// they were last busy. A node whose owner paused it (`Inventory.owner_paused`, H2 §6.1, §8.4) is treated as
-    /// draining: not available.
+    /// draining: not available, and `paused` while it is connected.
     async fn candidates(&self, conn: &mut Conn, account_id: AccountId) -> Result<Vec<Candidate>> {
         let nodes = nodes::live_of_account(conn, account_id).await?;
         let held = leases::held_for_account(conn, account_id).await?;
@@ -1770,11 +1782,12 @@ impl Scheduler {
                     Some(at) => from_ts(*at, "leases.offered_at")?,
                     None => n.created_at,
                 };
+                let connected =
+                    matches!(n.state, DbState::Online | DbState::Draining) && self.inner.link.is_connected(n.id);
+                let paused = n.draining || n.state == DbState::Draining || n.inventory.is_owner_paused();
                 Ok(Candidate {
-                    available: n.state == DbState::Online
-                        && !n.draining
-                        && !n.inventory.is_owner_paused()
-                        && self.inner.link.is_connected(n.id),
+                    available: connected && !paused,
+                    paused: connected && paused,
                     volumes_in_use: volumes.remove(&n.id).unwrap_or_default(),
                     approved: n.approval == NodeApproval::Approved,
                     features: n.features,
@@ -1830,8 +1843,9 @@ impl Scheduler {
     /// nowhere without a write transaction; every placement is decided again inside its own.
     ///
     /// A job that waits for something the owner can act on says so in its `reason` (H2 §5.5, §6.1, §7.2): for
-    /// approval, for an agent capability, or for the node that holds its volume. The reason is written only when it
-    /// changes, so a pass that finds nothing new writes nothing.
+    /// approval, for an agent capability, or for the node that holds its volume. Every job it cannot place gets the
+    /// code of why it waits in `reason_code` (T2-19, [`fit::why_waiting`]). Both are written only when they change, so
+    /// a pass that finds nothing new writes nothing.
     async fn place(&self, r: &mut TickReport) -> Result<()> {
         let queued = self.queue_window().await?;
         let now = self.now();
@@ -1856,9 +1870,10 @@ impl Scheduler {
             }
             let snapshot = snapshots.get(&job.account_id).map_or(&[][..], Vec::as_slice);
             let decision = self.decide(snapshot, &job, &|n| cooling.contains(&(job.job_id, n)), now);
-            if let Decision::Wait(reason) = decision {
-                if reason != job.reason
-                    && let Err(e) = self.note_wait(job.job_id, reason.as_deref()).await
+            if let Decision::Wait(why) = decision {
+                let shown = (job.reason_code.as_deref(), job.reason.as_deref());
+                if (Some(why.code), why.text.as_deref()) != shown
+                    && let Err(e) = self.note_wait(job.job_id, &why).await
                 {
                     failed(r, "note why a job waits", &e);
                 }
@@ -1913,11 +1928,14 @@ impl Scheduler {
                     let wait = self.inner.timing.volume_affinity_wait;
                     if now < job.queued_at + wait {
                         // The same text at every pass, so it is written once.
-                        return Decision::Wait(Some(format!(
-                            "waiting for node {holder}, which holds its volume (up to {} s; then it starts \
-                             elsewhere with an empty volume)",
-                            wait.whole_seconds()
-                        )));
+                        return Decision::Wait(Waiting {
+                            code: reason_code::WAITING_FOR_VOLUME_NODE,
+                            text: Some(format!(
+                                "waiting for node {holder}, which holds its volume (up to {} s; then it starts \
+                                 elsewhere with an empty volume)",
+                                wait.whole_seconds()
+                            )),
+                        });
                     }
                 }
                 fit::Affinity::Elsewhere => {}
@@ -1926,14 +1944,14 @@ impl Scheduler {
         let open: Vec<Candidate> = candidates.iter().filter(|c| !cooling(c.node_id)).cloned().collect();
         match fit::choose(&open, &job.request, job.last_lost_node_id) {
             Some(choice) => Decision::Place(choice),
-            None => Decision::Wait(fit::why_nowhere(candidates, &job.request).and_then(nowhere_reason)),
+            None => Decision::Wait(Waiting::of(fit::why_waiting(candidates, &job.request, cooling))),
         }
     }
 
-    /// Writes why a queued job waits (or that it no longer has a reason to show).
-    async fn note_wait(&self, job_id: JobId, reason: Option<&str>) -> Result<()> {
+    /// Writes why a queued job waits: its code, and its text or that it no longer has one.
+    async fn note_wait(&self, job_id: JobId, why: &Waiting) -> Result<()> {
         let mut tx = store::begin_immediate(&self.inner.db).await?;
-        leases::set_queue_reason(&mut tx, job_id, reason).await?;
+        leases::set_queue_reason(&mut tx, job_id, why.text.as_deref(), Some(why.code)).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1956,8 +1974,8 @@ impl Scheduler {
             return Ok(None);
         }
         // It no longer waits: whatever reason it showed is over.
-        if job.reason.is_some() {
-            leases::set_queue_reason(&mut tx, job_id, None).await?;
+        if job.reason.is_some() || job.reason_code.is_some() {
+            leases::set_queue_reason(&mut tx, job_id, None, None).await?;
         }
         let lease = NewLease {
             id: LeaseId::generate(),
