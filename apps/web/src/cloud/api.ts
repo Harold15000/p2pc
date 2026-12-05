@@ -16,6 +16,8 @@ const MAX_ONE_BYTES = 1024 * 1024;
 const MAX_PROBLEM_BYTES = 64 * 1024;
 /** At most this many pages of PCs are read (100 each). */
 const MAX_NODE_PAGES = 10;
+/** The largest page of jobs the hub serves (`limit`). */
+export const MAX_PAGE = 100;
 
 export const JOB_STATUSES = [
   "queued",
