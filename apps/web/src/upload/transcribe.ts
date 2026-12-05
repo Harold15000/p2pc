@@ -23,6 +23,16 @@ const JOB_LIMIT = 1024 * 1024;
 /** A page of 100 jobs with their specs. */
 const JOBS_LIMIT = 8 * 1024 * 1024;
 const TEXT_LIMIT = 500;
+const DESCRIPTION_LIMIT = 2000;
+/**
+ * How large a template this page takes: several times what the checker of the hub's bundle allows
+ * (scripts/templates-bundle: 16 parameters, 32 values, words of 64 bytes, 8 licenses), and little enough to show.
+ */
+const MAX_PARAMS = 64;
+const MAX_VALUES = 256;
+/** The length of a parameter's name and of a value of a choice: both go back to the hub as they are. */
+const MAX_WORD = 128;
+const MAX_LICENSES = 32;
 
 const DIGEST = /^[0-9a-f]{64}$/;
 /** `job_` and a canonical ULID (p2pc-proto `ids`). */
@@ -68,15 +78,26 @@ function words(value: unknown): string | null {
   return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
+/** Words that are shown, cut to what a page holds. */
+function shortText(value: unknown): string | null {
+  return words(value)?.slice(0, TEXT_LIMIT) ?? null;
+}
+
+/** Words that are used as they are, or not at all. */
+function word(value: unknown): string | null {
+  const text = words(value);
+  return text !== null && text.length <= MAX_WORD ? text : null;
+}
+
 /** The template in an entry of the list, or `null` when this page could not launch it. */
 function templateOf(entry: Json): TranscribeTemplate | null {
-  if (entry.ui !== "transcribe" || !Array.isArray(entry.params)) return null;
+  if (entry.ui !== "transcribe" || !Array.isArray(entry.params) || entry.params.length > MAX_PARAMS) return null;
   let audio: string | null = null;
   const choices: Choice[] = [];
   const names = new Set<string>();
   for (const param of entry.params as unknown[]) {
     if (!isObject(param)) return null;
-    const name = words(param.name);
+    const name = word(param.name);
     if (name === null || names.has(name)) return null;
     names.add(name);
     if (param.type === "blob") {
@@ -85,25 +106,26 @@ function templateOf(entry: Json): TranscribeTemplate | null {
       audio = name;
     } else if (param.type === "enum") {
       const values = param.values;
-      if (!Array.isArray(values) || values.length === 0) return null;
+      if (!Array.isArray(values) || values.length === 0 || values.length > MAX_VALUES) return null;
       const listed: string[] = [];
       for (const value of values as unknown[]) {
-        if (words(value) === null) return null;
-        listed.push(value as string);
+        const one = word(value);
+        if (one === null) return null;
+        listed.push(one);
       }
       const initial = typeof param.default === "string" && listed.includes(param.default) ? param.default : listed[0];
-      choices.push({ name, label: words(param.label) ?? name, values: listed, initial: initial ?? "" });
+      choices.push({ name, label: shortText(param.label) ?? name, values: listed, initial: initial ?? "" });
     } else if (param.default === undefined || param.default === null) {
       // A parameter this page has no field for: the hub uses its default, and without one no launch can be made.
       return null;
     }
   }
   if (audio === null) return null;
-  const licenses = Array.isArray(entry.licenses) ? (entry.licenses as unknown[]) : [];
+  const licenses = Array.isArray(entry.licenses) ? (entry.licenses as unknown[]).slice(0, MAX_LICENSES) : [];
   const download = entry.download_mb;
   return {
-    description: words(entry.description) ?? "",
-    licenses: licenses.filter((license): license is string => words(license) !== null),
+    description: words(entry.description)?.slice(0, DESCRIPTION_LIMIT) ?? "",
+    licenses: licenses.flatMap((license) => shortText(license) ?? []),
     downloadMb: typeof download === "number" && Number.isSafeInteger(download) && download > 0 ? download : 0,
     audio,
     choices,
@@ -180,10 +202,6 @@ function timeOf(value: unknown): number | null {
   const time =
     Date.UTC(year ?? 0, (month ?? 1) - 1, day ?? 1, hour ?? 0, minute ?? 0, second ?? 0, milliseconds) - offset * 60_000;
   return Number.isFinite(time) ? time : null;
-}
-
-function shortText(value: unknown): string | null {
-  return words(value)?.slice(0, TEXT_LIMIT) ?? null;
 }
 
 /** The transcribe job in a `Job` of the API, or `null` when it is not one. */
@@ -295,8 +313,10 @@ export type ListProblem =
 
 export type ListOutcome = { ok: true; jobs: Transcription[] } | { ok: false; problem: ListProblem };
 
-/** The path of the list: batch jobs only, the most the API gives at once. */
-const JOBS_PATH = "/v1/jobs?kind=batch&limit=100";
+/** The most jobs the API gives at once: the list is asked for that many, and no more are taken of its answer. */
+const PAGE = 100;
+/** The path of the list: batch jobs only. */
+const JOBS_PATH = `/v1/jobs?kind=batch&limit=${PAGE}`;
 
 function newestFirst(a: Transcription, b: Transcription): number {
   if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt;
@@ -317,12 +337,14 @@ export async function listTranscriptions(hub: HubApi): Promise<ListOutcome> {
   }
   const items = body?.items;
   if (!Array.isArray(items)) return fail("failed");
-  const jobs: Transcription[] = [];
-  for (const item of items as unknown[]) {
+  const jobs = new Map<string, Transcription>();
+  // What the answer holds beyond the jobs it was asked for is not read: a hub decides what the list says, not how
+  // much work the page does with it.
+  for (const item of (items as unknown[]).slice(0, PAGE)) {
     const job = jobOf(item);
-    if (job !== null && !jobs.some((other) => other.id === job.id)) jobs.push(job);
+    if (job !== null && !jobs.has(job.id)) jobs.set(job.id, job);
   }
-  return { ok: true, jobs: jobs.sort(newestFirst) };
+  return { ok: true, jobs: [...jobs.values()].sort(newestFirst) };
 }
 
 export type JobOutcome =

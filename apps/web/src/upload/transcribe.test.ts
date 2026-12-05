@@ -101,6 +101,56 @@ describe("loadTemplate (H2 §7.6)", () => {
     }
   });
 
+  it("does not offer a template that is larger than a form holds", async () => {
+    const base = transcribeTemplate();
+    const params = base.params as Array<Record<string, unknown>>;
+    const blob = params[0];
+    const flags = (count: number): unknown[] =>
+      Array.from({ length: count }, (_, index) => ({ name: `flag_${index}`, type: "bool", default: false }));
+    const values = (count: number): string[] => Array.from({ length: count }, (_, index) => `v${index}`);
+    const choice = (change: Record<string, unknown>): Record<string, unknown> => ({
+      name: "model",
+      type: "enum",
+      values: ["base"],
+      ...change,
+    });
+    const shapes: Array<[string, Record<string, unknown>]> = [
+      ["more parameters than a form holds", { ...base, params: [blob, ...flags(64)] }],
+      ["a choice with more values than a list holds", { ...base, params: [blob, choice({ values: values(257) })] }],
+      ["a value that is longer than a word", { ...base, params: [blob, choice({ values: ["a".repeat(129)] })] }],
+      ["a name that is longer than a word", { ...base, params: [blob, choice({ name: "m".repeat(129) })] }],
+    ];
+    for (const [what, shape] of shapes) {
+      hub.templates = [shape];
+      expect(await loadTemplate(session), what).toEqual({ ok: false, problem: "unsupported" });
+    }
+
+    // At the bounds, it is offered.
+    const widest = choice({ name: "m".repeat(128), values: [...values(255), "a".repeat(128)] });
+    hub.templates = [{ ...base, params: [blob, widest, ...flags(62)] }];
+    const loaded = await template();
+    expect(loaded.choices).toHaveLength(1);
+    expect(loaded.choices[0]?.values).toHaveLength(256);
+  });
+
+  it("shows no more of the template's own words than a page holds", async () => {
+    const base = transcribeTemplate();
+    const params = base.params as Array<Record<string, unknown>>;
+    hub.templates = [
+      {
+        ...base,
+        description: "d".repeat(5000),
+        licenses: Array.from({ length: 40 }, (_, index) => `${index} `.padEnd(600, "x")),
+        params: [params[0], { ...params[1], label: "l".repeat(600) }],
+      },
+    ];
+    const loaded = await template();
+    expect(loaded.description).toHaveLength(2000);
+    expect(loaded.licenses.map((license) => license.length)).toEqual(new Array(32).fill(500));
+    expect(loaded.licenses[31]?.startsWith("31 x")).toBe(true);
+    expect(loaded.choices[0]?.label).toHaveLength(500);
+  });
+
   it("leaves to the hub what it need not choose, and fills in what the template leaves out", async () => {
     const base = transcribeTemplate();
     const params = base.params as Array<Record<string, unknown>>;
@@ -339,6 +389,21 @@ describe("the transcribe jobs of the device (H2 §5.5, §9.4)", () => {
     hub.instead.set("jobs", () => json(200, { items, next_cursor: null }));
     const listed = await listTranscriptions(session);
     expect(listed.ok && listed.jobs.map((job) => job.id)).toEqual([jobId(7), good.id]);
+  });
+
+  it("takes no more of the list than it asked for, whatever the hub sends", async () => {
+    const good = hub.jobJson(hub.addJob(phone)) as Record<string, unknown>;
+    // Each a minute after the one before: a reader that took them all would put the last first.
+    const items = Array.from({ length: 250 }, (_, index) => ({
+      ...good,
+      id: jobId(index + 1),
+      created_at: new Date(1_900_000_000_000 + index * 60_000).toISOString(),
+    }));
+    hub.instead.set("jobs", () => json(200, { items, next_cursor: null }));
+    const listed = await listTranscriptions(session);
+    expect(listed.ok && listed.jobs.length).toBe(100);
+    expect(listed.ok && listed.jobs[0]?.id).toBe(jobId(100));
+    expect(listed.ok && listed.jobs.at(-1)?.id).toBe(jobId(1));
   });
 
   it("says why there is no list", async () => {
