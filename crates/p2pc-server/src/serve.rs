@@ -21,6 +21,7 @@ use std::time::Duration;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use p2pc_net::relays::{RelayMapReport, Role, Severity, check_relay_map};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
@@ -28,6 +29,7 @@ use crate::app::{AppState, router};
 use crate::clock::SystemClock;
 use crate::config::Config;
 use crate::conn::{ConnIo, ConnState, Tracked};
+use crate::gateway::endpoint::effective_relays;
 use crate::gateway::{EndpointOptions, Gateway, GatewayConfig};
 use crate::scheduler::Scheduler;
 use crate::store::{self, OpenMode};
@@ -37,6 +39,8 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Runs the server with a validated config until SIGINT or SIGTERM, then drains in-flight requests.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
+    // H2 §10.3 first: a hub that phones cannot reach through its relays does not start.
+    check_hub_relays(&config.iroh.relays)?;
     let db = store::open(&config.db_path(), OpenMode::Existing).await?;
     let bind = config.bind;
     // The iroh key: created on the first start if `init` predates it; refused if group or others can read it.
@@ -219,6 +223,40 @@ pub fn rest_target(bind: std::net::SocketAddr) -> std::net::SocketAddr {
     std::net::SocketAddr::new(ip, bind.port())
 }
 
+/// Checks the hub's relay map before the hub starts (H2 §10.3). Phones reach the hub through its home relay, which
+/// iroh picks from the whole map, so every relay must be one a phone's browser can use: an `https` DNS name, with no
+/// path. `configured` is `[iroh] relays`; empty means n0's public relays, which are checked as such. What the spec
+/// calls an error refuses the start; a warning is logged. The web app build's relay list (its CSP, §9.5) is not known
+/// here, so it is not checked.
+pub fn check_hub_relays(configured: &[String]) -> anyhow::Result<()> {
+    let relays: Vec<String> = if configured.is_empty() {
+        effective_relays(&[]).iter().map(ToString::to_string).collect()
+    } else {
+        configured.to_vec()
+    };
+    relay_map_verdict(&check_relay_map(&relays, Role::Hub { web_relays: None }))
+}
+
+/// Logs the warnings of a hub's relay map, and refuses it when it has an error, naming every error with its code.
+fn relay_map_verdict(report: &RelayMapReport) -> anyhow::Result<()> {
+    let mut errors = Vec::new();
+    for finding in &report.findings {
+        let (problem, code) = (&finding.problem, finding.problem.code());
+        match finding.severity {
+            Severity::Error => errors.push(format!("{problem} ({code})")),
+            Severity::Warning => tracing::warn!(code, "relay map: {problem}"),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "cannot start: phones cannot reach the hub through its relay map, [iroh] relays (H2 §10.3): {}",
+            errors.join("; ")
+        ))
+    }
+}
+
 /// Completes on SIGINT (Ctrl-C) or SIGTERM.
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -241,5 +279,81 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => tracing::info!("SIGINT received, shutting down"),
         () = term => tracing::info!("SIGTERM received, shutting down"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use p2pc_net::relays::{Finding, RelayMapProblem};
+
+    use super::*;
+
+    fn relays(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    /// H2 §10.3: the hub's map, n0's public relays by default, is one phones can use.
+    #[test]
+    fn a_relay_map_of_https_names_is_accepted() {
+        assert!(check_hub_relays(&[]).is_ok(), "n0's public relays");
+        assert!(check_hub_relays(&relays(&["https://relay.example.invalid/"])).is_ok());
+        assert!(
+            check_hub_relays(&relays(&[
+                "https://relay.example.invalid/",
+                "https://use1-1.relay.n0.iroh.link./"
+            ]))
+            .is_ok()
+        );
+    }
+
+    /// H2 §10.3: every relay of the hub's map must be one a phone's browser can use, since iroh picks the home relay
+    /// from the whole map. The refusal names every problem, by its code.
+    #[test]
+    fn a_relay_a_phone_cannot_use_refuses_the_start() {
+        for bad in [
+            "http://relay.example.invalid/",
+            "http://localhost:3340/",
+            "https://127.0.0.1/",
+            "https://192.0.2.10/",
+            "https://relay.example.invalid/relay",
+        ] {
+            let err = check_hub_relays(&relays(&["https://relay.example.invalid/", bad]))
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("cannot start: "), "{bad}: {err}");
+            assert!(err.contains("[iroh] relays"), "{bad}: {err}");
+            assert!(err.contains("relay_"), "{bad}: {err}");
+        }
+        let err = check_hub_relays(&relays(&[
+            "http://a.example.invalid/",
+            "https://b.example.invalid/relay",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("relay_not_browser_reachable") && err.contains("relay_invalid_url"),
+            "{err}"
+        );
+    }
+
+    /// What is not an error is logged, and refuses nothing.
+    #[test]
+    fn a_warning_does_not_refuse_the_start() {
+        let report = RelayMapReport {
+            relays: Vec::new(),
+            findings: vec![Finding {
+                problem: RelayMapProblem::NoAddressDiscovery { unknown: 1 },
+                severity: Severity::Warning,
+            }],
+        };
+        assert!(relay_map_verdict(&report).is_ok());
+        let mut refused = report.clone();
+        refused.findings.push(Finding {
+            problem: RelayMapProblem::NoRelay,
+            severity: Severity::Error,
+        });
+        let err = relay_map_verdict(&refused).unwrap_err().to_string();
+        assert!(err.contains("relay_none"), "{err}");
+        assert!(!err.contains("relay_no_address_discovery"), "only the errors: {err}");
     }
 }
