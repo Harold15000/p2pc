@@ -116,8 +116,13 @@ def _check_listed(c: h2core.CheckScope, hub: h2local.LocalHub, paired: dict) -> 
     c.require(row.get("scopes") == SCOPES, f"scopes {row.get('scopes')!r}, not the ticket's {SCOPES}")
     c.require(row.get("revoked_at") is None, "the device is listed as revoked")
     c.require(row.get("last_seen_at"), "last_seen_at is not set after the device's requests")
-    by = row.get("paired_by") or {}
-    c.require(by.get("kind") == "key" and str(by.get("id", "")).startswith("key_"), f"paired_by {by!r}, not the admin key")
+    # The admin key minted the ticket: GET /v1/whoami names its principal, {"kind": "key", "id": <its key id>}.
+    status, me = hub.api("GET", "/v1/whoami")
+    admin = me.get("principal") if status == 200 and isinstance(me, dict) else None
+    c.evidence["admin"] = admin
+    c.require(admin, f"GET /v1/whoami with the admin key answered {status} without a principal")
+    by = row.get("paired_by")
+    c.require(by == admin, f"paired_by {by!r}, not the admin key that minted the ticket ({admin!r})")
 
 
 def run(ctx) -> h2core.Result:

@@ -1744,5 +1744,30 @@ class RealRevocation(unittest.TestCase):
         self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
 
 
+@unittest.skipUnless(
+    _built("p2pc-server", "p2pc-device-test-client"),
+    "needs target/debug/p2pc-server and p2pc-device-test-client: cargo build -p p2pc-server && "
+    "cargo build -p p2pc-device --features test-client --bin p2pc-device-test-client",
+)
+class RealPairing(unittest.TestCase):
+    def test_ac_h2_3_scripted_part_passes_and_its_manual_parts_are_not_run(self):
+        import ach2_03_pair_phones as ac3
+
+        ctx = _real_context()
+        try:
+            res = ac3.run(ctx)
+        finally:
+            ctx.close()
+        listed = next(c for c in res.checks if c.name == ac3.DEVICES)
+        self.assertEqual(listed.status, h2core.PASS, listed.reason)
+        # paired_by is the principal of the admin key that minted the ticket, as GET /v1/whoami names it.
+        self.assertEqual(listed.evidence["device"]["paired_by"], listed.evidence["admin"])
+        self.assertEqual(listed.evidence["admin"]["kind"], "key")
+        manual = [(c.status, c.reason) for c in res.checks if c.name.endswith("(manual)")]
+        self.assertEqual(manual, [(h2core.MANUAL, h2core.NOT_RUN)] * len(ac3.PROTOCOLS))
+        self.assertEqual(res.status, h2core.MANUAL)
+        self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
+
+
 if __name__ == "__main__":
     unittest.main()
