@@ -30,7 +30,7 @@ function templatePage(ui: Template["ui"]): string | null {
 function HomePage({ app }: PageProps): JSX.Element {
   const hubName = serverOf(app.state)?.hubName ?? app.device?.paired?.hubName ?? "";
   const nodes = usePoll(app, (api) => api.nodes(), EVERY_MS);
-  const services = usePoll(app, (api) => api.jobs({ kind: "service", limit: 50 }), EVERY_MS);
+  const services = usePoll(app, (api) => api.liveJobs("service"), EVERY_MS);
   const templates = usePoll(app, (api) => api.templates(), EVERY_MS);
   return (
     <div class="home">
@@ -83,10 +83,10 @@ function Pcs({ nodes }: { nodes: Poll<Node[]> }): JSX.Element {
   );
 }
 
-function Running(props: { jobs: Poll<{ items: Job[] }>; nodes: Node[] | null; templates: Template[] }): JSX.Element {
+function Running(props: { jobs: Poll<Job[]>; nodes: Node[] | null; templates: Template[] }): JSX.Element {
   const { jobs, nodes, templates } = props;
   if (jobs.value === null) return jobs.error === null ? <Loading /> : <p class="muted">{readFailed(jobs.error)}</p>;
-  const running = jobs.value.items.filter((job) => job.template !== null && !isTerminal(job.status));
+  const running = jobs.value.filter((job) => job.template !== null && !isTerminal(job.status));
   if (running.length === 0) return <p class="muted">Nothing is running</p>;
   return (
     <ul class="cards running">

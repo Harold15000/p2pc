@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The private chat's service as the chat page follows it (H2 §9.4, §7.6): the template, the newest instance this
-// device can see (its template view, §5.5) and, while it waits, the PCs. They are read again every 5 s while the
-// service moves along and every 30 s otherwise. "Restart" stops a live instance and launches a new one once it has
-// ended: a launch while an instance is live would return that instance (`singleton`).
+// The private chat's service as the chat page follows it (H2 §9.4, §7.6): the template, the instance this device can
+// see (its template view, §5.5) — the live one, looked up by its state, else the newest that ended — and, while it
+// waits, the PCs. They are read again every 5 s while the service moves along and every 30 s otherwise. "Restart"
+// stops a live instance and launches a new one once it has ended: a launch while an instance is live would return
+// that instance (`singleton`).
 
 import { useEffect, useRef, useState } from "preact/hooks";
 
@@ -78,9 +79,12 @@ export interface ChatService {
   restart(): void;
 }
 
+const isChat = (job: Job): boolean => job.template?.id === CHAT_TEMPLATE;
+
 async function readInstance(api: HubApi): Promise<{ job: Job | null; nodes: Node[] | null }> {
-  const page = await api.jobs({ kind: "service", limit: 50 });
-  const latest = page.items.find((job) => job.template?.id === CHAT_TEMPLATE) ?? null;
+  // The live instance, however many services ended since it started; else the newest that ended, to say why.
+  const live = (await api.liveJobs("service")).find(isChat) ?? null;
+  const latest = live ?? (await api.jobs({ kind: "service", limit: 50 })).items.find(isChat) ?? null;
   if (latest === null) return { job: null, nodes: null };
   // The list leaves out the service view: a live instance is read whole.
   const job = isTerminal(latest.status) ? latest : await api.job(latest.id);

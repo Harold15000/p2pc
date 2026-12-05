@@ -172,6 +172,19 @@ describe("starting the chat (§9.4)", () => {
     await page.shows("Your daily limit does not allow Private AI chat");
   });
 
+  it("finds the running instance however many services ended since it started", async () => {
+    const { page } = await chat((cloud) => {
+      ready(cloud);
+      // An admin device sees every service of its project: 60 newer ones have ended since.
+      for (let i = 0; i < 60; i++) {
+        const ended = cloud.addJob({ name: `Notebook ${i}`, status: "cancelled", reason: "stopped" });
+        delete ended.spec.template;
+      }
+    });
+    await whenReady(page);
+    expect(page.text()).not.toContain("Start the chat");
+  });
+
   it("says when the hub does not offer the chat", async () => {
     const { page } = await chat((cloud) => {
       cloud.templates = [];

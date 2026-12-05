@@ -64,6 +64,26 @@ describe("jobs", () => {
     expect(lastPath()).toBe("/v1/jobs?cursor=a%26b%3Dc");
   });
 
+  it("lists the live jobs of a kind state by state, page after page, newest first", async () => {
+    const running = cloud.addJob({ status: "running", created_at: "2026-11-30T08:00:00Z" });
+    // 150 newer services that are waiting: more than one page of that state.
+    const queued = Array.from({ length: 150 }, (_, i) =>
+      cloud.addJob({ status: "queued", created_at: `2026-12-01T09:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z` }),
+    );
+    const assigned = cloud.addJob({ status: "assigned", created_at: "2026-12-01T09:59:00Z" });
+    for (let i = 0; i < 60; i++) cloud.addJob({ status: "cancelled", reason: "stopped" });
+    cloud.addBatchJob({ status: "running" });
+    const live = await api.liveJobs("service");
+    expect(live.map((job) => job.id)).toEqual([assigned.id, ...queued.map((job) => job.id).reverse(), running.id]);
+    const asked = hub.requests.map((request) => request.path).filter((path) => path.startsWith("/v1/jobs?"));
+    expect(asked).toEqual([
+      "/v1/jobs?kind=service&status=queued&limit=100",
+      "/v1/jobs?kind=service&status=queued&limit=100&cursor=100",
+      "/v1/jobs?kind=service&status=assigned&limit=100",
+      "/v1/jobs?kind=service&status=running&limit=100",
+    ]);
+  });
+
   it("reads a job's service view: its health and the hub's model download", async () => {
     const job = cloud.addJob({ status: "running", node_id: "node_gaming-pc", started_at: T0 });
     cloud.update(job.id, {

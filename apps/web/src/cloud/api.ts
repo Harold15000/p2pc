@@ -18,6 +18,10 @@ const MAX_PROBLEM_BYTES = 64 * 1024;
 const MAX_NODE_PAGES = 10;
 /** The largest page of jobs the hub serves (`limit`). */
 export const MAX_PAGE = 100;
+/** At most this many pages of each live state are read (MAX_PAGE each). */
+const MAX_LIVE_PAGES = 10;
+/** The states of a job that has not ended, in the order a job moves through them. */
+const LIVE_STATUSES = ["queued", "assigned", "running"] as const;
 
 export const JOB_STATUSES = [
   "queued",
@@ -452,6 +456,25 @@ export class HubApi {
       items: list(page.items, "items").map((job, i) => readJob(job, `items[${i}]`)),
       next: optText(page, "next_cursor", "answer"),
     };
+  }
+
+  /**
+   * The jobs of `kind` that have not ended, newest first, however many newer jobs have ended: each live state is
+   * listed with the `status` filter, at most MAX_LIVE_PAGES pages of it. The states are read in the order a job moves
+   * through them, so a job that moves on meanwhile is still found; a job read twice counts once.
+   */
+  async liveJobs(kind: JobKind): Promise<Job[]> {
+    const live = new Map<string, Job>();
+    for (const status of LIVE_STATUSES) {
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_LIVE_PAGES; page++) {
+        const read = await this.jobs({ kind, status, limit: MAX_PAGE, cursor });
+        for (const job of read.items) live.set(job.id, job);
+        if (read.next === null) break;
+        cursor = read.next;
+      }
+    }
+    return [...live.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   }
 
   /** One job, with its service view. */

@@ -79,6 +79,21 @@ describe("home (§9.2)", () => {
     expect(page.link("Open the chat").getAttribute("href")).toBe("#/chat");
   });
 
+  it("shows a running service however many services ended since it started", async () => {
+    const page = await home((cloud) => {
+      cloud.addJob({ status: "running", started_at: "2026-12-01T09:00:00Z" });
+      // An admin device sees every service of its project: 60 newer ones have ended since.
+      for (let i = 0; i < 60; i++) {
+        const ended = cloud.addJob({ name: `Notebook ${i}`, status: "cancelled", reason: "stopped" });
+        delete ended.spec.template;
+      }
+    });
+    await page.until(() => page.root.querySelector(".running li") !== null, "the running service");
+    const running = [...page.root.querySelectorAll(".running li")];
+    expect(running).toHaveLength(1);
+    expect(running[0]?.textContent).toContain("Private AI chat");
+  });
+
   it("says so when nothing is running", async () => {
     const page = await home();
     await page.shows("Nothing is running");
