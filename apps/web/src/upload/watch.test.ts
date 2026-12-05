@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { beforeEach, describe, expect, it } from "vitest";
+
+import type { HubSession } from "../hub/session";
+import { BlobHub, Ticks, bytesResponse, sessionWith, turnsUntil } from "./testing";
+import { type Transcription, readTranscription } from "./transcribe";
+import { JobWatch, POLL_MS, type WatchState } from "./watch";
+
+let hub: BlobHub;
+let session: HubSession;
+let phone: string;
+let ticks: Ticks;
+let states: WatchState[];
+let watch: JobWatch;
+
+beforeEach(async () => {
+  hub = new BlobHub();
+  ({ session, phone } = await sessionWith(hub));
+  ticks = new Ticks();
+  states = [];
+  watch = new JobWatch({ hub: session, wait: ticks.wait }, (state) => void states.push(state));
+});
+
+/** How often the hub was asked for the list. */
+function asked(): number {
+  return hub.requests.filter((r) => r.path.startsWith("/v1/jobs?")).length;
+}
+
+const statuses = (): string[] => watch.state.jobs.map((job) => job.status);
+
+async function view(id: string): Promise<Transcription> {
+  const read = await readTranscription(session, id);
+  if (!read.ok) throw new Error(read.problem);
+  return read.job;
+}
+
+describe("JobWatch (H2 §9.4: the job survives the tab)", () => {
+  it("shows the jobs from GET /v1/jobs, and asks no more when every one of them is over", async () => {
+    expect(watch.state).toEqual({ jobs: [], loaded: false, problem: null });
+    hub.succeed(hub.addJob(phone), "Hello.");
+    hub.move(hub.addJob(phone), "failed", { exitCode: 1 });
+    watch.start();
+    await turnsUntil(() => watch.state.loaded, "the list");
+    expect(statuses()).toEqual(["failed", "succeeded"]);
+    expect(watch.state.problem).toBeNull();
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+    expect(asked()).toBe(1);
+    expect(states.at(-1)).toBe(watch.state);
+  });
+
+  it("asks again every few seconds while a job is not over, and stops when it is", async () => {
+    const job = hub.addJob(phone);
+    watch.start();
+    await ticks.next();
+    expect(statuses()).toEqual(["queued"]);
+    expect(ticks.lastMs).toBe(POLL_MS);
+
+    hub.move(job, "running");
+    ticks.tick();
+    await ticks.next();
+    expect(statuses()).toEqual(["running"]);
+
+    hub.succeed(job, "Hello.");
+    ticks.tick();
+    await turnsUntil(() => statuses()[0] === "succeeded", "the end of the job");
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+    expect(asked()).toBe(3);
+  });
+
+  it("lists a job that was just launched at once, and follows it even when the hub's list does not hold it", async () => {
+    watch.start();
+    await turnsUntil(() => watch.state.loaded, "the list");
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+
+    // The list's first page holds other jobs only.
+    const job = hub.addJob(phone);
+    hub.instead.set("jobs", () => bytesResponse(200, new TextEncoder().encode(JSON.stringify({ items: [] }))));
+    watch.follow(await view(job.id));
+    expect(statuses()).toEqual(["queued"]);
+
+    await ticks.next();
+    hub.move(job, "running");
+    ticks.tick();
+    await ticks.next();
+    expect(statuses()).toEqual(["running"]);
+    expect(hub.requests.at(-1)?.path).toBe(`/v1/jobs/${job.id}`);
+
+    hub.succeed(job, "Hello.");
+    ticks.tick();
+    await turnsUntil(() => statuses()[0] === "succeeded", "the end of the job");
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+  });
+
+  it("lists a followed job once, with the hub's state of it", async () => {
+    const job = hub.addJob(phone);
+    const launched = await view(job.id);
+    hub.move(job, "running");
+    watch.follow(launched);
+    expect(statuses()).toEqual(["queued"]);
+    await ticks.next();
+    expect(watch.state.jobs.map((j) => [j.id, j.status])).toEqual([[job.id, "running"]]);
+    // Following it again changes nothing, and does not go back to an older state.
+    watch.follow(launched);
+    expect(watch.state.jobs.map((j) => [j.id, j.status])).toEqual([[job.id, "running"]]);
+  });
+
+  it("drops a followed job that the hub no longer shows", async () => {
+    const job = hub.addJob(phone);
+    hub.instead.set("jobs", () => bytesResponse(200, new TextEncoder().encode(JSON.stringify({ items: [] }))));
+    watch.follow(await view(job.id));
+    await ticks.next();
+    expect(statuses()).toEqual(["queued"]);
+    hub.refusals.set("job", { status: 404, code: "not_found" });
+    ticks.tick();
+    await turnsUntil(() => watch.state.jobs.length === 0, "the job to go");
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+  });
+
+  it("keeps what it has, and asks again, while the hub cannot be reached", async () => {
+    const job = hub.addJob(phone);
+    hub.move(job, "running");
+    watch.start();
+    await ticks.next();
+
+    hub.reachable = false;
+    ticks.tick();
+    await ticks.next();
+    expect(watch.state).toMatchObject({ loaded: true, problem: "hub_unreachable" });
+    expect(statuses()).toEqual(["running"]);
+
+    hub.reachable = true;
+    hub.succeed(job, "Hello.");
+    ticks.tick();
+    await turnsUntil(() => watch.state.problem === null, "the hub to answer");
+    expect(statuses()).toEqual(["succeeded"]);
+  });
+
+  it("asks again by itself before the first answer too", async () => {
+    hub.reachable = false;
+    watch.start();
+    await ticks.next();
+    expect(watch.state).toEqual({ jobs: [], loaded: false, problem: "hub_unreachable" });
+    hub.reachable = true;
+    ticks.tick();
+    await turnsUntil(() => watch.state.loaded, "the list");
+    expect(watch.state.problem).toBeNull();
+  });
+
+  it("does not repeat an asking that the same answer would follow, until it is told to", async () => {
+    hub.addJob(phone);
+    hub.refusals.set("jobs", { status: 403, code: "forbidden" });
+    watch.start();
+    await turnsUntil(() => watch.state.problem !== null, "the refusal");
+    expect(watch.state).toEqual({ jobs: [], loaded: false, problem: "not_allowed" });
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+    expect(asked()).toBe(1);
+
+    hub.refusals.clear();
+    watch.refresh();
+    await ticks.next();
+    expect(watch.state).toMatchObject({ loaded: true, problem: null });
+    expect(statuses()).toEqual(["queued"]);
+  });
+
+  it("asks once however often it is started", async () => {
+    hub.addJob(phone);
+    watch.start();
+    watch.start();
+    await ticks.next();
+    watch.start();
+    await ticks.settled();
+    expect(asked()).toBe(1);
+    expect(ticks.waiting).toBe(1);
+  });
+
+  it("says nothing more once it is stopped, and leaves no wait behind", async () => {
+    const job = hub.addJob(phone);
+    watch.start();
+    await ticks.next();
+    const before = states.length;
+    watch.stop();
+    hub.move(job, "running");
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+    expect(states).toHaveLength(before);
+    expect(asked()).toBe(1);
+
+    // Stopped while the hub is asked: its answer is not shown.
+    watch.start();
+    watch.stop();
+    await ticks.settled();
+    expect(states).toHaveLength(before);
+    expect(statuses()).toEqual(["queued"]);
+  });
+});
