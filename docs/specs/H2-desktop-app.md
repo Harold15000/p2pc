@@ -704,8 +704,13 @@ the stream with the error code `unsupported_stream` (QUIC code 3), never the con
   5 s; the agent does not look at health (the hub does, `409 service_not_ready`).
 - **Limits.** Per agent connection: at most 256 concurrent port streams and 8 concurrent blob fetches (a ninth waits
   for a slot, at most the 30 s stream idle limit, and is then reset). Per service
-  lease: at most 64 concurrent port streams (`too_many_connections` beyond that). QUIC stream limits are set so that
-  the control stream and uploads can always open (the port budget is below the connection's stream limit).
+  lease: at most 64 concurrent port streams (`too_many_connections` beyond that). QUIC counts the streams each side
+  opens apart, so the hub's port streams never take the credit of the agent's control stream, uploads and blob
+  fetches: the hub grants those 32 streams once the agent's `Join` or `Hello` went through (§10.5). The hub opens port
+  streams within what the agent's endpoint grants it, iroh's default of 100 at once, so in H2 that grant, not the
+  budget of 256, bounds the open port streams of one agent connection: one more waits for QUIC credit within the 45 s
+  of §7.4, then gets `502 node_unreachable`. *Decision (T2-62):* the agent keeps iroh's default, and 256 stays the
+  hub's own cap; 64 per service lease keeps one service far below both.
 - **Port stream end.** A clean end of either side is propagated as a QUIC stream finish; a reset as a reset, except
   that a reset by the service reaches the hub as a finish (the unix hop of §11.2 carries no reset). Idle port
   streams are **not** timed out on the agent connection (a chat may idle for minutes); the service's `idle_timeout_s`
@@ -763,7 +768,10 @@ first phone that opens it:
   - **Reserved for `admin`:** 32 of the 96 (`device_stream_admin_reserve`) are usable only by devices with the `admin`
     scope, so paired phones, together, hold at most 64 and can never take the slots of the hub PC's app, which is how
     a device gets revoked. The reserve must be at least `device_streams_per_device`, and below the budget.
-  - **Refused streams:** a stream beyond one of these caps is reset with QUIC code 1, and the connection stays.
+  - **Refused streams:** a stream beyond one of these caps is reset with QUIC code 1, and the connection stays. For
+    that, QUIC must let the stream open: once checked, a device connection is granted twice the per-device cap in QUIC
+    streams (32 by default), so a stream beyond a cap opens and is refused at once instead of waiting for credit
+    (§10.5).
   - **Idle limits:** a streaming route keeps H1's 60 s idle limit; an upgraded port connection on `p2pc/device/1`
     closes after `port_idle_s` (default 600 s, §7.4) with no byte in either direction (the web app opens a new one
     per chat request). A misbehaving phone that leaves streams open therefore gives them back within 10 minutes, and
@@ -909,7 +917,18 @@ The Lease frame limit (1 MiB, H1 §6) still applies to the whole job; blob input
   so the idle cancel also waits before the first try; once the job has ended, only `done` or `failed` is shown);
   `health` is `null` while the service is not running; `idle_deadline` is `null` while a connection is open or when
   `idle_timeout_s` is `null`; `deadline` is when `timeout_s` ends the current attempt; `cap_deadline` is when today's
-  cap reservation runs out (§12), `null` for an uncapped principal. `GET /v1/jobs` gains the filter `kind`.
+  cap reservation runs out (§12), `null` for an uncapped principal. `GET /v1/jobs` gains the filter `kind`, and its
+  `status` may repeat (`status=queued&status=running`): any of these states, a state given twice counts once, and one
+  value that is not a state is a `422`. Every other parameter comes at most once; a repeat is a `400`.
+- **Why a queued job waits.** Beside `reason`, whose text is unchanged, a `queued` job that the hub has looked at
+  carries `reason_code` (optional and additive; left out otherwise): one of `no_matching_node`, `pending_approval`,
+  `missing_capability`, `no_volume_space`, `waiting_for_volume_node`, `no_gpu_node_online`, `no_node_online`,
+  `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or `not_accepted`. When several apply, the hub names what
+  the owner can act on first, when no node is eligible (`pending_approval`, then `missing_capability`, then
+  `no_volume_space`, else `no_matching_node`); otherwise the eligible node closest to running the job: `offer_cooldown`,
+  then `gpu_busy` or `node_busy`, then `node_paused`, else `no_gpu_node_online` or `no_node_online`.
+  `waiting_for_volume_node` comes from the affinity wait above, and `not_accepted` from H1's offer cap. A newer hub may
+  add codes: a client shows a code it does not know as "waiting". The web app may word a queued job (§9.4) from it.
 
 ### 7.3 Endpoints added
 
@@ -1000,7 +1019,8 @@ No endpoint returns blob contents: the hub is not a file store.
 - **Client helpers.** `p2pc service connect <job> --port <p> [--listen 127.0.0.1:<local>]` listens locally and opens
   one upgraded connection per accepted TCP connection; the Python SDK has `client.services.connect(job, port)` (a
   context manager returning a local port); the web app and the desktop app use `p2pc-device`'s
-  `open_port(job, port, wait_ready) → duplex stream` (`wait_ready` is the route's `?wait_ready=true`).
+  `open_port(job, port, wait_ready) → duplex stream` (`wait_ready` is the route's `?wait_ready=true`). A device waits
+  5 s longer than the hub for the hub's answer to a port request: 50 s, and 80 s with `wait_ready` (30 s plus 45 s).
 - **What the hub sees.** The hub relays service bytes in clear text between two encrypted transports. It is the owner's
   own hub, inside the owner's own PC; §15.2 lists it anyway.
 
@@ -1266,7 +1286,7 @@ output) apply to every new command.
 | 2a | **Install WSL** (only if missing or too old) | Explains why, then runs `wsl.exe --install --no-distribution` **elevated** (one UAC prompt) [S6]. If the Virtual Machine Platform had to be enabled (exit 3010 or 1641, or WSL still missing after an install that exited 0), asks for the **one reboot** and registers a `HKCU\…\RunOnce` entry so the app reopens at step 2 after it. | 1-2 min + reboot |
 | 3 | **Share** | Three controls: CPU cores (1 … the WSL VM's processors), RAM (1 GiB … the WSL VM's memory, which WSL caps at 50 % of the host's RAM by default [S7]; the app never edits `.wslconfig`, H1 §9.0), GPU on/off (only if the node reports an offerable GPU), and one "Disk space for P2PC" control, the share `D` for jobs and volumes (disk arithmetic below). A "Keep this PC awake while sharing" switch (§8.6). Meanwhile the image is verified and imported (`wsl --import … --version 2`). | 30-90 s (import < 1 min, H1 deploy README) |
 | 4 | **Create or join** | "Create my cloud" (first PC) or "Join my cloud" (§5.4). Create, in this order: computes the hub's blob quota (below), runs `p2pc-server init --owner-device <the app's device NodeId> --label …`, writes the quota into `server.toml`, writes `hub.enabled` and enables and starts the scheduled task (registered disabled until then), names the hub with `PATCH /v1/server {hub_name: "My cloud"}`, makes a join token with `pre_approved: true` over the app's own device connection (so the hub PC's own node is `approved` at once, §5.4), joins the local agent through stdin, and restarts `p2pc-run` so the enrolled agent runs. "Try again" resumes at the sub-step that failed. | 15-30 s |
-| 5 | **Add my phone** | A QR code with a pairing ticket (phone profile, 10 min), the web app URL as text, and "Skip for now". Shows "Paired: <platform>" when it happens. | 30-60 s |
+| 5 | **Add my phone** | A QR code with a pairing ticket (phone profile, 10 min), the web app URL as text, and "Skip for now". Lists each phone that paired with the code as "Paired: <platform> — not you? Revoke" (§5.3 step 5); once one is paired and not revoked, "Skip for now" reads "Continue". | 30-60 s |
 | — | **Ready** | "Your cloud is ready", the PC list, the phone list, and (hub PC) the sentence of §8.6. | — |
 
 - **Disk arithmetic.** P2PC's disk use on a PC has four parts, all on the profile's drive (the distro's virtual disk):
@@ -1442,7 +1462,7 @@ and the handling of a failed-upgrade backup.
 | `disk_low` | < 20 GiB free | How much is needed | Stays at 2 |
 | `image_download_failed` / `image_hash_mismatch` | Network, or a corrupt or tampered file | "Try again"; a mismatch is never retried silently | Stays at 3 |
 | `import_failed` | `wsl --import` error | WSL's message (sanitized), "Try again" | Stays at 3 |
-| `distro_unhealthy` | Boot status or isolation checks fail (H1 `p2pc-test-distro` subset) | Which check | `attention` (during first run: stays at step 3) |
+| `distro_unhealthy` | Boot status or isolation checks fail (H1 `p2pc-test-distro` subset) | During first run, the checks that failed; afterwards "A check of P2PC's Linux environment on this PC failed." (the node's status names no check) | `attention` (during first run: stays at step 3) |
 | `hub_unreachable` | Joined PC cannot reach the hub | "Your hub PC is off or offline" | `attention`, retries |
 | `hub_gone` | `hub_unreachable` without a break for 14 days | "Your cloud is gone: remove P2PC from this PC, or join another cloud" | The app stops the watchdog (H1 `-Stop`: task disabled, distro terminated) and offers "Remove" (the uninstaller) or "Join another cloud" (§5.4). It never retries on its own again. |
 | `join_pending` | The node enrolled but is `pending_approval` (§5.5) | "Approve this PC in the P2PC app on your hub PC", with the node phrase the hub PC shows | Waits; leaves the state on `NodeApproved` or the next `Welcome` |
@@ -1493,8 +1513,12 @@ covers the hub PC's own token.
   dependency. *Decision (2026-12-04):* Preact over Svelte for its smaller runtime and plain-TypeScript components. No
   CDN, no remote fonts, no third-party script. `npm ci --ignore-scripts` with a lockfile; the licenses of all npm
   dependencies, build tools included, are checked like `deny.toml`.
-- **Shared with the desktop app** (D3): the same components and pages; the desktop build swaps the WASM transport for
-  Tauri commands into the native `p2pc-device`.
+- **Shared with the desktop app** (D3): one code base; the desktop build swaps the WASM transport for Tauri commands
+  into the native `p2pc-device`. In H2 the window carries the desktop pages of `apps/web/src/desktop/` (first run,
+  This PC, join, Settings and the uninstaller), not the hub pages (home, jobs, chat, transcribe, uploads), whose shell
+  is built around the browser's session. *Decision (T2-48):* a later task may bring the hub pages into the window, once
+  the window's transport limits behave as the browser's (today it drops an unread answer past 6, and a reloaded
+  page's ports and uploads keep their slots); until then they are used from a phone or a browser.
 - **Browsers (H, E9 decides):** iOS/iPadOS Safari 17+ (home-screen web app), Chrome on Android 120+, current desktop
   Chrome, Edge, Firefox and Safari. Required: WebAssembly, WebSocket, IndexedDB, WebCrypto AES-GCM,
   `crypto.getRandomValues`.
@@ -1668,12 +1692,16 @@ that load it. Mitigations, none of them complete:
 | Path | Transport | Notes |
 |---|---|---|
 | Phone ↔ hub | Always through a relay, over WebSocket (wss) | Browsers cannot send UDP, so there is no direct path; the relay cannot decrypt [S1]. |
-| Desktop app (hub PC) ↔ hub | iroh, local | Same machine. |
+| Desktop app (hub PC) ↔ hub | iroh, through the hub's relays in H2 | Same machine, but no local path in H2 (O-17). |
 | Agent ↔ hub | iroh, direct when possible, else relay | E4 measured a WSL2-NAT node with no direct path to a LAN peer: relay, about 97 ms and 9 Mbit/s on n0's relay (H1 §10). |
 | Hub ↔ node for service ports and blobs | the agent's existing connection | Local when the service runs on the hub PC (the common case). |
 | Node → internet (model downloads) | the job's egress proxy (H1 §9) | Never through our relay. |
 
 A chat needs well under 100 kbit/s; a blob upload is bounded by the relay (§7.5). E9 measures both on our relay.
+
+On the hub PC the app dials its own hub through the hub's relays, so "Create my cloud", the controls, uninstall step 1
+and template bundle delivery (§14.1) need the internet and the relay there. A loopback path is O-17 (H3): it needs one
+reviewed change of the listening rule (§4.3, ADR-016 and CONTRIBUTING hard rule 4) before any code.
 
 ### 10.2 Our relay on an HTTP-only platform
 
@@ -1715,6 +1743,10 @@ A chat needs well under 100 kbit/s; a blob upload is bounded by the relay (§7.5
   phone reaches the hub through the hub's relay. In the official deployment the hub's relay map is our HTTP relay
   only; agents dial the hub through it whatever their own home relay is. **(H)** iroh 1.x picks a home relay from its
   map by latency and connects a dialler through the target's home relay; E12 verifies both with a mixed map.
+  `p2pc-server serve` checks this at start and refuses to start on an error. It checks every relay of the map, since
+  iroh picks the home relay from the whole map: each must be an `https` DNS name, so a plain `http` or loopback relay
+  (a node's development relay, `deploy/relay/`) is refused in a hub's map. The hub does not know the web build's relay
+  list, so the start check covers browser reach only, not the CSP; a mismatch shows when a phone fails to connect.
 - **Beta:** every endpoint uses n0's relays; the official web app's CSP allows them. This satisfies both rules.
 
 ### 10.4 Exposure
@@ -1765,6 +1797,21 @@ exception it needs, in force since O-16 (below).
   - `p2pc/device/1`: nothing from a NodeId that is not a live device: the connection is closed with `not_paired`
     right after the handshake (§5.5), under the pre-auth limits of §6.3 (32 unchecked connections, 5 s, 10
     `not_paired` a minute per NodeId).
+- **What a peer may send before it is checked** (R-17). At the handshake the endpoint grants every peer 4
+  bidirectional streams, no unidirectional one, 64 KiB unread across the connection and 512 KiB unread per stream.
+  Each handler widens its connection once the peer is checked: an agent after its `Join` or `Hello` (32 streams, and a
+  window with room for them and the 256 port streams the hub may open toward it: 288 streams of 512 KiB, 144 MiB), a
+  device after its check (twice its per-device stream cap, and the window of that cap: 16 streams, 8 MiB), and a
+  `p2pc/http/1` connection once admitted (twice its cap of 64 streams, and the window of two streams, 1 MiB);
+  `p2pc/pair/1` keeps the handshake's limits. A device or tunnel connection gets twice its cap in QUIC streams so that
+  a stream beyond the cap opens and is refused at once (§6.3) instead of waiting for credit.
+  - *Decision (T2-62):* QUIC cannot set the window of one stream per connection, so the 512 KiB per stream holds for
+    known peers too: about 40 Mbit/s per stream at a 100 ms round trip, under the library's 1.25 MB.
+  - *Decision (T2-62):* a `p2pc/http/1` connection has no credential of its own (each request carries a key), so it
+    gets only the window of two streams: at the tunnel's caps (8 connections per NodeId, 256 in all) a peer with no
+    key can make the hub keep at most 8 MiB per NodeId and 256 MiB in all. Two streams the hub cannot pass on fill
+    that window, and the connection's other streams wait as long as they stay full (a port connection whose service
+    stops reading but keeps writing is never idle, so `port_idle_s` does not end it); only that peer's connection waits.
 - **Hard rule 4 and H1 §10: a bounded exception for the hub PC (ADR-016, in force since O-16).**
   Hard rule 4 says nodes never listen on the network, and H1 §10 that nodes never listen on a TCP or UDP port
   reachable from outside beyond what iroh needs for outbound QUIC. The hub PC is also a node, and its distro hosts the
@@ -2114,7 +2161,8 @@ Volumes rest on the exception to hard rule 3 (§4.3, ADR-015 **Accepted**), in f
 - **Interruptions.** An upgrade stops the distro: running jobs are lost and retried (H1), services restart per §7.2,
   and on the hub PC the phone loses the cloud for about a minute **(H)**. If anything runs, the app asks: "Update now",
   "Tonight at 03:00" (local time) or "Later" (at most 72 h, then it updates at the next moment with nothing running).
-  `p2pc-agent status --json` reports no running work, so a running agent, or an unknown status, counts as something
+  The app reads `running_leases` in `p2pc-agent status --json`: `0` means nothing runs, also when no agent runs;
+  `null` (an agent runs but its leases file cannot be read) and a missing field (an older agent) count as something
   running.
 - **Order: hub first.** H1 upgrades servers before agents. The hub PC's app upgrades its distro (hub and local agent)
   as soon as it can. A joined PC's app reads the hub version (`Welcome.server_version`, shown by
@@ -2127,7 +2175,7 @@ Volumes rest on the exception to hard rule 3 (§4.3, ADR-015 **Accepted**), in f
 |---|---|---|
 | hub ↔ agent | agent ≥ hub's `min_agent_version` (H1); hub ≥ the image's `min_server_version`; an agent newer than its hub sends only what the hub knows (H1) | `agent_too_old` exit 6 (H1); the joined PC waits (§14.2) |
 | app ↔ distro | the app manages exactly the image version it pins; it never downgrades a distro | a distro newer than the app (another tool upgraded it) → the app updates itself first |
-| web app ↔ hub | `GET /v1/server` returns `api_version` and `min_web_version`; each web build's signed manifest carries `min_hub_version` (§9.6), raised only by a change the older hubs cannot serve, and the build works with every hub at or above it, using a newer hub's features only when `api_version` says the hub has them | web app too old → it reloads to update; hub below the build's `min_hub_version` → the web app shows "Update the P2PC app on your hub PC" and sends nothing but `GET /v1/server`, and the hub PC's app says so after its verification (§9.6); hub too old for one feature → that feature shows the same message |
+| web app ↔ hub | `GET /v1/server` returns `api_version` and `min_web_version` (from the hub's `[devices] min_web_version`: absent by default, and then left out, so every web build is served; a value that is not semver fails the config load); each web build's signed manifest carries `min_hub_version` (§9.6), raised only by a change the older hubs cannot serve, and the build works with every hub at or above it, using a newer hub's features only when `api_version` says the hub has them | web app too old → it reloads to update; hub below the build's `min_hub_version` → the web app shows "Update the P2PC app on your hub PC" and sends nothing but `GET /v1/server`, and the hub PC's app says so after its verification (§9.6); hub too old for one feature → that feature shows the same message |
 | template bundle ↔ hub | `min_hub_version` and the high-water `bundle_version` (§7.6) | the hub ignores the bundle and keeps the highest bundle it may serve; below the high-water mark it serves none (`templates_unavailable`) |
 | device protocol | ALPN `p2pc/device/1` (and `/pair/1`, `/invite/1`); a breaking change takes `/2` and the hub serves both for one release | a phone on `/1` after the hub dropped it → "Update the web app" |
 
@@ -2281,7 +2329,7 @@ start.
 | T2-41 | WSL image: hub in the distro | — | `deploy/wsl/` (`build-rootfs.sh`, `p2pc-run`, `test-distro.sh`, `install.ps1` upgrade list) | §8.5: `p2pc-server` in the image, `p2pc-run`, `hub.enabled`, upgrade carries `/var/lib/p2pc-server`. |
 | T2-42 | Tauri app shell | T2-00 | `apps/desktop` (`src-tauri` core, tray, single instance, autostart, capabilities, DPAPI key) | §8.1, §8.4 states, §8.9. Embeds a placeholder UI until T2-31 lands. |
 | T2-43 | First run | T2-40, T2-41, T2-42, T2-10 | `apps/desktop` `setup/` module and the setup pages in `apps/web/src/desktop/` | §8.2 steps 1-5 (including the opt-in choice of step 1, the disk arithmetic, the hub's blob quota and the `pre_approved` token of the hub PC's own node at "Create my cloud"), `setup.json` resume, §8.8 errors, the mirrored-networking warning (§10.5). |
-| T2-44 | Join flow | T2-43, T2-30, E10 part 1 (done) | `apps/desktop` `invite/` module, `apps/web/src/desktop/join` | §5.4 PC side (relay-only invite listener built through `p2pc-net` with `direct_addresses = "none"`, no IP transport, with the §6.2 limits and its binding to one phone, QR with the agent NodeId and the listener commitment, the approval phrase shown after `InviteReveal`), invite text (pending by default, the explicit "Pre-approve" option on the hub PC only), hub phrase (SI-H2-16); on the hub PC, approving join requests and pending nodes with the approval and node phrases, the source device and the time; `join_pending` with the node phrase and `hub_gone` (§8.8). |
+| T2-44 | Join flow | T2-43, T2-30, E10 part 1 (done) | `apps/desktop` `invite/` module, `apps/web/src/desktop/join` | §5.4 PC side (relay-only invite listener built through `p2pc-net` with `direct_addresses = "none"`, no IP transport, with the §6.2 limits and its binding to one phone, QR with the agent NodeId and the listener commitment, the approval phrase shown after `InviteReveal`), invite text (pending by default, the explicit "Pre-approve" option on the hub PC only), hub phrase (SI-H2-16); on the hub PC, approving join requests and pending nodes with the approval and node phrases, the source device and the time; `join_pending` with the node phrase, and `hub_gone` (§8.8) with its "Remove", which starts the app's uninstaller (until then the window offers only "Join another cloud"). |
 | T2-45 | `p2pc-wsl` upgrade and uninstall; app updater | T2-43 | `crates/p2pc-wsl` (`upgrade.rs`, `uninstall.rs`), `apps/desktop` `update/`, `uninstall/`, NSIS hooks | §8.3 second half, §8.7 (the hub deletes the other nodes first; failed-upgrade backups kept unless the box is ticked), §14.1-§14.2 (opt-in automatic checks, template bundle delivery), web app verification with the signed manifest and its high-water mark (§9.6, SI-H2-22), parity test with `install.ps1` (SI-H2-15). |
 | T2-47 | Desktop wiring | T2-43, T2-45, T2-30 | `apps/desktop/src-tauri` | The app's device connection to its hub over the native `p2pc-device` (§8.2 first run steps 4-5, §8.7 uninstall step 1, §14.1 template bundles from the hub), the node controls of §8.4 through `p2pc-wsl`, status polling that drives the §8.8 states, and `[devices] web_app_origin` and the relays written at "Create my cloud"; the release pipeline's check that no Windows `.exe` imports `VCRUNTIME140.dll` (§14.4; it may touch the app job of `.github/workflows/release.yml` for this). The rest of E10 (§18) runs on it. |
 | **Infrastructure and clients lane** | | | | |
@@ -2339,6 +2387,7 @@ T2-14 and must land before T2-15. The desktop lane (T2-40 → T2-45) is about 14
 | O-14 | Privacy notice: what the relay and static host see; the GDPR role of the project. | Owner (legal) | Required before public release. |
 | O-15 | Windows 10 support in the app. | Owner | Not in the beta. |
 | O-16 | Putting the two proposed hard-rule exceptions of §4.3 in force: persistent volumes (ADR-015) and inbound iroh connections on the hub PC (ADR-016, §10.5). | Architect | **Closed (2026-11-11).** The architect accepted this spec after E11 part 1 (2026-11-10, §18 E11: an Ollama GPU service ran in the WSL2 node distro under Podman 4.9.3 with `--userns=auto`, `--cap-drop=all`, `no-new-privileges` and a CDI GPU, and `:U` did not follow a planted symlink to a root-owned file outside the volume). One separate change ("docs: put the H2 hard-rule exceptions in force (O-16)") amended CONTRIBUTING hard rule 3 and H1 §9's "Never" line, and hard rule 4 and H1 §10, together, and marked ADR-015 and ADR-016 Accepted; T2-22, T2-11, T2-41, T2-43 and T2-44 are no longer blocked by it (§17). The invite-listener clause of the listening exception is subject to E10, whose invite-listener check passed on 2026-12-05 (§18, E10 part 1). If that check fails in any later run, that clause lapses until one reviewed change amends hard rule 4, H1 §10 and ADR-016 together. A joining-PC listener with an IP transport is never covered. E11 part 2a (2026-11-12, done) showed that `:U` re-owns no target outside the volume, through links to a file and to a directory and across a remount, and that `:idmap` is not usable there, so `:U` stays; T2-22 and T2-50 wait on nothing more from E11. E11 part 2b runs after T2-22 as part of T2-60 and is a precondition of nothing. |
+| O-17 | Loopback path from the app to its hub (§10.1). | Architect | H3, after a reviewed change of §4.3 and ADR-016. |
 
 ## 19. Sources
 
