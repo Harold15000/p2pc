@@ -127,8 +127,9 @@ server {
     # location that has an add_header of its own.
 ${headers.join("\n")}
 
-    # The pages (/ and /pair), the service worker, web-manifest.json and the rest: checked with the server on every
-    # load, so that a new release reaches the browser at once.
+    # The pages (/, /pair and /invite: each a directory with the same index.html), the service worker,
+    # web-manifest.json and the rest: checked with the server on every load, so that a new release reaches the browser
+    # at once.
     location / {
         try_files $uri $uri/ =404;
         expires -1;

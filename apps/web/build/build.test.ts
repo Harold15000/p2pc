@@ -17,7 +17,7 @@ import { CACHE_PREFIX, type ShellConfig } from "../src/sw/worker";
 import { contentSecurityPolicy, securityHeaders } from "./csp";
 import { ASSET_CACHE_CONTROL, cloudflareHeaders, parseCloudflareHeaders } from "./hosts";
 import { integrityOf } from "./html";
-import { isShellFile } from "./service-worker";
+import { NAVIGATIONS, isShellFile } from "./service-worker";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RELAYS = ["https://relay.example.com"];
@@ -120,6 +120,18 @@ describe("the built web app (H2 §9.5)", () => {
     expect(text("pair/index.html")).toBe(text("index.html"));
   });
 
+  it("serves /invite, where a new PC's QR code points (§5.4 step 2), with the same page", () => {
+    expect(text("invite/index.html")).toBe(text("index.html"));
+  });
+
+  it("writes the page at exactly the paths a link opens, which web-manifest.json then lists (§9.6)", () => {
+    expect(files(out).filter((path) => path.endsWith(".html")).sort()).toEqual([
+      "index.html",
+      "invite/index.html",
+      "pair/index.html",
+    ]);
+  });
+
   it("writes the headers of §9.5 for the static host, as deploy/web/_headers has them for its relays", () => {
     expect(parseCloudflareHeaders(text("_headers"))).toEqual({
       "/*": Object.fromEntries(securityHeaders(RELAYS)),
@@ -151,6 +163,8 @@ describe("the built web app (H2 §9.5)", () => {
     const config = JSON.parse(start?.[1] ?? "null") as ShellConfig;
     expect(config.cache.startsWith(`${CACHE_PREFIX}${pkg.version}-`)).toBe(true);
     expect(config.page).toEqual({ url: "/", integrity: integrityOf(read("index.html")) });
+    expect(config.navigations).toEqual(NAVIGATIONS);
+    expect(config.navigations).toContain("/invite");
     const shell = files(out).filter(isShellFile).sort();
     expect(shell).toContain("manifest.webmanifest");
     expect(shell.filter((path) => path.startsWith("assets/")).length).toBeGreaterThanOrEqual(2);

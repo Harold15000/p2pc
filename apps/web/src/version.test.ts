@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { checkCompat, compareVersions, parseVersion } from "./version";
@@ -59,6 +61,22 @@ describe("compareVersions", () => {
 
   it("has no answer for a text that is not a version", () => {
     expect(compareVersions("0.2.0", "latest")).toBeNull();
+  });
+});
+
+describe("this build's min_hub_version (package.json p2pc.minHubVersion, §14.3)", () => {
+  it("keeps every H1 hub out, which has no p2pc/device/1, and lets in every H2 hub, the beta's included", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version: string;
+      p2pc: { minHubVersion: string };
+    };
+    const build = { webVersion: pkg.version, minHubVersion: pkg.p2pc.minHubVersion };
+    for (const hub of ["0.1.0", "0.1.1", "0.1.99"]) {
+      expect(checkCompat({ version: hub }, build).kind, hub).toBe("hub_too_old");
+    }
+    for (const hub of ["0.2.0-alpha.1", "0.2.0-beta.1", "0.2.0-rc.1", "0.2.0", "0.2.1", "1.0.0"]) {
+      expect(checkCompat({ version: hub }, build).kind, hub).toBe("ok");
+    }
   });
 });
 

@@ -4,7 +4,8 @@
 // - the CSP <meta> in index.html, right after the charset;
 // - Subresource Integrity on every script and stylesheet index.html loads, which requires the whole app to be one
 //   script (a chunk loaded with `import()` would escape it), and on the WebAssembly file (`virtual:p2pc-wasm`);
-// - `pair/index.html`, the same page, for the pairing link `https://<origin>/pair#…` (§5.2);
+// - `pair/index.html` and `invite/index.html`, the same page, for the pairing link `https://<origin>/pair#…` (§5.2)
+//   and a new PC's invite link `https://<origin>/invite#…` (§5.4 step 2) (pages.ts);
 // - `_headers` with the headers of §9.5 (Cloudflare Pages' file, as deploy/web/ has it: hosts.ts), the web app
 //   manifest and its icons;
 // - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts);
@@ -18,6 +19,7 @@ import { HtmlError, addIntegrity, withCspMeta } from "./html.ts";
 import { iconPng } from "./icons.ts";
 import { APPLE_TOUCH_ICON, ICONS, webManifest } from "./manifest.ts";
 import { NoticeError } from "./notices.ts";
+import { PAGE_FILES } from "./pages.ts";
 import { ServiceWorkerError, serviceWorkerFile } from "./service-worker.ts";
 import { WASM_MODULE_ID, wasmAssetModule } from "./wasm-asset.ts";
 
@@ -110,7 +112,7 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
             throw error;
           }
           delete bundle["index.html"];
-          for (const fileName of ["index.html", "pair/index.html"]) {
+          for (const fileName of PAGE_FILES) {
             this.emitFile({ type: "asset", fileName, source: html });
           }
           let headers: string;

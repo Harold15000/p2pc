@@ -24,6 +24,7 @@ import type { AppContext } from "../shell/context";
 import type { PageDef, PageProps } from "../shell/pages";
 import { hashOf } from "../shell/router";
 import { OwnCopyHelp } from "../ui/help";
+import { displayHubName } from "../ui/messages";
 
 type View =
   | { kind: "choose" }
@@ -111,7 +112,7 @@ function InvitePage({ app }: PageProps): JSX.Element {
     case "confirm":
       return (
         <Confirm
-          hubName={serverOf(app.state)?.hubName ?? app.device?.paired?.hubName ?? ""}
+          hubName={displayHubName(serverOf(app.state)?.hubName ?? app.device?.paired?.hubName)}
           onAdd={() => begin(view.invite)}
           onCancel={startAgain}
         />
@@ -214,7 +215,7 @@ function PasteLink({ onInvite }: { onInvite(invite: string): void }): JSX.Elemen
 function Confirm(props: { hubName: string; onAdd(): void; onCancel(): void }): JSX.Element {
   return (
     <section>
-      <h1>Add a PC to {props.hubName === "" ? "your cloud" : props.hubName}?</h1>
+      <h1>Add a PC to {props.hubName}?</h1>
       <p>
         Go on only if you have just scanned the QR code on the screen of your own new PC. Your hub PC then asks you to
         approve it.

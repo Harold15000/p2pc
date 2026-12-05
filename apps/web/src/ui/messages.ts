@@ -23,6 +23,19 @@ export const UPDATE_HUB = "Update the P2PC app on your hub PC";
 export const RELAY_NOT_ALLOWED =
   "This cloud uses a relay that this copy of the web app does not allow. Use your own copy.";
 
+/** §5.3 step 3: how the app shows a hub that nobody named (its `hub_name` is empty). */
+const UNNAMED_HUB = "your cloud";
+
+/**
+ * The hub's name as every page shows it (§5.3 step 3): the owner's name as it is, or "your cloud" while the hub has
+ * none (an empty `hub_name`, or no name known). `capitalized` is for a name that stands on its own, as a heading
+ * does: it changes only the words this function supplies, never the owner's name.
+ */
+export function displayHubName(name: string | null | undefined, options: { capitalized?: boolean } = {}): string {
+  if (name !== null && name !== undefined && name !== "") return name;
+  return options.capitalized === true ? "Your cloud" : UNNAMED_HUB;
+}
+
 export interface PairMessage {
   text: string;
   /** Whether trying again with the same pairing code may work. */
@@ -44,7 +57,7 @@ export function pairMessage(outcome: Exclude<PairOutcome, { kind: "paired" }>): 
       return { text: "This device's name cannot be used.", retry: false };
     case "already_paired":
       return {
-        text: `This browser is already paired with ${outcome.hubName}. To pair it with another cloud, use Forget this cloud in Settings first.`,
+        text: `This browser is already paired with ${displayHubName(outcome.hubName)}. To pair it with another cloud, use Forget this cloud in Settings first.`,
         retry: false,
       };
     case "unreachable":

@@ -72,11 +72,19 @@ case $out/ in
     ;;
 esac
 
-# The version: by default the next patch release's dry-run pre-release, above every version the repository names.
+# The version: by default the next patch release's dry-run pre-release, above every version the repository names,
+# and at least 0.2.0's: `plan` refuses a web build that accepts an H1 hub (0.1.x), and a release below its web build's
+# floor, so a release is an H2 version.
 current=$(sed -nE 's/^version = "([^"]+)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
 [[ $current =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] || die "cannot read the workspace version in Cargo.toml"
 next="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+if [ "${BASH_REMATCH[1]}" -eq 0 ] && [ "${BASH_REMATCH[2]}" -lt 2 ]; then
+  next=0.2.0
+fi
 version=${version:-$next-dryrun.1}
+# The stand-in web build's min_hub_version: the floor of the repository's web app (apps/web/package.json).
+web_min_hub=$(sed -nE 's/^ *"minHubVersion": *"([^"]+)",?$/\1/p' "$repo/apps/web/package.json" | head -n 1)
+[ -n "$web_min_hub" ] || die "cannot read p2pc.minHubVersion in apps/web/package.json"
 tag="v$version"
 # The next release: the first one's next pre-release, when its pre-release ends in a number.
 second=""
@@ -140,7 +148,7 @@ gate() {
 # Stand-ins for the builds of a release, into <dir>; prints their paths, `<name>=<path>` per line.
 #   stand_ins <version> <image version> <dir>
 stand_ins() {
-  "$bin" stand-ins --version "$1" --image-version "$2" --web-version "$next" --web-min-hub "$current" \
+  "$bin" stand-ins --version "$1" --image-version "$2" --web-version "$next" --web-min-hub "$web_min_hub" \
     --templates "$repo/templates" --out "$3"
 }
 stand_in() {

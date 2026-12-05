@@ -116,12 +116,12 @@ mod tests {
     use minisign::KeyPair;
 
     use super::*;
-    use crate::plan::tests::{BASE, inputs, manifest, repo};
+    use crate::plan::tests::{BASE, WEB_MIN_HUB, inputs, manifest, repo};
     use crate::plan::{TEMPLATES_LATEST_JSON, make_plan};
 
     fn plan() -> Plan {
         let pair = KeyPair::generate_unencrypted_keypair().unwrap();
-        let web = manifest("0.1.0", "0.1.0");
+        let web = manifest("0.1.0", WEB_MIN_HUB);
         let root = repo("0.2.0-beta.1");
         make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap()
     }
