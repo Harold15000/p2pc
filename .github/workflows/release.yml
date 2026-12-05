@@ -166,9 +166,10 @@ jobs:
         with:
           name: linux
           path: dist/linux
-      # It takes SOURCE_DATE_EPOCH from the release commit, as the plan does.
+      # It takes SOURCE_DATE_EPOCH from the release commit, as the plan does. The image carries this release's agent
+      # and hub, so its version is this release's own (deploy/wsl/image-version, which `plan` and the gate check).
       - run: |
-          sudo deploy/wsl/build-rootfs.sh --agent-from dist/linux --out out/image
+          sudo deploy/wsl/build-rootfs.sh --version "$(cat deploy/wsl/image-version)" --agent-from dist/linux --out out/image
           sudo chown -R "$(id -u):$(id -g)" out/image
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

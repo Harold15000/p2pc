@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use release_pipeline::plan::APP_ENV;
+use release_pipeline::version::{IMAGE_VERSION_FILE, tracked_image_version};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -29,4 +30,19 @@ fn the_app_env_is_what_the_desktop_app_compiles_in() {
     let mut desktop = option_env_names("apps/desktop/src-tauri/src/update/release.rs");
     desktop.extend(option_env_names("apps/desktop/src-tauri/src/setup/wsl_host.rs"));
     assert_eq!(desktop, APP_ENV);
+}
+
+/// `plan` takes only the image of the version the repository tracks, so the release workflow must build that one.
+#[test]
+fn the_release_workflow_builds_the_node_image_version_the_repository_tracks() {
+    tracked_image_version(&repo()).unwrap();
+    let workflow = fs::read_to_string(repo().join(".github/workflows/release.yml")).unwrap();
+    let build = workflow
+        .lines()
+        .find(|l| l.contains("deploy/wsl/build-rootfs.sh"))
+        .expect("the release workflow builds the node image");
+    assert!(
+        build.contains(&format!("--version \"$(cat {IMAGE_VERSION_FILE})\"")),
+        "{build}"
+    );
 }

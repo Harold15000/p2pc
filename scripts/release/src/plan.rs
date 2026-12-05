@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use web_manifest::manifest::{WebManifest, sha256_hex};
 
 use crate::updater::{release_pubkey, updater_pubkey};
-use crate::version::{Channel, VersionError, check_repository, from_tag};
+use crate::version::{Channel, IMAGE_VERSION_FILE, VersionError, check_repository, from_tag, tracked_image_version};
 
 /// The installer's file name, as Tauri's NSIS bundler names it (`<productName>_<version>_x64-setup.exe`).
 #[must_use]
@@ -179,6 +179,11 @@ pub enum PlanError {
     BadImageName(String),
     #[error("the node image pin is not one the app accepts: {0}")]
     BadImagePin(String),
+    #[error(
+        "the node image is {image}, but {IMAGE_VERSION_FILE} says {tracked}: build it with deploy/wsl/build-rootfs.sh \
+         --version {tracked}, as the release workflow does"
+    )]
+    ImageNotTracked { image: String, tracked: Version },
     #[error("plan.json: {0}")]
     Json(String),
 }
@@ -268,14 +273,15 @@ fn plan_of(p: Primary) -> Result<Plan, PlanError> {
     })
 }
 
-/// Makes the plan of a release, checking the repository's versions under `root`.
+/// Makes the plan of a release, checking the repository's versions under `root`: the tag's, and the node image's.
 pub fn make_plan(inputs: &PlanInputs<'_>, root: &Path) -> Result<Plan, PlanError> {
     let version = from_tag(inputs.tag)?;
     check_repository(root, &version)?;
+    let tracked = tracked_image_version(root)?;
     let web =
         WebManifest::from_canonical_json(inputs.web_manifest).map_err(|e| PlanError::WebManifest(e.to_string()))?;
     let semantic = |text: &str| Version::parse(text).map_err(|e| PlanError::WebManifest(format!("{text:?}: {e}")));
-    plan_of(Primary {
+    let plan = plan_of(Primary {
         authenticode: inputs.authenticode,
         source_date_epoch: inputs.source_date_epoch,
         download_base: download_base(inputs.download_base)?,
@@ -288,7 +294,14 @@ pub fn make_plan(inputs: &PlanInputs<'_>, root: &Path) -> Result<Plan, PlanError
         image_file: inputs.image_file.to_owned(),
         image_sha256: inputs.image_sha256.to_owned(),
         version,
-    })
+    })?;
+    if plan.image.version != tracked {
+        return Err(PlanError::ImageNotTracked {
+            image: plan.image.file,
+            tracked,
+        });
+    }
+    Ok(plan)
 }
 
 /// The values the desktop app compiles in (`option_env!`), in the order of `update/release.rs`, then the image pin of
@@ -408,7 +421,7 @@ pub(crate) mod tests {
         Version::parse(text).unwrap()
     }
 
-    /// A repository root whose workspace and app carry `version`.
+    /// A repository root whose workspace and app carry `version`, and that tracks node image 0.3.0.
     pub(crate) fn repo(version: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -424,7 +437,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(root.join("apps/desktop/src-tauri/tauri.conf.json"), "{}").unwrap();
+        set_image_version(root, "0.3.0");
         dir
+    }
+
+    /// Sets the node image version the repository at `root` tracks.
+    pub(crate) fn set_image_version(root: &Path, version: &str) {
+        std::fs::create_dir_all(root.join("deploy/wsl")).unwrap();
+        std::fs::write(root.join(crate::version::IMAGE_VERSION_FILE), format!("{version}\n")).unwrap();
     }
 
     pub(crate) fn manifest(web_version: &str, min_hub_version: &str) -> Vec<u8> {
@@ -584,6 +604,38 @@ pub(crate) mod tests {
         assert!(matches!(
             make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()),
             Err(PlanError::Version(VersionError::Mismatch { .. }))
+        ));
+    }
+
+    #[test]
+    fn the_image_is_the_version_the_repository_tracks() {
+        let pair = KeyPair::generate_unencrypted_keypair().unwrap();
+        let web = manifest("0.1.0", "0.1.0");
+        let root = repo("0.2.0-beta.1");
+        // The release tracks 0.3.1, and the image was built without `--version`, at the image builder's default.
+        set_image_version(root.path(), "0.3.1");
+        let err = make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()).unwrap_err();
+        assert!(
+            matches!(&err, PlanError::ImageNotTracked { image, tracked }
+                if image == "p2pc-node-0.3.0.tar.gz" && *tracked == v("0.3.1")),
+            "{err}"
+        );
+        assert!(err.to_string().contains("deploy/wsl/image-version"), "{err}");
+
+        let plan = make_plan(
+            &PlanInputs {
+                image_file: "p2pc-node-0.3.1.tar.gz",
+                ..inputs("v0.2.0-beta.1", &pair.pk, &web)
+            },
+            root.path(),
+        )
+        .unwrap();
+        assert_eq!(plan.image.version, v("0.3.1"));
+
+        std::fs::remove_file(root.path().join(crate::version::IMAGE_VERSION_FILE)).unwrap();
+        assert!(matches!(
+            make_plan(&inputs("v0.2.0-beta.1", &pair.pk, &web), root.path()),
+            Err(PlanError::Version(VersionError::Unreadable { .. }))
         ));
     }
 

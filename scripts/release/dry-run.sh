@@ -95,17 +95,18 @@ password=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 RELEASE_KEY_PASSWORD=$password "$bin" throwaway-key --out "$key" --password-env RELEASE_KEY_PASSWORD
 
 step "2. the repository's version files at $version (a real release tags the version they carry)"
-mkdir -p "$out/repo/apps/desktop/src-tauri"
+mkdir -p "$out/repo/apps/desktop/src-tauri" "$out/repo/deploy/wsl"
 set_version() {
   sed -E "s/^version = \"[^\"]*\"\$/version = \"$version\"/" "$1"
 }
 set_version "$repo/Cargo.toml" > "$out/repo/Cargo.toml"
 set_version "$repo/apps/desktop/src-tauri/Cargo.toml" > "$out/repo/apps/desktop/src-tauri/Cargo.toml"
 cp "$repo/apps/desktop/src-tauri/tauri.conf.json" "$out/repo/apps/desktop/src-tauri/"
+cp "$repo/deploy/wsl/image-version" "$out/repo/deploy/wsl/"
 
-step "3. the builds: stand-ins for those not given"
-"$bin" stand-ins --version "$version" --image-version "$next" --web-version "$next" --web-min-hub "$current" \
-  --templates "$repo/templates" --out "$out/builds" > "$out/builds.txt"
+step "3. the builds: stand-ins for those not given (the node image at the version the repository tracks)"
+"$bin" stand-ins --version "$version" --image-version "$(cat "$out/repo/deploy/wsl/image-version")" \
+  --web-version "$next" --web-min-hub "$current" --templates "$repo/templates" --out "$out/builds" > "$out/builds.txt"
 stand_in() {
   sed -n "s/^$1=//p" "$out/builds.txt"
 }

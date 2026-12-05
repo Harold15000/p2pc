@@ -68,6 +68,8 @@ pub enum VersionError {
     Mismatch { file: String, found: String, tag: Version },
     #[error("cannot read {file}: {reason}")]
     Unreadable { file: String, reason: String },
+    #[error("{file} must hold one version, MAJOR.MINOR.PATCH, and a newline; it starts with {found:?}")]
+    BadImageVersion { file: String, found: String },
 }
 
 /// The version of a release tag.
@@ -88,6 +90,10 @@ pub const WORKSPACE_MANIFEST: &str = "Cargo.toml";
 pub const APP_MANIFEST: &str = "apps/desktop/src-tauri/Cargo.toml";
 /// The desktop app's Tauri configuration: a `version` there would override the crate's.
 pub const TAURI_CONF: &str = "apps/desktop/src-tauri/tauri.conf.json";
+/// The version of the node image a release builds (`deploy/wsl/build-rootfs.sh --version`). The app keeps a distro
+/// whose version is the one it pins (`update/distro.rs`, §14.2), and every release builds its image with its own agent
+/// and hub: every release raises this version.
+pub const IMAGE_VERSION_FILE: &str = "deploy/wsl/image-version";
 /// The largest manifest read.
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
@@ -159,6 +165,20 @@ pub fn check_repository(root: &Path, version: &Version) -> Result<(), VersionErr
         Some(serde_json::Value::String(found)) => same(TAURI_CONF, found, version),
         Some(other) => same(TAURI_CONF, &other.to_string(), version),
     }
+}
+
+/// The node image version the repository tracks ([`IMAGE_VERSION_FILE`]): `MAJOR.MINOR.PATCH`, as the image's file name
+/// carries it.
+pub fn tracked_image_version(root: &Path) -> Result<Version, VersionError> {
+    let text = read_text(root, IMAGE_VERSION_FILE)?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    Version::parse(line)
+        .ok()
+        .filter(|v| v.pre.is_empty() && v.build.is_empty() && v.to_string() == line)
+        .ok_or_else(|| VersionError::BadImageVersion {
+            file: IMAGE_VERSION_FILE.to_owned(),
+            found: text.chars().take(32).collect(),
+        })
 }
 
 #[cfg(test)]
@@ -242,6 +262,44 @@ mod tests {
             matches!(&err, VersionError::Mismatch { file, .. } if file == TAURI_CONF),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_tracked_node_image_version_is_one_plain_version_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let err = tracked_image_version(root).unwrap_err();
+        assert!(
+            matches!(&err, VersionError::Unreadable { file, .. } if file == IMAGE_VERSION_FILE),
+            "{err}"
+        );
+
+        std::fs::create_dir_all(root.join("deploy/wsl")).unwrap();
+        for (text, version) in [("0.3.0\n", "0.3.0"), ("12.0.7", "12.0.7")] {
+            std::fs::write(root.join(IMAGE_VERSION_FILE), text).unwrap();
+            assert_eq!(tracked_image_version(root).unwrap(), v(version), "{text:?}");
+        }
+        // As the image's file name takes it (`plan::image_version`): no pre-release, no build, nothing else.
+        for text in [
+            "",
+            "\n",
+            "0.3\n",
+            "v0.3.0\n",
+            "0.3.0-beta.1\n",
+            "0.3.0+1\n",
+            " 0.3.0\n",
+            "0.3.0\r\n",
+            "0.3.0\n\n",
+            "0.3.0\n0.3.1\n",
+            "00.3.0\n",
+        ] {
+            std::fs::write(root.join(IMAGE_VERSION_FILE), text).unwrap();
+            let err = tracked_image_version(root).unwrap_err();
+            assert!(
+                matches!(&err, VersionError::BadImageVersion { file, .. } if file == IMAGE_VERSION_FILE),
+                "{text:?}: {err}"
+            );
+        }
     }
 
     #[test]
