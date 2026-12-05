@@ -334,6 +334,30 @@ progress {
 }
 
 .jobs {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jobs li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.jobs li[aria-current="true"] .job-state {
+  font-weight: 700;
+}
+
+.jobs time {
+  color: var(--muted);
+}
+
+.job-state {
+  flex: 1;
 }
 
 /* Model answers as Markdown (src/markdown/). */
@@ -409,27 +433,6 @@ progress {
   margin: 0.5rem 0;
   padding: 0;
   list-style: none;
-}
-
-.jobs li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem 0.75rem;
-  padding: 0.5rem 0;
-  border-top: 1px solid var(--border);
-}
-
-.jobs li[aria-current="true"] .job-state {
-  font-weight: 700;
-}
-
-.jobs time {
-  color: var(--muted);
-}
-
-.job-state {
-  flex: 1;
 }
 
 .cards > li {
