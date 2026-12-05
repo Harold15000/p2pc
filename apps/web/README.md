@@ -19,6 +19,7 @@ From `apps/web`, after `npm ci --ignore-scripts`:
 | `npm run typecheck` | `tsc --noEmit`. |
 | `npm run lint` | The sink lint of SI-H2-12 (`scripts/lint-sinks.mjs`). |
 | `npm run licenses` | Every npm package's license against `deny.toml`'s allow list, its registry and its integrity. |
+| `npm audit --audit-level=high --omit=dev` | The advisory check of `package-lock.json`: fails on a high or critical advisory against a run-time package. It asks the npm registry, so it needs the network, and fails when the registry cannot answer. |
 | `npm run build` | The production build into `dist/`. It needs `wasm-pkg/`, which `scripts/build-web.sh` makes. |
 | `npm run build:desktop` | The desktop app's build, with the pages under `src/desktop/`. |
 | `npm run deploy-configs -- <dir>` | Writes the host configs of `deploy/web/` (`_headers`, `vercel.json`, `nginx.conf`) into `<dir>`, for the relays of `P2PC_WEB_RELAYS`. |
