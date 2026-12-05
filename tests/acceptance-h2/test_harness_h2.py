@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 import unittest
+from datetime import date
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +29,7 @@ import h2core  # noqa: E402
 import h2criteria  # noqa: E402
 import h2local  # noqa: E402
 import h2manual  # noqa: E402
+import h2record  # noqa: E402
 import h2report  # noqa: E402
 import h2runner  # noqa: E402
 import h2si  # noqa: E402
@@ -539,6 +541,121 @@ class Sheets(unittest.TestCase):
             h2manual.load_sheet(path, self.mods)
 
 
+class Recorder(unittest.TestCase):
+    """``record.py``: a tester fills the sheet in from the command line, and the checklist stays generated."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.sheet = self.dir / "sheet.json"
+        recording = M("recording", "Screen recording", "file", optional=True)
+        self.mods = [_fake_module(protocols=(_protocol(measures=_protocol().measures + (recording,)),))]
+
+    def _run(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = h2record.main(list(argv), modules=self.mods, out=out, err=err, today=date(2026, 12, 20))
+        return code, out.getvalue(), err.getvalue()
+
+    def _data(self) -> dict:
+        return json.loads(self.sheet.read_text(encoding="utf-8"))
+
+    def test_values_are_read_as_their_measure_s_kind(self):
+        p = self.mods[0].PROTOCOLS[0]
+        parse = lambda key, text: h2record.parse_value(p.measure(key), text, self.dir)  # noqa: E731
+        self.assertEqual((parse("time_to_ready_s", "74"), parse("time_to_ready_s", "74.5")), (74, 74.5))
+        self.assertEqual(parse("reboots", "1"), 1)
+        self.assertEqual((parse("ready_screen", "yes"), parse("ready_screen", "No")), (True, False))
+        for key, bad in (("reboots", "1.5"), ("reboots", "one"), ("ready_screen", "maybe"), ("time_to_ready_s", "-3")):
+            with self.assertRaises(ValueError, msg=f"{key}={bad}"):
+                parse(key, bad)
+        (self.dir / "run.mp4").write_bytes(b"video")
+        self.assertEqual(
+            parse("recording", "run.mp4"), {"path": "run.mp4", "sha256": hashlib.sha256(b"video").hexdigest()}
+        )
+        outside = self.dir.parent / f"{self.dir.name}-outside.mp4"
+        outside.write_bytes(b"x")
+        self.addCleanup(outside.unlink)
+        for bad in ("missing.mp4", f"../{outside.name}", str(outside)):
+            with self.assertRaises(ValueError, msg=bad):
+                parse("recording", bad)
+
+    def test_template_set_and_check(self):
+        self.assertEqual(self._run("template", str(self.sheet), "--release", "0.2.0-beta.1")[0], 0)
+        self.assertEqual(self._data()["release"], "0.2.0-beta.1")
+        code, out, _ = self._run("check", str(self.sheet))
+        self.assertEqual((code, out.strip()), (0, "AC-H2-1 clean-vm: manual: not run"))
+
+        code, _, err = self._run(
+            "set", str(self.sheet), "ac-h2-1", "clean-vm", "time_to_ready_s=241", "reboots=0", "--tester", "a maintainer"
+        )
+        self.assertEqual((code, err), (0, ""))
+        entry = self._data()["criteria"]["AC-H2-1"]["clean-vm"]
+        self.assertEqual((entry["date"], entry["tester"]), ("2026-12-20", "a maintainer"))
+        self.assertEqual(entry["values"]["time_to_ready_s"], 241)
+        code, out, _ = self._run("check", str(self.sheet))
+        self.assertEqual(code, 0)
+        self.assertIn("AC-H2-1 clean-vm: manual: incomplete: missing ready_screen", out)
+
+        self.assertEqual(self._run("set", str(self.sheet), "AC-H2-1", "clean-vm", "ready_screen=yes")[0], 0)
+        self.assertEqual(self._run("check", str(self.sheet))[1].strip(), "AC-H2-1 clean-vm: pass")
+
+        self.assertEqual(self._run("set", str(self.sheet), "AC-H2-1", "clean-vm", "time_to_ready_s=320")[0], 0)
+        code, out, _ = self._run("check", str(self.sheet))
+        self.assertEqual(code, 1)
+        self.assertIn("fail: time_to_ready_s = 320 s, above the limit of 300 s", out)
+
+    def test_set_refuses_what_the_sheet_must_not_hold_and_leaves_the_file_alone(self):
+        self._run("template", str(self.sheet))
+        before = self.sheet.read_bytes()
+        cases = (
+            (("AC-H2-1", "clean-vm", "--notes", "ask someone@example.org"), "email"),
+            (("AC-H2-1", "clean-vm", "--notes", f"pasted {FAKE_PAIR}"), "secret"),
+            (("AC-H2-1", "clean-vm", "speed=3"), "no such measure 'speed'"),
+            (("AC-H2-1", "no-such", "reboots=0"), "no such protocol"),
+            (("AC-H2-9", "clean-vm", "reboots=0"), "no criterion AC-H2-9"),
+            (("AC-H2-1", "clean-vm", "reboots"), "key=value"),
+            (("AC-H2-1", "clean-vm", "--date", "20.12.2026"), "YYYY-MM-DD"),
+        )
+        for args, needle in cases:
+            code, _, err = self._run("set", str(self.sheet), *args)
+            self.assertEqual(code, 2, args)
+            self.assertIn(needle, err, args)
+            self.assertNotIn(FAKE_PAIR, err)
+            self.assertEqual(self.sheet.read_bytes(), before, args)
+
+    def test_template_refuses_to_overwrite_a_sheet(self):
+        self._run("template", str(self.sheet))
+        self._run("set", str(self.sheet), "AC-H2-1", "clean-vm", "reboots=0")
+        before = self.sheet.read_bytes()
+        code, _, err = self._run("template", str(self.sheet))
+        self.assertEqual(code, 2)
+        self.assertIn("exists", err)
+        self.assertEqual(self.sheet.read_bytes(), before)
+
+    def test_check_of_an_invalid_sheet_lists_its_problems(self):
+        self.sheet.write_text(json.dumps({"kind": "something else"}), encoding="utf-8")
+        code, _, err = self._run("check", str(self.sheet))
+        self.assertEqual(code, 2)
+        self.assertIn('"kind" must be', err)
+
+    def test_steps_print_one_protocol_and_the_checklist_detects_a_stale_file(self):
+        code, out, _ = self._run("steps", "ac-h2-1")
+        self.assertEqual(code, 0)
+        self.assertIn("### AC-H2-1 · Install on the clean VM", out)
+        manual = self.dir / "MANUAL.md"
+        self.assertEqual(self._run("checklist", "--write", str(manual))[0], 0)
+        self.assertEqual(self._run("checklist", "--check", str(manual))[0], 0)
+        manual.write_text(manual.read_text(encoding="utf-8") + "edited\n", encoding="utf-8")
+        code, _, err = self._run("checklist", "--check", str(manual))
+        self.assertEqual(code, 1)
+        self.assertIn("record.py checklist --write", err)
+
+    def test_the_committed_checklist_is_the_generated_one(self):
+        committed = (HERE / "MANUAL.md").read_text(encoding="utf-8")
+        self.assertEqual(committed, h2manual.checklist_markdown(h2criteria.load_all()), "run record.py checklist --write")
+
+
 # --------------------------------------------------------------------------------------------------------------
 # The report
 # --------------------------------------------------------------------------------------------------------------
@@ -691,6 +808,17 @@ class Registry(unittest.TestCase):
         table = h2criteria.status_table(self.mods)
         for m in self.mods:
             self.assertIn(f"| {m.ID} |", table)
+
+    def test_the_readme_embeds_the_status_table_and_names_every_option(self):
+        text = (HERE / "README.md").read_text(encoding="utf-8")
+        self.assertIn(h2criteria.status_table(self.mods), text, "paste the output of run.py --list into README.md")
+        options = [o for a in h2runner._parser()._actions for o in a.option_strings if o.startswith("--")]
+        self.assertGreater(len(options), 10)
+        for option in options:
+            if option != "--help":
+                self.assertIn(f"`{option}", text)
+        for command in ("template", "set", "check", "steps", "checklist"):
+            self.assertIn(f"record.py {command}", text)
 
     def test_every_test_a_criterion_names_is_in_the_sources(self):
         """A renamed or deleted test would make its criterion fail at run time: catch it here, in CI."""
