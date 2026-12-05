@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: Apache-2.0
+"""AC-H2-14: a beta tester guide, a self-hosting guide, and SECURITY.md with its residual risks let a tester do
+AC-H2-1 to AC-H2-5 without help.
+
+Scripted part: each guide exists and covers every topic the spec lists, quoting the app's own words where a tester
+has to find a button; SECURITY.md has its H2 section and its known limits; and every relative link of the two guides
+points to a file of this checkout. Whether a person who did not build P2PC gets through with them alone is the
+protocol.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import h2core
+from h2manual import Measure, Protocol
+
+ID = "AC-H2-14"
+TITLE = "Docs for beta testers and self-hosters"
+SPEC = (
+    "Docs: a beta tester guide (install with SmartScreen, the first-run choice on automatic checks, where it asks "
+    'testers to choose "Yes", the possible Windows firewall prompt, share, pair, chat, transcribe, uninstall), a '
+    "self-hosting guide (relay and web app), and updated `SECURITY.md` and residual risks let a tester do AC-H2-1 to "
+    "AC-H2-5 without help."
+)
+HOW = "Manual: one tester who did not build it."
+AUTOMATED = (
+    "docs/beta-guide.md covers each topic the spec lists (with the app's own words) plus joining a second PC and how to "
+    "report a problem; docs/self-hosting.md covers the web app and the relay; SECURITY.md has its H2 section and its "
+    "known limits; every button and message the guides quote is still in the app's sources; every relative link of "
+    "both guides resolves",
+)
+
+BETA_GUIDE = "docs/beta-guide.md"
+SELF_HOSTING = "docs/self-hosting.md"
+SECURITY = "SECURITY.md"
+
+# (topic, the words a tester looks for): every word must be in the guide.
+BETA_TOPICS = (
+    ("installing past SmartScreen", ("SmartScreen", "More info", "Run anyway")),
+    (
+        'the first-run choice on automatic checks, answered "Yes"',
+        ("Check for updates and verify the web app automatically", '"Yes"'),
+    ),
+    ("the possible Windows firewall prompt", ("firewall",)),
+    ("what the PC shares", ("What this PC shares",)),
+    ("pairing the phone", ("Show the pairing code", "Scan pairing code", "Add to Home Screen")),
+    ("joining a second PC", ("Join my cloud", "Approve")),
+    ("the private chat", ("Private chat", "Start the chat")),
+    ("transcribing", ("Transcribe", "Download text")),
+    ("uninstalling", ("Uninstall", "I understand: delete my cloud")),
+    ("what to report and how", ("Report a vulnerability", "p2pc-uninstall-")),
+)
+SELF_TOPICS = (
+    ("the web app on your own host", ("deploy/web", "web_app_origin", "P2PC_WEB_RELAYS")),
+    ("your own relay", ("deploy/relay", "[iroh] relays")),
+    ("the hub PC's own settings", ("Relays of your cloud", "Save and restart my cloud")),
+    ("what the desktop app verifies", ("Not verified: self-built copy",)),
+)
+SECURITY_TOPICS = (
+    ("the desktop app and the phone web app", ("(H2)",)),
+    ("residual risks", ("Known limits",)),
+)
+
+# The app's own words that each guide quotes, so that a renamed button or message fails here rather than in front of a
+# tester: each must be in the guide and in the app's sources (not only in their tests).
+GUIDE_APP_WORDS = {
+    BETA_GUIDE: (
+        "Check for updates and verify the web app automatically:",
+        "Checking this PC",
+        "Install WSL",
+        "Restart your PC to finish installing WSL. P2PC opens again after the restart.",
+        "What this PC shares",
+        "Disk space for P2PC",
+        "Keep this PC awake while sharing",
+        "Create my cloud",
+        "Join my cloud",
+        "Add my phone",
+        "Show the pairing code",
+        "Scan this code with your phone's camera.",
+        "Your cloud is ready",
+        "Add P2PC to your Home Screen first",
+        "Scan pairing code",
+        "Install P2PC to open it like an app.",
+        "Stop sharing this PC…",
+        "Turn off my cloud…",
+        "Private chat",
+        "Start the chat",
+        "Waiting for a PC",
+        "Starting the chat service",
+        "Downloading the model",
+        "Running on CPU: slow",
+        "Stop the chat service",
+        "Clear history",
+        "Audio file",
+        "Your transcriptions",
+        "Download text",
+        "Download subtitles (SRT)",
+        "Download subtitles (VTT)",
+        "Scan invite code",
+        "Add this PC",
+        "Scan this code with your paired phone, then tap “Add this PC”. The code is valid for 15 minutes.",
+        "Your hub PC will show these words",
+        "A new PC wants to join your cloud",
+        "Check the words on the new PC",
+        "Your phone shows a phrase too: join only if it is the same.",
+        "This PC has joined your cloud and shares what you chose.",
+        "Copy invite",
+        "Paste invite",
+        "Join with this invite",
+        "New PC waiting",
+        "This PC hosts your cloud. Uninstalling deletes your cloud: your phone and your other PCs will lose it.",
+        "I understand: delete my cloud",
+        "Also delete these backups",
+        "Removing P2PC… This can take a minute.",
+        "P2PC was removed from this PC.",
+        "p2pc-uninstall-",
+        "Forget this cloud",
+    ),
+    SELF_HOSTING: (
+        "The address your phone opens (pairing QR codes point to it)",
+        "Relays of your cloud, one per line",
+        "Save and restart my cloud",
+        "This is the P2PC web app of this release.",
+        "Not verified: self-built copy",
+        "Verify web app",
+        "How to verify this app",
+    ),
+}
+APP_SOURCES = ("apps/web/src", "apps/desktop/src-tauri/src")
+_APP_SUFFIXES = (".ts", ".tsx", ".rs")
+_TEST_NAME = re.compile(r"(\.test\.[a-z]+|(^|_)tests?\.rs|^testing\.ts)$")
+
+_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+PROTOCOLS = (
+    Protocol(
+        key="fresh-tester",
+        title="A tester who did not build P2PC does AC-H2-1 to AC-H2-5 with the guide alone",
+        lab=(
+            "a person who did not build P2PC and has not seen it running",
+            "the lab of AC-H2-1 to AC-H2-5 (the clean VM or a Windows 11 PC, a second PC, a phone)",
+            "docs/beta-guide.md as the only help (printed or on another screen)",
+        ),
+        steps=(
+            "Give the tester the guide and the installer, and nothing else. Do not answer questions: write each one "
+            "down, with where in the guide it came up, and only then help.",
+            "The tester installs P2PC, chooses what the PC shares, pairs a phone, joins the second PC, chats and "
+            "transcribes, as the guide says (AC-H2-1 to AC-H2-5), then uninstalls the second PC.",
+            "Write down every question, every place where the guide and the screen did not match, and every step the "
+            "tester could not finish.",
+        ),
+        measures=(
+            Measure("finished_ac_h2_1_to_5", "The tester did AC-H2-1 to AC-H2-5 with the guide alone", "yes_no", expect=True),
+            Measure("questions", "Questions the tester had to ask", "count", max=0),
+            Measure("mismatches", "Places where the guide and the screen did not match (in the notes)", "count", max=0),
+        ),
+    ),
+)
+
+
+def _covers(c: h2core.CheckScope, repo: Path, rel: str, topics) -> None:
+    path = repo / rel
+    c.require(path.is_file(), f"{rel} does not exist")
+    # Markdown wraps its lines anywhere: compare with every run of white space as one space.
+    text = " ".join(path.read_text(encoding="utf-8").split())
+    missing = []
+    for topic, words in topics:
+        absent = [w for w in words if w not in text]
+        if absent:
+            missing.append(f"{topic} ({', '.join(repr(w) for w in absent)} missing)")
+    c.evidence["topics"] = [t for t, _ in topics]
+    c.require(not missing, f"{rel} does not cover: " + "; ".join(missing))
+
+
+def _app_text(repo: Path) -> str:
+    parts = []
+    for top in APP_SOURCES:
+        root = repo / top
+        for path in sorted(root.rglob("*")) if root.is_dir() else ():
+            inner = path.relative_to(root).parts[:-1]
+            if path.suffix not in _APP_SUFFIXES or not path.is_file():
+                continue
+            if _TEST_NAME.search(path.name) or "tests" in inner or "__tests__" in inner:
+                continue
+            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(parts)
+
+
+def missing_app_words(repo: Path, words) -> list[str]:
+    """The ``words`` that no source file of the desktop app or the web app holds (their tests do not count)."""
+    text = _app_text(repo)
+    return [w for w in words if w not in text]
+
+
+def _quotes_the_app(c: h2core.CheckScope, repo: Path, quoted: dict) -> None:
+    app = _app_text(repo)
+    not_in_guide, not_in_app = [], []
+    for rel, words in quoted.items():
+        path = repo / rel
+        guide = " ".join(path.read_text(encoding="utf-8").split()) if path.is_file() else ""
+        not_in_guide += [f"{rel}: {w!r}" for w in words if w not in guide]
+        not_in_app += [f"{rel}: {w!r}" for w in words if w not in app]
+    c.evidence["words"] = sum(len(words) for words in quoted.values())
+    problems = []
+    if not_in_app:
+        problems.append("not in the app: " + ", ".join(not_in_app))
+    if not_in_guide:
+        problems.append("not in the guide: " + ", ".join(not_in_guide))
+    c.require(not problems, "; ".join(problems))
+
+
+def broken_links(repo: Path, rel: str) -> list[str]:
+    """The relative links of the Markdown file ``rel`` whose target is not a file or folder of ``repo``."""
+    doc = repo / rel
+    broken = []
+    for target in _LINK_RE.findall(doc.read_text(encoding="utf-8")):
+        if re.match(r"^[a-z][a-z0-9+.-]*:", target) or target.startswith("#"):
+            continue  # a URL, mailto:, or an anchor of this page
+        path = target.split("#", 1)[0]
+        resolved = (doc.parent / path).resolve()
+        if not resolved.is_relative_to(repo.resolve()) or not resolved.exists():
+            broken.append(target)
+    return broken
+
+
+def run(ctx) -> h2core.Result:
+    res = ctx.begin(ID, TITLE)
+    repo = Path(ctx.repo)
+    with res.check("the beta tester guide covers what the spec lists") as c:
+        _covers(c, repo, BETA_GUIDE, BETA_TOPICS)
+    with res.check("the self-hosting guide covers the web app and the relay") as c:
+        _covers(c, repo, SELF_HOSTING, SELF_TOPICS)
+    with res.check("SECURITY.md covers H2 and its residual risks") as c:
+        _covers(c, repo, SECURITY, SECURITY_TOPICS)
+    with res.check("the app's words that the guides quote are still the app's") as c:
+        _quotes_the_app(c, repo, GUIDE_APP_WORDS)
+    with res.check("every relative link of both guides resolves") as c:
+        broken = [f"{rel}: {t}" for rel in (BETA_GUIDE, SELF_HOSTING) if (repo / rel).is_file() for t in broken_links(repo, rel)]
+        c.require((repo / BETA_GUIDE).is_file() and (repo / SELF_HOSTING).is_file(), "a guide is missing")
+        c.require(not broken, "broken links: " + ", ".join(broken))
+    ctx.add_manual(res, sys.modules[__name__])
+    return res

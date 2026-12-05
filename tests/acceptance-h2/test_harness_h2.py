@@ -23,7 +23,9 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import h2context  # noqa: E402
 import h2core  # noqa: E402
+import h2criteria  # noqa: E402
 import h2local  # noqa: E402
 import h2manual  # noqa: E402
 import h2report  # noqa: E402
@@ -626,6 +628,107 @@ class Report(unittest.TestCase):
         b = h2report.new_run_dir(self.dir, "r")
         self.assertNotEqual(a, b)
         self.assertTrue(a.is_dir() and b.is_dir())
+
+
+# --------------------------------------------------------------------------------------------------------------
+# The registry: one module per row of spec §16, plus E11 part 2b
+# --------------------------------------------------------------------------------------------------------------
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.replace("**", "").split())
+
+
+class Registry(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = SPEC_H2.read_text(encoding="utf-8")
+        cls.rows = h2criteria.spec_rows(cls.spec)
+        cls.mods = h2criteria.load_all()
+
+    def test_the_spec_has_fourteen_criteria(self):
+        self.assertEqual([r.id for r in self.rows], [f"AC-H2-{n}" for n in range(1, 15)])
+
+    def test_there_is_one_module_per_spec_row_and_one_for_e11_part_2b(self):
+        self.assertEqual([m.ID for m in self.mods], [r.id for r in self.rows] + ["E11-2b"])
+
+    def test_each_module_quotes_its_row_of_the_spec(self):
+        by_id = {r.id: r for r in self.rows}
+        for m in self.mods:
+            if m.ID == "E11-2b":
+                e11 = _norm(next(line for line in self.spec.splitlines() if line.startswith("| **E11**")))
+                self.assertIn(_norm(m.SPEC), e11)
+                self.assertIn(_norm(m.HOW), e11)
+                continue
+            self.assertEqual(_norm(m.SPEC), _norm(by_id[m.ID].criterion), m.ID)
+            self.assertEqual(_norm(m.HOW), _norm(by_id[m.ID].how), m.ID)
+
+    def test_each_module_has_the_attributes_the_runner_uses(self):
+        for m in self.mods:
+            self.assertIsInstance(m.TITLE, str, m.ID)
+            self.assertIsInstance(m.AUTOMATED, tuple, m.ID)
+            self.assertTrue(all(isinstance(a, str) for a in m.AUTOMATED), m.ID)
+            self.assertIsInstance(m.PROTOCOLS, tuple, m.ID)
+            self.assertTrue(all(isinstance(p, h2manual.Protocol) for p in m.PROTOCOLS), m.ID)
+            self.assertEqual(len({p.key for p in m.PROTOCOLS}), len(m.PROTOCOLS), m.ID)
+            self.assertTrue(callable(m.run), m.ID)
+            self.assertTrue(m.AUTOMATED or m.PROTOCOLS, f"{m.ID} checks nothing")
+
+    def test_every_manual_part_of_the_spec_has_a_written_protocol(self):
+        for m in self.mods:
+            if "manual" in m.HOW.lower() or m.ID == "E11-2b":
+                self.assertTrue(m.PROTOCOLS, f"{m.ID}: the spec says manual, but there is no protocol")
+
+    def test_only_accepts_the_usual_spellings_and_refuses_unknown_ones(self):
+        ids = [m.ID for m in self.mods]
+        self.assertEqual(h2criteria.parse_only("AC-H2-7, ach2-11,ac-h2-07", ids), ["AC-H2-7", "AC-H2-11"])
+        self.assertEqual(h2criteria.parse_only("e11-2b,AC-H2-1", ids), ["AC-H2-1", "E11-2b"])
+        for bad in ("AC-H2-15", "AC-7", "", "AC-H2-7,,AC-H2-8", "x"):
+            with self.assertRaises(ValueError, msg=bad):
+                h2criteria.parse_only(bad, ids)
+
+    def test_the_status_table_lists_every_criterion(self):
+        table = h2criteria.status_table(self.mods)
+        for m in self.mods:
+            self.assertIn(f"| {m.ID} |", table)
+
+    def test_every_test_a_criterion_names_is_in_the_sources(self):
+        """A renamed or deleted test would make its criterion fail at run time: catch it here, in CI."""
+        inv = h2si.inventory(REPO)
+        known = {(t.file, t.name) for t in inv.rust}
+        files = {t.file for t in inv.rust}
+        named = 0
+        for m in self.mods:
+            for sel in getattr(m, "SELECTORS", ()):
+                path, _, name = sel.partition("::")
+                found = (path, name) in known if name else path in files
+                self.assertTrue(found, f"{m.ID}: no test {sel} in the sources")
+                named += 1
+            for row in getattr(m, "ROWS", ()):
+                self.assertTrue(inv.cited(row)[0] or inv.cited(row)[1], f"{m.ID}: no test cites {row}")
+        self.assertGreater(named, 30)
+
+    def test_every_module_runs_offline_and_passes_nothing_it_did_not_check(self):
+        """No binaries, no cargo, no sheet, no options: what needs them skips, what needs a person is "manual: not
+        run", and nothing fails (a failure here is a harness bug or a gap in this checkout's docs)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = h2context.Context(h2context.Options(repo=REPO, bin_dir=Path(tmp), cargo=False))
+            try:
+                for m in self.mods:
+                    res = m.run(ctx).finish()
+                    self.assertIsInstance(res, h2core.Result, m.ID)
+                    self.assertEqual(res.id, m.ID)
+                    for chk in res.checks:
+                        self.assertNotEqual(chk.status, h2core.FAIL, f"{m.ID}: {chk.name}: {chk.reason}")
+                        if chk.status == h2core.PASS:
+                            self.assertFalse(chk.name.endswith("(manual)"), f"{m.ID}: {chk.name}")
+                    manual = [c for c in res.checks if c.name.endswith("(manual)")]
+                    self.assertEqual(len(manual), len(m.PROTOCOLS), m.ID)
+                    for chk in manual:
+                        self.assertEqual((chk.status, chk.reason), (h2core.MANUAL, h2core.NOT_RUN), f"{m.ID}: {chk.name}")
+                    self.assertNotEqual(res.status, h2core.PASS, f"{m.ID} cannot pass offline")
+            finally:
+                ctx.close()
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -1252,6 +1355,77 @@ class H1Invariants(unittest.TestCase):
         self.assertTrue(all(pats[k] for k in pats))
 
 
+class DocsCheck(unittest.TestCase):
+    """AC-H2-14's scripted part: topics found across wrapped lines, links that do not resolve."""
+
+    def setUp(self):
+        import ach2_14_docs
+
+        self.docs = ach2_14_docs
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        (self.repo / "docs").mkdir(parents=True)
+        (self.repo / "SECURITY.md").write_text("# Security\n", encoding="utf-8")
+
+    def _covers(self, text: str, topics) -> h2core.Check:
+        (self.repo / "docs" / "guide.md").write_text(text, encoding="utf-8")
+        r = h2core.Result("AC-H2-14", "Docs")
+        with r.check("covers") as c:
+            self.docs._covers(c, self.repo, "docs/guide.md", topics)
+        return r.checks[0]
+
+    def test_a_phrase_wrapped_over_two_lines_is_found(self):
+        chk = self._covers('Choose **"Check for\n   updates":** "Yes".\n', (("checks", ("Check for updates", '"Yes"')),))
+        self.assertEqual((chk.status, chk.reason), (h2core.PASS, ""))
+
+    def test_a_missing_word_names_its_topic_and_the_word(self):
+        chk = self._covers("Click More info.\n", (("SmartScreen", ("More info", "Run anyway")),))
+        self.assertEqual(chk.status, h2core.FAIL)
+        self.assertIn("SmartScreen ('Run anyway' missing)", chk.reason)
+
+    def test_a_missing_guide_fails(self):
+        r = h2core.Result("AC-H2-14", "Docs")
+        with r.check("covers") as c:
+            self.docs._covers(c, self.repo, "docs/absent.md", ())
+        self.assertEqual((r.checks[0].status, r.checks[0].reason), (h2core.FAIL, "docs/absent.md does not exist"))
+
+    def test_an_app_word_the_guides_quote_must_be_in_the_app_s_sources_outside_its_tests(self):
+        web, tauri = self.repo / "apps/web/src/pages", self.repo / "apps/desktop/src-tauri/src"
+        web.mkdir(parents=True)
+        tauri.mkdir(parents=True)
+        (web / "chat.page.tsx").write_text("<h1>Private chat</h1>\n", encoding="utf-8")
+        (tauri / "flow.rs").write_text('const A: &str = "Create my\\n cloud";\n"Skip for now"\n', encoding="utf-8")
+        (web / "chat.test.tsx").write_text('expect("Start the chat")\n', encoding="utf-8")
+        (tauri / "tests.rs").write_text('"Join my cloud"\n', encoding="utf-8")
+        words = ("Private chat", "Skip for now", "Start the chat", "Join my cloud")
+        self.assertEqual(self.docs.missing_app_words(self.repo, words), ["Start the chat", "Join my cloud"])
+
+    def test_the_quoted_words_check_names_what_the_guide_or_the_app_lacks(self):
+        (self.repo / "apps/web/src").mkdir(parents=True)
+        (self.repo / "apps/web/src/a.tsx").write_text("Private chat\nCopy invite\n", encoding="utf-8")
+        (self.repo / "docs" / "guide.md").write_text('Open **Private\nchat**, then "Send now".\n', encoding="utf-8")
+        r = h2core.Result("AC-H2-14", "Docs")
+        with r.check("words") as c:
+            self.docs._quotes_the_app(c, self.repo, {"docs/guide.md": ("Private chat", "Send now", "Copy invite")})
+        chk = r.checks[0]
+        self.assertEqual(chk.status, h2core.FAIL)
+        self.assertIn("not in the app: docs/guide.md: 'Send now'", chk.reason)
+        self.assertIn("not in the guide: docs/guide.md: 'Copy invite'", chk.reason)
+        self.assertNotIn("'Private chat'", chk.reason)
+
+    def test_only_relative_links_that_resolve_nowhere_in_the_repo_are_broken(self):
+        (self.repo / "docs" / "other.md").write_text("x\n", encoding="utf-8")
+        # It exists, but outside the checkout: a link to it would break in the repository.
+        (self.repo.parent / "outside.md").write_text("x\n", encoding="utf-8")
+        (self.repo / "docs" / "guide.md").write_text(
+            "[a](other.md) [b](other.md#part) [c](../SECURITY.md) [d](#here) [e](https://example.invalid/x)\n"
+            "[f](mailto:someone@example.invalid) [g](missing.md) [h](../../outside.md) [i](../docs/)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.docs.broken_links(self.repo, "docs/guide.md"), ["missing.md", "../../outside.md"])
+
+
 class RepoCoverage(unittest.TestCase):
     """Spec §15.1: each invariant MUST have a test. Checked on this checkout, without running anything."""
 
@@ -1400,6 +1574,46 @@ class CheckHeaders(unittest.TestCase):
             port = s.getsockname()[1]
         code, out = self._check(f"http://127.0.0.1:{port}")
         self.assertEqual(code, 2, out)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Against the real binaries (skipped, with the build command, when target/debug does not hold them)
+# --------------------------------------------------------------------------------------------------------------
+
+BIN_DIR = REPO / "target" / "debug"
+
+
+def _built(*names: str) -> bool:
+    return all((BIN_DIR / n).is_file() for n in names)
+
+
+def _real_context() -> h2context.Context:
+    return h2context.Context(h2context.Options(repo=REPO, bin_dir=BIN_DIR))
+
+
+@unittest.skipUnless(
+    _built("p2pc-server", "p2pc-device-test-client"),
+    "needs target/debug/p2pc-server and p2pc-device-test-client: cargo build -p p2pc-server && "
+    "cargo build -p p2pc-device --features test-client --bin p2pc-device-test-client",
+)
+class RealRevocation(unittest.TestCase):
+    def test_ac_h2_7_scripted_part_passes_and_its_manual_part_is_not_run(self):
+        import ach2_07_revocation as ac7
+
+        ctx = _real_context()
+        try:
+            res = ac7.run(ctx)
+        finally:
+            ctx.close()
+        by_name = {c.name: c for c in res.checks}
+        for name in (ac7.SETUP, ac7.CLOSE, ac7.REFUSED, ac7.UNAFFECTED):
+            self.assertEqual(by_name[name].status, h2core.PASS, f"{name}: {by_name[name].reason}")
+        self.assertLessEqual(by_name[ac7.CLOSE].timings["connection_closed_after_s"], ac7.LIMIT_S)
+        manual = by_name["Revoke the phone in the middle of a chat answer (manual)"]
+        self.assertEqual((manual.status, manual.reason), (h2core.MANUAL, h2core.NOT_RUN))
+        self.assertEqual(res.status, h2core.MANUAL)
+        # Nothing the run wrote down holds the admin key or a ticket.
+        self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
 
 
 if __name__ == "__main__":
