@@ -1718,6 +1718,97 @@ class RepoCoverage(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------------------------------------------
+# AC-H2-3's run with a fake hub and test device (the real ones: RealPairing, below)
+# --------------------------------------------------------------------------------------------------------------
+
+
+class PairingLabels(unittest.TestCase):
+    """The ticket and the test device get different labels, so the label that GET /v1/devices lists shows where it
+    came from. The hub keeps the label the device sends in its Pair (the ticket's only for a device that sends none,
+    gateway/pair.rs), and the web app always sends one, such as "iPhone (Safari)"."""
+
+    def _run(self, listed=lambda seen: seen["device"]):
+        """AC-H2-3's run against a fake hub and device that record the labels they are given. The fake hub lists the
+        device with ``listed(seen)``: by default the label the device sent, as the hub does."""
+        from unittest import mock
+
+        import ach2_03_pair_phones as ac3
+
+        seen: dict = {}
+        admin = {"kind": "key", "id": "abcdefghijkl"}
+
+        class Hub:
+            sockets = ["127.0.0.1:9"]
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
+            def pairing_ticket(self, label, scopes=None):
+                seen["ticket"], seen["scopes"] = label, scopes
+                return "a ticket"
+
+            def devices(self):
+                row = {"id": "dev_1", "label": listed(seen), "platform": "p2pc-device-test-client"}
+                row.update(scopes=seen["scopes"], revoked_at=None, last_seen_at="2026-12-05T12:00:00Z", paired_by=admin)
+                return [row]
+
+            def api(self, method, path, body=None, timeout=10):
+                return 200, {"principal": admin}
+
+            def stop(self, timeout=10):
+                return 0
+
+        class Device:
+            def __init__(self, client, ticket, *, label, hub_addrs):
+                seen["device"] = label
+
+            def start(self):
+                pass
+
+            def wait_for(self, pred, timeout):
+                event = {"event": "paired", "device_id": "dev_1"}
+                return event if pred(event) else None
+
+            def count(self, kind, **fields):
+                return 3
+
+            def wait_until(self, pred, timeout):
+                return pred()
+
+            def stderr_tail(self):
+                return ""
+
+            def stop(self, timeout=10):
+                return 0
+
+        class Ctx(h2context.Context):
+            def binary(self, name):
+                return Path(name)
+
+        ctx = Ctx(h2context.Options(repo=REPO, bin_dir=REPO / "target" / "debug"))
+        try:
+            with mock.patch.object(h2local, "LocalHub", Hub), mock.patch.object(h2local, "TestDevice", Device):
+                res = ac3.run(ctx)
+        finally:
+            ctx.close()
+        return seen, next(c for c in res.checks if c.name == ac3.DEVICES)
+
+    def test_the_ticket_and_the_device_have_labels_of_their_own_and_the_device_s_is_listed(self):
+        seen, listed = self._run()
+        self.assertNotEqual(seen["ticket"], seen["device"])
+        self.assertEqual(listed.status, h2core.PASS, listed.reason)
+        self.assertEqual(listed.evidence["device"]["label"], seen["device"])
+
+    def test_a_device_listed_with_the_ticket_s_label_fails(self):
+        seen, listed = self._run(listed=lambda seen: seen["ticket"])
+        self.assertEqual(listed.status, h2core.FAIL)
+        self.assertIn("the ticket's", listed.reason)
+
+
+# --------------------------------------------------------------------------------------------------------------
 # check-headers.sh against a local server (the headers of deploy/web/_headers, then broken ones)
 # --------------------------------------------------------------------------------------------------------------
 
@@ -1941,6 +2032,9 @@ class RealPairing(unittest.TestCase):
             ctx.close()
         listed = next(c for c in res.checks if c.name == ac3.DEVICES)
         self.assertEqual(listed.status, h2core.PASS, listed.reason)
+        # The real hub lists the label the device sent, not the ticket's.
+        self.assertEqual(listed.evidence["device"]["label"], ac3.DEVICE_LABEL)
+        self.assertNotEqual(ac3.DEVICE_LABEL, ac3.TICKET_LABEL)
         # paired_by is the principal of the admin key that minted the ticket, as GET /v1/whoami names it.
         self.assertEqual(listed.evidence["device"]["paired_by"], listed.evidence["admin"])
         self.assertEqual(listed.evidence["admin"]["kind"], "key")

@@ -3,8 +3,10 @@
 reports the connection as relayed.
 
 Scripted part, on this machine: a real hub on loopback (``h2local``) creates a pairing ticket, a native test device
-pairs with it, and ``GET /v1/devices`` must then list that device once, live, with the label, the platform and the
-scopes of its ticket, ``last_seen_at`` set and ``paired_by`` the admin key that created the ticket.
+pairs with it under a label of its own, and ``GET /v1/devices`` must then list that device once, live, with the label
+it sent (not the ticket's: the hub takes the ticket's label only for a device that sends none, and the web app always
+sends one), its platform, the scopes of its ticket, ``last_seen_at`` set and ``paired_by`` the admin key that created
+the ticket.
 
 The phones are the manual part. ``GET /v1/devices`` has no field that says whether a device's connection is relayed
 (a question for the spec), so the protocols read the relay from the phone's own Settings ("Relay in use").
@@ -28,12 +30,17 @@ SPEC = (
 HOW = "**Manual**, plus a scripted check of `GET /v1/devices`."
 AUTOMATED = (
     "a hub on loopback and a native test device that pairs with a fresh ticket: GET /v1/devices lists it once, live, "
-    "with the ticket's label and scopes, its platform, last_seen_at set and paired_by the admin key",
+    "with the label it sent (not the ticket's), the ticket's scopes, its platform, last_seen_at set and paired_by the "
+    "admin key",
 )
 
 LIMIT_S = 120
-DEVICES = "GET /v1/devices lists a paired device with what its ticket gave it"
-LABEL = "acc-h2-3-device"
+DEVICES = "GET /v1/devices lists a paired device with its own label and what its ticket gave it"
+# Different labels for the ticket and the test device, so that the listed one shows where it came from: the hub keeps
+# the label a device sends in its Pair (the ticket's only for a device that sends none), and the web app always sends
+# one.
+TICKET_LABEL = "acc-h2-3-ticket"
+DEVICE_LABEL = "acc-h2-3-device"
 SCOPES = ["jobs:read"]
 
 _SHOW_CODE = (
@@ -111,7 +118,11 @@ def _check_listed(c: h2core.CheckScope, hub: h2local.LocalHub, paired: dict) -> 
     c.require(len(rows) == 1, f"GET /v1/devices lists the paired device {len(rows)} times, not once")
     row = rows[0]
     c.evidence["device"] = {k: row.get(k) for k in ("id", "label", "platform", "scopes", "created_at", "last_seen_at", "paired_by", "revoked_at")}
-    c.require(row.get("label") == LABEL, f"label {row.get('label')!r}, not {LABEL!r}")
+    label = row.get("label")
+    c.require(
+        label != TICKET_LABEL, f"label {label!r} is the ticket's, not the one the device sent ({DEVICE_LABEL!r})"
+    )
+    c.require(label == DEVICE_LABEL, f"label {label!r}, not the one the device sent ({DEVICE_LABEL!r})")
     c.require(row.get("platform") == "p2pc-device-test-client", f"platform {row.get('platform')!r}")
     c.require(row.get("scopes") == SCOPES, f"scopes {row.get('scopes')!r}, not the ticket's {SCOPES}")
     c.require(row.get("revoked_at") is None, "the device is listed as revoked")
@@ -137,8 +148,8 @@ def run(ctx) -> h2core.Result:
                 hub.start()
             except h2local.HubError as e:
                 raise h2core.CheckFailed(str(e)) from None
-            ticket = hub.pairing_ticket(LABEL, scopes=SCOPES)
-            dev = h2local.TestDevice(client, ticket, label=LABEL, hub_addrs=hub.sockets)
+            ticket = hub.pairing_ticket(TICKET_LABEL, scopes=SCOPES)
+            dev = h2local.TestDevice(client, ticket, label=DEVICE_LABEL, hub_addrs=hub.sockets)
             session["dev"] = dev
             dev.start()
             paired = dev.wait_for(lambda e: e.get("event") == "paired", timeout=60)
