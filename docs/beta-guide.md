@@ -10,9 +10,12 @@ is exactly what we want to know.
 
 ## What you need
 
-- **A Windows 11 PC.** It needs at least 20 GiB of free space on the drive of your user folder, and virtualization
-  turned on in its firmware (most PCs have it on; the app tells you if it is off). An NVIDIA graphics card makes the
-  chat much faster, but is not needed.
+- **A Windows 11 PC** with virtualization turned on in its firmware (most PCs have it on; the app tells you if it is
+  off). An NVIDIA graphics card makes the chat much faster, but is not needed.
+- **Free space** on the drive of your user folder. The AI chat and transcription need at least 86 GiB free. Your hub PC
+  (below) needs 106 GiB, which also leaves room for your recordings. With less than 86 GiB, the app warns **"The AI
+  chat and transcription may not run on this PC"** when you choose what the PC shares. The share it suggests needs
+  126 GiB free, or 146 GiB on the hub PC; with less, it suggests a smaller share.
 - **Choose your hub PC.** The first PC you install becomes your cloud's **hub PC**: pick the one that is on most
   often. Your phone reaches your cloud only while the hub PC is on, awake and signed in.
 - **A phone:** an iPhone with a current iOS (Safari), or an Android phone with a current Chrome.
@@ -57,9 +60,10 @@ The app goes through these steps. You can stop at any step and come back later.
      restart."
    - If virtualization is off, the app explains how to turn it on in the firmware.
 3. **What this PC shares.** How much of this PC your cloud may use: **CPU cores**, **RAM (GiB)**, **Share the GPU**
-   (only with a suitable NVIDIA card), and **Disk space for P2PC**. The app marks how much the AI chat and transcription
-   need. **Keep this PC awake while sharing** stops Windows from putting the PC to sleep while it shares. The
-   suggested values are fine: click **Continue**. You can change them later.
+   (only with a suitable NVIDIA card), and **Disk space for P2PC**. The app marks the 50 GiB that the AI chat and
+   transcription need: keep the disk space at or above that mark. **Keep this PC awake while sharing** stops Windows
+   from putting the PC to sleep while it shares. The suggested values are fine: click **Continue**. You can change
+   them later.
 4. **Create or join.** On your first PC, click **Create my cloud**. (On a second PC you click **Join my cloud**
    instead: see [Add a second PC](#6-add-a-second-pc).)
 5. **Add my phone.** Pair your phone now: see the next section.

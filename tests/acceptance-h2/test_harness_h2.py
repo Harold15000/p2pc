@@ -1518,6 +1518,55 @@ class DocsCheck(unittest.TestCase):
             self.docs._covers(c, self.repo, "docs/absent.md", ())
         self.assertEqual((r.checks[0].status, r.checks[0].reason), (h2core.FAIL, "docs/absent.md does not exist"))
 
+    def _disk_rs(self, **gib) -> None:
+        consts = dict(
+            FLOOR_GIB=20, IMAGE_ALLOWANCE_GIB=16, TEMPLATES_SHARE_GIB=50, DEFAULT_SHARE_CAP_GIB=90, BLOB_QUOTA_CAP_GIB=20
+        )
+        consts.update(gib)
+        path = self.repo / self.docs.DISK_RS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"/// §8.2.\npub const {k}: u64 = {v};\n\n" for k, v in consts.items()), encoding="utf-8")
+
+    def _disk_check(self, guide: str) -> h2core.Check:
+        (self.repo / self.docs.BETA_GUIDE).write_text(guide, encoding="utf-8")
+        r = h2core.Result("AC-H2-14", "Docs")
+        with r.check("disk") as c:
+            self.docs._states_disk_needs(c, self.repo)
+        return r.checks[0]
+
+    def test_the_free_space_comes_from_the_app_s_own_disk_arithmetic(self):
+        # §8.2: the share, plus the image store and the floor that stays free, plus the hub's blob quota on the hub PC.
+        self._disk_rs(IMAGE_ALLOWANCE_GIB=18)
+        self.assertEqual(
+            self.docs.disk_needs(self.repo),
+            {
+                "the share the AI chat and transcription need": 50,
+                "free space for the AI chat and transcription": 88,
+                "free space for the AI chat and transcription on the hub PC": 108,
+                "free space for the suggested share": 128,
+                "free space for the suggested share on the hub PC": 148,
+            },
+        )
+
+    def test_the_guide_must_state_each_amount_of_free_space(self):
+        self._disk_rs()
+        chk = self._disk_check("The chat needs a 50 GiB share: 86 GiB free (106 GiB on the\nhub PC), 126 GiB for more.\n")
+        self.assertEqual(
+            (chk.status, chk.reason),
+            (h2core.FAIL, "docs/beta-guide.md does not state: free space for the suggested share on the hub PC (146 GiB)"),
+        )
+        chk = self._disk_check("A 50 GiB share: 86 GiB free (106 GiB on the hub PC); 126 GiB, or 146 GiB on the hub PC.\n")
+        self.assertEqual((chk.status, chk.reason), (h2core.PASS, ""))
+
+    def test_a_constant_the_check_cannot_read_fails_and_names_it(self):
+        (self.repo / "apps/desktop/src-tauri/src/setup").mkdir(parents=True)
+        (self.repo / self.docs.DISK_RS).write_text("pub const FLOOR: u64 = 20;\n", encoding="utf-8")
+        chk = self._disk_check("86 GiB\n")
+        self.assertEqual(
+            (chk.status, chk.reason),
+            (h2core.FAIL, "apps/desktop/src-tauri/src/setup/disk.rs has no `pub const FLOOR_GIB: u64 = <GiB>;`"),
+        )
+
     def test_an_app_word_the_guides_quote_must_be_in_the_app_s_sources_outside_its_tests(self):
         web, tauri = self.repo / "apps/web/src/pages", self.repo / "apps/desktop/src-tauri/src"
         web.mkdir(parents=True)

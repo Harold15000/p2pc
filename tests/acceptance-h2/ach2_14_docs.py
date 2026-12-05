@@ -28,14 +28,17 @@ SPEC = (
 HOW = "Manual: one tester who did not build it."
 AUTOMATED = (
     "docs/beta-guide.md covers each topic the spec lists (with the app's own words) plus joining a second PC and how to "
-    "report a problem; docs/self-hosting.md covers the web app and the relay; SECURITY.md has its H2 section and its "
-    "known limits; every button and message the guides quote is still in the app's sources; every relative link of "
-    "both guides resolves",
+    "report a problem, and states the free space that the app's disk arithmetic asks for; docs/self-hosting.md covers "
+    "the web app and the relay; SECURITY.md has its H2 section and its known limits; every button and message the "
+    "guides quote is still in the app's sources; every relative link of both guides resolves",
 )
 
 BETA_GUIDE = "docs/beta-guide.md"
 SELF_HOSTING = "docs/self-hosting.md"
 SECURITY = "SECURITY.md"
+# The first run's disk arithmetic (§8.2): the beta guide must state the free space it asks for.
+DISK_RS = "apps/desktop/src-tauri/src/setup/disk.rs"
+_DISK_CONSTS = ("FLOOR_GIB", "IMAGE_ALLOWANCE_GIB", "TEMPLATES_SHARE_GIB", "DEFAULT_SHARE_CAP_GIB", "BLOB_QUOTA_CAP_GIB")
 
 # (topic, the words a tester looks for): every word must be in the guide.
 BETA_TOPICS = (
@@ -68,6 +71,7 @@ SECURITY_TOPICS = (
 # tester: each must be in the guide and in the app's sources (not only in their tests).
 GUIDE_APP_WORDS = {
     BETA_GUIDE: (
+        "The AI chat and transcription may not run on this PC",
         "Check for updates and verify the web app automatically:",
         "Checking this PC",
         "Install WSL",
@@ -230,6 +234,37 @@ def _covers(c: h2core.CheckScope, repo: Path, rel: str, topics) -> None:
     c.require(not missing, f"{rel} does not cover: " + "; ".join(missing))
 
 
+def disk_needs(repo: Path) -> dict[str, int]:
+    """The amounts of disk, in GiB, that the first run asks for (§8.2 "Disk arithmetic"), from the app's own constants.
+    Free space is the share plus the image store and the floor that stays free, plus the hub's blob quota on the hub
+    PC."""
+    text = (repo / DISK_RS).read_text(encoding="utf-8")
+    gib = {}
+    for name in _DISK_CONSTS:
+        m = re.search(rf"^pub const {name}: u64 = (\d+);$", text, re.M)
+        if m is None:
+            raise h2core.CheckFailed(f"{DISK_RS} has no `pub const {name}: u64 = <GiB>;`")
+        gib[name] = int(m.group(1))
+    fixed, hub = gib["FLOOR_GIB"] + gib["IMAGE_ALLOWANCE_GIB"], gib["BLOB_QUOTA_CAP_GIB"]
+    return {
+        "the share the AI chat and transcription need": gib["TEMPLATES_SHARE_GIB"],
+        "free space for the AI chat and transcription": fixed + gib["TEMPLATES_SHARE_GIB"],
+        "free space for the AI chat and transcription on the hub PC": fixed + gib["TEMPLATES_SHARE_GIB"] + hub,
+        "free space for the suggested share": fixed + gib["DEFAULT_SHARE_CAP_GIB"],
+        "free space for the suggested share on the hub PC": fixed + gib["DEFAULT_SHARE_CAP_GIB"] + hub,
+    }
+
+
+def _states_disk_needs(c: h2core.CheckScope, repo: Path) -> None:
+    c.require((repo / BETA_GUIDE).is_file(), f"{BETA_GUIDE} does not exist")
+    c.require((repo / DISK_RS).is_file(), f"{DISK_RS} does not exist")
+    guide = " ".join((repo / BETA_GUIDE).read_text(encoding="utf-8").split())
+    needs = disk_needs(repo)
+    c.evidence["gib"] = needs
+    missing = [f"{what} ({n} GiB)" for what, n in needs.items() if not _holds(guide, f"{n} GiB")]
+    c.require(not missing, f"{BETA_GUIDE} does not state: " + ", ".join(missing))
+
+
 def _app_text(repo: Path) -> str:
     """The app's sources, not their tests, with every run of white space as one space: the formatter wraps JSX text
     anywhere, and the page shows it with one space (the guides are compared the same way)."""
@@ -294,6 +329,8 @@ def run(ctx) -> h2core.Result:
     repo = Path(ctx.repo)
     with res.check("the beta tester guide covers what the spec lists") as c:
         _covers(c, repo, BETA_GUIDE, BETA_TOPICS)
+    with res.check("the beta tester guide states the free space that the app's disk arithmetic asks for") as c:
+        _states_disk_needs(c, repo)
     with res.check("the self-hosting guide covers the web app and the relay") as c:
         _covers(c, repo, SELF_HOSTING, SELF_TOPICS)
     with res.check("SECURITY.md covers H2 and its residual risks") as c:
