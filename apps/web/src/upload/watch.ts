@@ -68,9 +68,7 @@ export class JobWatch {
     if (this.#asking !== null) return;
     const asking = new AbortController();
     this.#asking = asking;
-    void this.#run(asking.signal).finally(() => {
-      if (this.#asking === asking) this.#asking = null;
-    });
+    void this.#run(asking);
   }
 
   /** Stops asking. What is known stays. */
@@ -95,26 +93,43 @@ export class JobWatch {
     this.start();
   }
 
-  async #run(signal: AbortSignal): Promise<void> {
-    for (;;) {
-      const again = this.#listNext ? await this.#list(signal) : await this.#look(signal);
-      if (signal.aborted || !again) return;
-      await this.#env.wait(POLL_MS, signal);
-      if (signal.aborted) return;
+  async #run(asking: AbortController): Promise<void> {
+    const { signal } = asking;
+    try {
+      for (;;) {
+        if (this.#listNext) await this.#list(signal);
+        else await this.#look(signal);
+        // Decided in the turn in which the asking ends, with the jobs as they are then: `follow` starts no asking
+        // while one runs, so a job that is followed just behind the last answer must be seen here.
+        if (signal.aborted || !this.#goesOn()) return;
+        await this.#env.wait(POLL_MS, signal);
+        if (signal.aborted) return;
+      }
+    } finally {
+      if (this.#asking === asking) this.#asking = null;
     }
   }
 
-  /** Whether to ask again after `problem`: only a hub that could not be reached may answer differently then. */
-  #failed(problem: ListProblem): boolean {
-    this.#listNext = true;
-    this.#set({ ...this.#state, problem });
-    return problem === "hub_unreachable";
+  /**
+   * Whether to ask again: while a job is not over, and after a problem only when the hub could not be reached (no
+   * other asking would be answered differently).
+   */
+  #goesOn(): boolean {
+    const { jobs, problem } = this.#state;
+    if (problem !== null) return problem === "hub_unreachable";
+    return jobs.some((job) => !isOver(job.status));
   }
 
-  /** Asks for the list. Resolves with whether to ask again. */
-  async #list(signal: AbortSignal): Promise<boolean> {
+  /** The asking brought `problem`: the next one is for the whole list. */
+  #failed(problem: ListProblem): void {
+    this.#listNext = true;
+    this.#set({ ...this.#state, problem });
+  }
+
+  /** Asks for the list. */
+  async #list(signal: AbortSignal): Promise<void> {
     const listed = await listTranscriptions(this.#env.hub);
-    if (signal.aborted) return false;
+    if (signal.aborted) return;
     if (!listed.ok) return this.#failed(listed.problem);
     const jobs = [...listed.jobs];
     for (const [id, last] of [...this.#followed]) {
@@ -124,7 +139,7 @@ export class JobWatch {
         continue;
       }
       const read = await readTranscription(this.#env.hub, id);
-      if (signal.aborted) return false;
+      if (signal.aborted) return;
       if (read.ok) {
         this.#followed.set(id, read.job);
         jobs.push(read.job);
@@ -142,15 +157,14 @@ export class JobWatch {
     jobs.sort(newestFirst);
     this.#listNext = false;
     this.#set({ jobs, loaded: true, problem: null });
-    return jobs.some((job) => !isOver(job.status));
   }
 
-  /** Asks about each job that is not over, by its ID. Resolves with whether to ask again. */
-  async #look(signal: AbortSignal): Promise<boolean> {
+  /** Asks about each job that is not over, by its ID. */
+  async #look(signal: AbortSignal): Promise<void> {
     const open = this.#state.jobs.filter((job) => !isOver(job.status)).map((job) => job.id);
     for (const id of open) {
       const read = await readTranscription(this.#env.hub, id);
-      if (signal.aborted) return false;
+      if (signal.aborted) return;
       if (read.ok) {
         if (this.#followed.has(id)) this.#followed.set(id, read.job);
         // Into the list as it is now: a job may have been launched meanwhile.
@@ -163,6 +177,5 @@ export class JobWatch {
         return this.#failed(read.problem);
       }
     }
-    return this.#state.jobs.some((job) => !isOver(job.status));
   }
 }

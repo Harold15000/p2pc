@@ -155,6 +155,40 @@ describe("JobWatch (H2 §9.4: the job survives the tab)", () => {
     expect(asked()).toBe(1);
   });
 
+  it("follows a job that is launched just as the asking ends", async () => {
+    // The launch's answer comes right behind the last job's: after the watch saw that nothing is open, and before
+    // its asking has ended. However many turns behind it comes, the launched job is asked about.
+    for (const turns of [1, 2, 3, 4, 5, 6]) {
+      const first = hub.addJob(phone);
+      const second = hub.addJob(phone);
+      const launched = await view(second.id);
+      // The list holds only the first: the second is the one this visit launches.
+      const list = JSON.stringify({ items: [hub.jobJson(first)] });
+      hub.instead.set("jobs", () => bytesResponse(200, new TextEncoder().encode(list)));
+      let launch = true;
+      const racing: JobWatch = new JobWatch({ hub: session, wait: ticks.wait }, (state) => {
+        if (!launch || state.jobs.find((job) => job.id === first.id)?.status !== "succeeded") return;
+        launch = false;
+        void (async () => {
+          for (let turn = 1; turn < turns; turn++) await null;
+          racing.follow(launched);
+        })();
+      });
+      racing.start();
+      await ticks.next();
+
+      hub.succeed(first, "Hello.");
+      ticks.tick();
+      await turnsUntil(() => racing.state.jobs.length === 2, "the launched job in the list");
+      await turnsUntil(() => ticks.waiting === 1, `the next asking, for a job launched ${turns} turns behind the answer`);
+      hub.move(second, "running");
+      ticks.tick();
+      await turnsUntil(() => racing.state.jobs.some((job) => job.status === "running"), "the launched job's state");
+      racing.stop();
+      expect(ticks.waiting).toBe(0);
+    }
+  });
+
   it("lists a job that was just launched at once, and follows it even when the hub's list does not hold it", async () => {
     watch.start();
     await turnsUntil(() => watch.state.loaded, "the list");
