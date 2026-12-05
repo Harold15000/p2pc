@@ -22,7 +22,7 @@ secret and publishes nothing. The release manager signs, deploys the web build, 
 | --- | --- | --- |
 | tag | the release manager, with the founder's OK | push `v<version>` (a pre-release, `v0.2.0-beta.1`, goes to the beta channel; a release, `v1.0.0`, to stable) on a commit that carries the version and a raised `deploy/wsl/image-version` |
 | `preflight` | CI, the workflow's gate, before any build | reads the channels' `release.json`: the release must be above its channel's release, and the node image version it builds above the image of every channel's release |
-| `plan` | CI, `.github/workflows/release.yml` | decides what the app compiles in: both encodings of the release key, the channel's endpoints, the web origin and the web build's version, the node image's URL, SHA-256, version and `min_server_version`; records the commit and the CI run |
+| `plan` | CI, `.github/workflows/release.yml` | decides what the app compiles in: both encodings of the release key, the channel's endpoints, the web origin and the web build's version, the node image's URL, SHA-256, version and `min_server_version`; records the commit and the CI run. It refuses a web build whose `min_hub_version` lets in an H1 hub (below 0.2.0, its pre-releases aside: H1 hubs have no `p2pc/device/1`) or is above the release's own hub |
 | `app-env` | CI | prints the plan's values as the environment of the app's build |
 | build | CI | the Linux release, the web build (twice, compared), the template bundle (`--release`), the node image (at `deploy/wsl/image-version`), the installer (Windows, with the plan's values) |
 | `stage` | CI | checks every build against the plan and collects them into a release directory, every file hashed: the artifact `release-unsigned` |
@@ -110,7 +110,9 @@ directory given, which must not exist (and, inside the repository, must be ignor
 
 The builds a development machine cannot make are stand-ins (`release-pipeline stand-ins`): an installer, a node
 image, a Linux release and a web build of a few bytes each, with the names and the shape of the real ones (the image's
-bytes are its release's, as the real image carries its release's agent and hub). The template bundle is the
+bytes are its release's, as the real image carries its release's agent and hub; the web build's `min_hub_version` is
+the one `apps/web/package.json` gives the real build). The default version is the next patch release's `-dryrun.1`,
+and at least `0.2.0-dryrun.1`: `plan` refuses a release below its web build's floor. The template bundle is the
 repository's own, compiled with the release rules. The dry run checks that publishing before the web build is deployed
 is refused, and that publishing again changes nothing. Then it makes the next release into the same channel
 (`-dryrun.2`): its gate must refuse it while `deploy/wsl/image-version` is unchanged; with that version raised, it is

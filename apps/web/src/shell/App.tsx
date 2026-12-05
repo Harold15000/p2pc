@@ -8,7 +8,7 @@ import type { JSX } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 
 import { serverOf } from "../hub/session";
-import { sessionBanner, stateLabel } from "../ui/messages";
+import { displayHubName, sessionBanner, stateLabel } from "../ui/messages";
 import type { AppContext, Services } from "./context";
 import { type PageDef, findPage } from "./pages";
 import { hashOf } from "./router";
@@ -105,7 +105,7 @@ export function App({ services }: { services: Services }): JSX.Element {
 }
 
 function TopBar({ app }: { app: AppContext }): JSX.Element {
-  const hubName = serverOf(app.state)?.hubName ?? app.device?.paired?.hubName ?? "";
+  const hubName = displayHubName(serverOf(app.state)?.hubName ?? app.device?.paired?.hubName, { capitalized: true });
   return (
     <header class="topbar">
       <a class="brand" href={hashOf("/")}>

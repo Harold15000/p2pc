@@ -152,7 +152,7 @@ pub(crate) mod tests {
             release: Version::parse("0.2.0-beta.1").unwrap(),
             image: Version::parse("0.3.0").unwrap(),
             web: Version::parse("0.1.0").unwrap(),
-            web_min_hub: Version::parse("0.1.0").unwrap(),
+            web_min_hub: Version::parse(crate::plan::tests::WEB_MIN_HUB).unwrap(),
         }
     }
 

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   SAFARI_MAY_FORGET,
   cameraMessage,
+  displayHubName,
   forgetMessage,
   pairMessage,
   sessionBanner,
@@ -32,6 +33,16 @@ describe("the spec's own words", () => {
     });
   });
 
+  it("shows a hub that nobody named as \"your cloud\" (§5.3 step 3)", () => {
+    expect(displayHubName("")).toBe("your cloud");
+    expect(displayHubName(null)).toBe("your cloud");
+    expect(displayHubName(undefined)).toBe("your cloud");
+    expect(displayHubName("", { capitalized: true })).toBe("Your cloud");
+    // A name is the owner's own, shown as it is.
+    expect(displayHubName("Family cloud")).toBe("Family cloud");
+    expect(displayHubName("iMac", { capitalized: true })).toBe("iMac");
+  });
+
   it("warns that Safari may forget a pairing made in a tab after 7 days (§9.3)", () => {
     expect(SAFARI_MAY_FORGET).toContain("Safari may forget this pairing after 7 days without use");
   });
@@ -44,6 +55,9 @@ describe("pairMessage", () => {
     expect(pairMessage({ kind: "unreachable" })).toMatchObject({ retry: true });
     expect(pairMessage({ kind: "busy" })).toMatchObject({ retry: true });
     expect(pairMessage({ kind: "already_paired", hubName: "Home" }).text).toContain("Home");
+    expect(pairMessage({ kind: "already_paired", hubName: "" }).text).toContain(
+      "This browser is already paired with your cloud.",
+    );
     for (const kind of ["invalid_label", "failed"] as const) {
       expect(pairMessage({ kind }).text.length, kind).toBeGreaterThan(0);
     }
