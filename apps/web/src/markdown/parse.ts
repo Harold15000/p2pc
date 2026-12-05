@@ -54,6 +54,17 @@ const GREATER = 0x3e;
 const LOWER_H = 0x68;
 const NEWLINE = 0x0a;
 
+/** Nothing, or a link title: `"…"`, `'…'` or `(…)` with no other quote of its kind inside. */
+function isTitle(rest: string): boolean {
+  if (rest === "") return true;
+  if (rest.length < 2) return false;
+  const first = rest[0];
+  const last = rest[rest.length - 1];
+  const inner = rest.slice(1, -1);
+  if (first === '"' || first === "'") return last === first && !inner.includes(first);
+  return first === "(" && last === ")" && !inner.includes("(") && !inner.includes(")");
+}
+
 function isSpace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0b || code === 0x0c || code === 0x0d || code === 0xa0;
 }
@@ -206,6 +217,8 @@ class InlineScanner {
     let url = inside.slice(0, cut);
     if (url.startsWith("<") && url.endsWith(">")) url = url.slice(1, -1);
     if (url === "" || url.length > MAX_URL) return null;
+    // After the URL only a title may come (it is not shown); anything else means this is no link, and stays text.
+    if (!isTitle(inside.slice(cut).trim())) return null;
     return { text: s.slice(at + 1, close), url, end: end + 1 };
   }
 

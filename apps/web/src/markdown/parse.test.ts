@@ -191,42 +191,51 @@ describe("inlines", () => {
   });
 
   it("reads links, bare URLs and autolinks as links with their text and URL", () => {
-    expect(parseMarkdown("[docs](https://example.com/a) and https://example.com/b. <https://example.com/c>")).toEqual([
+    expect(parseMarkdown("[docs](https://example.invalid/a) and https://example.invalid/b. <https://example.invalid/c>")).toEqual([
       paragraph(
-        { kind: "link", text: "docs", url: "https://example.com/a" },
+        { kind: "link", text: "docs", url: "https://example.invalid/a" },
         text(" and "),
-        { kind: "link", text: "https://example.com/b", url: "https://example.com/b" },
+        { kind: "link", text: "https://example.invalid/b", url: "https://example.invalid/b" },
         text(". "),
-        { kind: "link", text: "https://example.com/c", url: "https://example.com/c" },
+        { kind: "link", text: "https://example.invalid/c", url: "https://example.invalid/c" },
       ),
     ]);
   });
 
   it("reads an image as an image link, never as something to load", () => {
-    expect(parseMarkdown("![a cat](https://example.com/cat.png)")).toEqual([
-      paragraph({ kind: "image", text: "a cat", url: "https://example.com/cat.png" }),
+    expect(parseMarkdown("![a cat](https://example.invalid/cat.png)")).toEqual([
+      paragraph({ kind: "image", text: "a cat", url: "https://example.invalid/cat.png" }),
     ]);
   });
 
   it("ignores a link title", () => {
-    expect(parseMarkdown('[t](https://example.com "Title")')).toEqual([
-      paragraph({ kind: "link", text: "t", url: "https://example.com" }),
+    expect(parseMarkdown('[t](https://example.invalid "Title")')).toEqual([
+      paragraph({ kind: "link", text: "t", url: "https://example.invalid" }),
     ]);
   });
 
+  it("reads a link only when what follows its URL is a title, and otherwise loses no text", () => {
+    for (const source of ["[x](java\tscript:alert(1))", "[x](a b)", "[x](a 'b' c)", '[x](a "b)']) {
+      expect(parseMarkdown(source), source).toEqual([paragraph(text(source))]);
+    }
+    for (const title of ['"b"', "'b'", "(b)", '"b c"']) {
+      expect(parseMarkdown(`[x](a ${title})`), title).toEqual([paragraph({ kind: "link", text: "x", url: "a" })]);
+    }
+  });
+
   it("keeps balanced parentheses in a link's URL", () => {
-    expect(parseMarkdown("[w](https://example.com/a_(b)) end")).toEqual([
-      paragraph({ kind: "link", text: "w", url: "https://example.com/a_(b)" }, text(" end")),
+    expect(parseMarkdown("[w](https://example.invalid/a_(b)) end")).toEqual([
+      paragraph({ kind: "link", text: "w", url: "https://example.invalid/a_(b)" }, text(" end")),
     ]);
   });
 
   it("ends a bare URL before trailing punctuation", () => {
-    expect(parseMarkdown("see https://example.com/x, then (https://example.com/y).")).toEqual([
+    expect(parseMarkdown("see https://example.invalid/x, then (https://example.invalid/y).")).toEqual([
       paragraph(
         text("see "),
-        { kind: "link", text: "https://example.com/x", url: "https://example.com/x" },
+        { kind: "link", text: "https://example.invalid/x", url: "https://example.invalid/x" },
         text(", then ("),
-        { kind: "link", text: "https://example.com/y", url: "https://example.com/y" },
+        { kind: "link", text: "https://example.invalid/y", url: "https://example.invalid/y" },
         text(")."),
       ),
     ]);
@@ -255,7 +264,7 @@ describe("hostile text (SI-H2-12)", () => {
   });
 
   it("reads very long text in bounded time, and keeps all of it", () => {
-    const line = "word *em* **strong** `code` [l](https://example.com) _u_ ";
+    const line = "word *em* **strong** `code` [l](https://example.invalid) _u_ ";
     const source = line.repeat(Math.ceil(MAX_MARKDOWN_CHARS / line.length) * 3);
     const started = performance.now();
     const blocks = parseMarkdown(source);
@@ -273,6 +282,17 @@ describe("hostile text (SI-H2-12)", () => {
       const blocks = parseMarkdown(source);
       expect(performance.now() - started, unit).toBeLessThan(5_000);
       expect(blocks.length, unit).toBeGreaterThan(0);
+    }
+  });
+
+  it("reads many link openers before one long parenthesis in bounded time", () => {
+    for (const inside of ["a ".repeat(1_400), "a".repeat(2_900), `a ${"'b".repeat(1_400)}`]) {
+      const unit = `${"[".repeat(1_000)}](${inside})`;
+      const source = unit.repeat(Math.floor(MAX_MARKDOWN_CHARS / unit.length));
+      const started = performance.now();
+      const blocks = parseMarkdown(source);
+      expect(performance.now() - started).toBeLessThan(5_000);
+      expect(plain((blocks[0]?.kind === "paragraph" && blocks[0].inlines) || [])).toBe(source);
     }
   });
 

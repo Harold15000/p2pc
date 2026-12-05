@@ -98,8 +98,8 @@ describe("hostile text (SI-H2-12)", () => {
       `- ${HOSTILE}`,
       `1. ${HOSTILE}`,
       `# ${HOSTILE}`,
-      `[${HOSTILE}](https://example.com)`,
-      `![${HOSTILE}](https://example.com/x.png)`,
+      `[${HOSTILE}](https://example.invalid)`,
+      `![${HOSTILE}](https://example.invalid/x.png)`,
     ];
     for (const source of inside) {
       show(source);
@@ -119,17 +119,18 @@ describe("hostile text (SI-H2-12)", () => {
     const urls = [
       "javascript:globalThis.pwned=1",
       "JaVaScRiPt:globalThis.pwned=1",
-      "javascript:globalThis.pwned=1//https://example.com",
+      "javascript:globalThis.pwned=1//https://example.invalid",
       "\u0001javascript:globalThis.pwned=1",
+      "java\tscript:globalThis.pwned=1",
       "&#106;avascript:globalThis.pwned=1",
       "%6Aavascript:globalThis.pwned=1",
       "data:text/html,<script>globalThis.pwned=1</script>",
       "vbscript:msgbox(1)",
       "file:///etc/passwd",
-      "blob:https://example.com/00000000-0000-0000-0000-000000000000",
-      "//example.com/no-scheme",
+      "blob:https://example.invalid/00000000-0000-0000-0000-000000000000",
+      "//example.invalid/no-scheme",
       "/relative",
-      "mailto:someone@example.com",
+      "mailto:someone@example.invalid",
     ];
     for (const url of urls) {
       for (const source of [`[x](${url})`, `![x](${url})`]) {
@@ -145,7 +146,7 @@ describe("hostile text (SI-H2-12)", () => {
   it("offers to open only the http or https URLs inside a hostile autolink", async () => {
     // The bare https URL at the end of the first one is a URL of its own, and may be offered.
     const cases = [
-      { url: "javascript:globalThis.pwned=1//https://example.com", offered: 1 },
+      { url: "javascript:globalThis.pwned=1//https://example.invalid", offered: 1 },
       { url: "javascript:globalThis.pwned=1", offered: 0 },
     ];
     for (const { url, offered } of cases) {
@@ -155,21 +156,21 @@ describe("hostile text (SI-H2-12)", () => {
       for (const open of opens) open.click();
       await until(() => root.querySelectorAll(".md-confirm").length === offered, "the confirmations", root);
       expectInert();
-      for (const anchor of root.querySelectorAll("a")) expect(anchor.getAttribute("href")).toBe("https://example.com/");
+      for (const anchor of root.querySelectorAll("a")) expect(anchor.getAttribute("href")).toBe("https://example.invalid/");
     }
   });
 
   it("shows a link as text with an Open button, and makes a link only once the user confirms", async () => {
-    show("Read [the docs](https://example.com/a?b=1#c) first.");
+    show("Read [the docs](https://example.invalid/a?b=1#c) first.");
     expect(text()).toContain("Read the docs");
     expect(root.querySelector("a")).toBeNull();
 
     buttonIn(root, "Open").click();
     await until(() => root.querySelector("a") !== null, "the confirmation", root);
-    expect(text()).toContain("example.com");
-    expect(text()).toContain("https://example.com/a?b=1#c");
+    expect(text()).toContain("example.invalid");
+    expect(text()).toContain("https://example.invalid/a?b=1#c");
     const anchor = root.querySelector("a") as HTMLAnchorElement;
-    expect(anchor.getAttribute("href")).toBe("https://example.com/a?b=1#c");
+    expect(anchor.getAttribute("href")).toBe("https://example.invalid/a?b=1#c");
     expect(anchor.getAttribute("target")).toBe("_blank");
     expect(anchor.getAttribute("rel")?.split(" ").sort()).toEqual(["noopener", "noreferrer"]);
     expectInert();
@@ -180,16 +181,16 @@ describe("hostile text (SI-H2-12)", () => {
   });
 
   it("shows the host a link really goes to, whatever its text says", async () => {
-    show("[https://bank.example.com/](https://evil.example/login)");
+    show("[https://bank.example.invalid/](https://evil.example.invalid/login)");
     buttonIn(root, "Open").click();
     await until(() => root.querySelector("a") !== null, "the confirmation", root);
-    expect(root.querySelector(".md-host")?.textContent).toBe("evil.example");
+    expect(root.querySelector(".md-host")?.textContent).toBe("evil.example.invalid");
   });
 
   it("shows a look-alike host as it really is spelled", async () => {
     // A Cyrillic "а" in place of the Latin "a".
-    const url = "https://exаmple.com/";
-    show(`[example.com](${url})`);
+    const url = "https://exаmple.invalid/";
+    show(`[example.invalid](${url})`);
     buttonIn(root, "Open").click();
     await until(() => root.querySelector("a") !== null, "the confirmation", root);
     const host = root.querySelector(".md-host")?.textContent ?? "";
@@ -198,12 +199,12 @@ describe("hostile text (SI-H2-12)", () => {
   });
 
   it("never loads an image: shows its text, and asks before opening it", async () => {
-    show("![a cat](https://example.com/cat.png)");
+    show("![a cat](https://example.invalid/cat.png)");
     expectInert();
     expect(text()).toContain("a cat");
     buttonIn(root, "Open").click();
     await until(() => root.querySelector("a") !== null, "the confirmation", root);
-    expect(root.querySelector("a")?.getAttribute("href")).toBe("https://example.com/cat.png");
+    expect(root.querySelector("a")?.getAttribute("href")).toBe("https://example.invalid/cat.png");
     expectInert();
   });
 
@@ -238,7 +239,7 @@ describe("bounds", () => {
     const depth = 10_000;
     for (const source of [
       `${"*_".repeat(depth)}x${"_*".repeat(depth)}`,
-      `${"[".repeat(depth)}x${"](https://example.com)".repeat(depth)}`,
+      `${"[".repeat(depth)}x${"](https://example.invalid)".repeat(depth)}`,
       ">".repeat(100_000),
       "+ ".repeat(30_000),
     ]) {
