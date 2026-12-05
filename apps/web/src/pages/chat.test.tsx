@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { ChatHistory, type ChatMessage } from "../chat/history";
 import { DB_NAME, STORE_CHAT } from "../storage/db";
+import type { Vault } from "../storage/vault";
 import { type Harness, startApp } from "../testing/app-harness";
 import { buttonsIn, settle } from "../testing/dom-wait";
 import { FakeCloud, type JobJson, type SetupJson, gpuNode, serviceJson } from "../testing/fake-cloud";
@@ -29,15 +30,19 @@ interface Chat {
   ollama: FakeOllama;
 }
 
-async function chat(prepare: (cloud: FakeCloud, hub: FakeHub) => void = () => {}): Promise<Chat> {
+async function chat(
+  prepare: (cloud: FakeCloud, hub: FakeHub) => void = () => {},
+  options: { path?: string; wrapVault?: (vault: Vault) => Vault } = {},
+): Promise<Chat> {
   let ollama: FakeOllama | null = null;
   const started = await startApp({
-    path: "/chat",
+    path: options.path ?? "/chat",
     pages: { home: { page: homePage }, chat: { page: chatPage } },
     prepare: (cloud, hub) => {
       ollama = new FakeOllama(hub);
       prepare(cloud, hub);
     },
+    wrapVault: options.wrapVault,
   });
   app = started;
   if (ollama === null) throw new Error("no service");
@@ -386,6 +391,47 @@ describe("the history (§9.4)", () => {
       { role: "user", content: "Go on" },
       { role: "assistant", content: "Half", model: "qwen3:4b-instruct", interrupted: true },
     ]);
+  });
+
+  it("is not written over when the page is left while it is still being read", async () => {
+    // The next vault the page opens holds its first read (the history's) and tells when it is closed.
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const watched = { armed: false, reading: false, closed: false };
+    const wrapVault = (vault: Vault): Vault => {
+      if (!watched.armed) return vault;
+      watched.armed = false;
+      const unseal = vault.unseal.bind(vault);
+      vault.unseal = async (purpose, sealed) => {
+        watched.reading = true;
+        await held;
+        return unseal(purpose, sealed);
+      };
+      const close = vault.close.bind(vault);
+      vault.close = () => {
+        watched.closed = true;
+        close();
+      };
+      return vault;
+    };
+    const { page } = await chat(undefined, { path: "/", wrapVault });
+    const stored = await ChatHistory.open(await page.vault());
+    await stored.save([
+      { role: "user", content: "Kept question" },
+      { role: "assistant", content: "Kept answer", model: "qwen3:4b-instruct" },
+    ]);
+    await stored.close();
+    watched.armed = true;
+    page.go("/chat");
+    await page.until(() => watched.reading, "the history's read");
+    page.go("/");
+    await page.until(() => watched.closed, "the history to close");
+    release();
+    page.go("/chat");
+    await page.until(() => messages(page).length === 2, "the stored conversation");
+    expect(messages(page).map((m) => m.text)).toEqual(["Kept question", "Kept answer"]);
   });
 
   it("is deleted by Clear history, once confirmed", async () => {

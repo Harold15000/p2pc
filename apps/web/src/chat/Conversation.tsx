@@ -51,6 +51,8 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
   useEffect(() => {
     mounted.current = true;
     let opened: ChatHistory | null = null;
+    /** The stored conversation was read: before that, a save would write over it. */
+    let loaded = false;
     void (async () => {
       try {
         const chat = await ChatHistory.open(await app.openVault());
@@ -62,6 +64,7 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
         const stored = await chat.load();
         if (!mounted.current) return;
         current.current = stored.messages;
+        loaded = true;
         setMessages(stored.messages);
         setUnreadable(stored.unreadable);
         setHistory(chat);
@@ -77,7 +80,7 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
       stream.current = null;
       if (opened !== null) {
         // The answer so far stays, as interrupted: it was saved so marked.
-        void opened.save(current.current).catch(() => {});
+        if (loaded) void opened.save(current.current).catch(() => {});
         void opened.close();
       }
     };

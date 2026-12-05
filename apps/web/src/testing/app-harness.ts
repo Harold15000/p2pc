@@ -81,6 +81,8 @@ export async function startApp(options: {
   path: string;
   pages: Record<string, { page: PageDef }>;
   prepare?: (cloud: FakeCloud, hub: FakeHub) => void;
+  /** Wraps each vault the pages open (`AppContext.openVault`), to watch or hold what they do with it. */
+  wrapVault?: (vault: Vault) => Vault;
 }): Promise<Harness> {
   const hub = new FakeHub();
   hub.relays = [RELAY];
@@ -100,7 +102,10 @@ export async function startApp(options: {
     pages: collectPages(options.pages),
     ticket: null,
     openStore: () => DeviceStore.open({ indexedDB: idb, crypto, now: () => clock.now() }),
-    openVault: () => Vault.open({ indexedDB: idb, crypto }),
+    openVault: async () => {
+      const vault = await Vault.open({ indexedDB: idb, crypto });
+      return options.wrapVault === undefined ? vault : options.wrapVault(vault);
+    },
     clock,
     transport: async () => hub,
     camera: NO_CAMERA,
