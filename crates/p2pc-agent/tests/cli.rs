@@ -652,3 +652,58 @@ fn status_json_never_replaces_the_key_of_an_enrolled_node() {
     assert!(status["iroh_node_id"].is_null(), "{status}");
     assert_eq!(fs::read(&key).unwrap(), [7u8; 32]);
 }
+
+/// H2 §14.2: `status --json` says how many leases run now (`running_leases`), which the desktop app reads before it
+/// restarts the agent: the running agent's leases, `0` without a running agent (the file is then an earlier run's),
+/// and `null` when the running agent's file cannot be read.
+#[test]
+fn status_json_counts_the_running_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        &format!(
+            "[server]\nnode_id = \"{SERVER_ID}\"\naccount_id = \"acc_01JBQ6Z5E8Y1V8Y6Y3C8V9N2W4\"\n\
+             agent_node_id = \"node_01JBQ6Z5E8Y1V8Y6Y3C8V9N2W4\"\n"
+        ),
+    );
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let lease = |id: &str| {
+        format!(
+            r#"{{"lease_id":"{id}","epoch":1,"phase":"running","accepted_at":"2027-01-15T07:00:00Z",
+                "started_at":"2027-01-15T07:00:05Z","log_bytes_sent":0}}"#
+        )
+    };
+    fs::write(
+        data.join("agent-leases.json"),
+        format!(
+            r#"{{"updated_at":"2027-01-15T08:00:00Z","leases":[{},{}]}}"#,
+            lease("lse_01JBQ6Z5E8Y1V8Y6Y3C8V9N2W4"),
+            lease("lse_01JBQ6Z5E8Y1V8Y6Y3C8V9N2W5")
+        ),
+    )
+    .unwrap();
+    let status = || -> serde_json::Value {
+        let out = agent(dir.path())
+            .args(["status", "--json", "--config"])
+            .arg(&config)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    let idle = status();
+    assert_eq!(idle["agent_running"], false, "{idle}");
+    assert_eq!(idle["running_leases"], 0, "{idle}");
+    // The "running agent": this process holds the lock.
+    let running = p2pc_agent::node::lock_data_dir(&data).unwrap();
+    let busy = status();
+    assert_eq!(busy["agent_running"], true, "{busy}");
+    assert_eq!(busy["running_leases"], 2, "{busy}");
+    fs::write(data.join("agent-leases.json"), "not json").unwrap();
+    let unknown = status();
+    assert!(unknown["running_leases"].is_null(), "{unknown}");
+    drop(running);
+}
