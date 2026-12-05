@@ -9,6 +9,7 @@ import { relaysAllowed } from "../pairing/relays";
 import type { DeviceRecord, DeviceStore } from "../storage/keystore";
 import {
   type AssistedJoin,
+  type BodyUpload,
   type DeviceConnection,
   DeviceError,
   type DeviceFailure,
@@ -17,6 +18,7 @@ import {
   type HttpResponse,
   type PortStream,
   type ServerInfo,
+  type UploadRequest,
 } from "../transport/types";
 import { type BuildVersions, checkCompat } from "../version";
 
@@ -210,6 +212,22 @@ export class HubSession {
     } catch (error) {
       // A refusal of the hub (`api`) is an answer, and an invite that is not one never left: the hub is still there.
       if (error instanceof DeviceError && error.code !== "api") this.#failed(error);
+      throw error;
+    }
+  }
+
+  /**
+   * Starts an upload (§7.5), under the same rule as `request`. The body and the hub's answer then go through the
+   * upload itself.
+   */
+  async upload(request: UploadRequest): Promise<BodyUpload> {
+    const state = await this.refresh();
+    if (state.kind !== "online") throw new SessionBlocked(state.kind);
+    try {
+      return await this.#connection.upload(request);
+    } catch (error) {
+      // A request that cannot be made never left: the hub is still there.
+      if (!(error instanceof DeviceError && error.code === "invalid_request")) this.#failed(error);
       throw error;
     }
   }

@@ -8,6 +8,7 @@
 
 import {
   type AssistedJoin,
+  type BodyUpload,
   type ConnectionStatus,
   type DeviceConnection,
   DeviceError,
@@ -26,6 +27,7 @@ import {
   type Paired,
   type PortStream,
   type ServerInfo,
+  type UploadRequest,
 } from "./types";
 
 /** The exports of crates/p2pc-device-wasm, as wasm-bindgen makes them (`--target web`). */
@@ -51,6 +53,20 @@ export interface WasmConnection {
   close(): void;
   /** Starts a phone-assisted join with the invite `p2pc_inv_…` (§5.4 step 3). */
   join(invite: string): Promise<WasmJoin>;
+  /**
+   * Starts an upload (§7.5): a `POST` whose body of `length` bytes, a decimal number, is then written in pieces.
+   * `headers`: names and values in turn. It throws for a request that cannot be made.
+   */
+  upload(path: string, headers: string[], length: string): WasmUpload;
+}
+
+/** The binding's `Upload`: its request is on its way, and takes its body piece by piece. */
+export interface WasmUpload {
+  /** `true` once there is room for another piece; `false` when the request takes no more of the body. */
+  write(piece: Uint8Array): Promise<boolean>;
+  /** The hub's answer: the same promise at every call. */
+  answer(): Promise<WasmResponse>;
+  abort(): void;
 }
 
 /** The binding's `Join`: a phone-assisted join, from its join request on. */
@@ -343,6 +359,30 @@ class WasmHttpResponse implements HttpResponse {
   }
 }
 
+class WasmBodyUpload implements BodyUpload {
+  readonly #inner: WasmUpload;
+  readonly #answer: Promise<HttpResponse>;
+
+  constructor(inner: WasmUpload) {
+    this.#inner = inner;
+    this.#answer = device(async () => new WasmHttpResponse(await inner.answer()));
+    // Whoever gives an upload up may never ask for its answer: its failure is then nobody's to handle.
+    this.#answer.catch(() => {});
+  }
+
+  write(bytes: Uint8Array): Promise<boolean> {
+    return device(async () => (await this.#inner.write(bytes)) === true);
+  }
+
+  response(): Promise<HttpResponse> {
+    return this.#answer;
+  }
+
+  abort(): void {
+    this.#inner.abort();
+  }
+}
+
 class WasmPortStream implements PortStream {
   readonly #inner: WasmPort;
 
@@ -455,6 +495,16 @@ class WasmDeviceConnection implements DeviceConnection {
 
   join(invite: string): Promise<AssistedJoin> {
     return joining(async () => new WasmAssistedJoin(await this.#inner.join(invite)));
+  }
+
+  upload(request: UploadRequest): Promise<BodyUpload> {
+    return device(async () => {
+      if (!Number.isSafeInteger(request.length) || request.length < 0) throw new DeviceError("invalid_request");
+      // Connected first: a hub out of reach fails this call, not the answer of an upload that never started.
+      await this.#inner.connect();
+      const headers = (request.headers ?? []).flat();
+      return new WasmBodyUpload(this.#inner.upload(request.path, headers, String(request.length)));
+    });
   }
 }
 

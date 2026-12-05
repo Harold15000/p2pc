@@ -116,6 +116,32 @@ export interface HttpResponse {
   bytes(limit: number): Promise<Uint8Array>;
 }
 
+/** An upload (§7.5): a `POST` whose body is sent piece by piece, so that a large file is never held whole. */
+export interface UploadRequest {
+  /** The whole target, as for a request. */
+  path: string;
+  headers?: Array<[string, string]>;
+  /** The body's length in bytes. The transport sets `Content-Length` from it: the headers must not. */
+  length: number;
+}
+
+/** An upload under way. Its request is on its way from the start, and the hub may answer before the body is out. */
+export interface BodyUpload {
+  /**
+   * Hands over the next piece. Resolves with `true` once the transport has room for another, which sets the pace of
+   * the caller to the hub's; with `false` when the request takes no more of the body: the body is out, the request
+   * has failed, or the upload was given up. `response()` says which.
+   */
+  write(bytes: Uint8Array): Promise<boolean>;
+  /**
+   * The hub's answer: once the whole body is out, or earlier when the hub refuses the upload (§7.5 "Checks before
+   * reading the body"). It rejects with a DeviceError: `request_body` for a body that ended before its length.
+   */
+  response(): Promise<HttpResponse>;
+  /** Gives the upload up: a body that is not out yet fails its request. */
+  abort(): void;
+}
+
 /** A connection to a service port (§7.4): bytes both ways. */
 export interface PortStream {
   /** The next bytes, or `null` once the service has finished sending. */
@@ -215,6 +241,11 @@ export interface DeviceConnection {
    * `429 too_many_join_requests`, `403 forbidden`).
    */
   join(invite: string): Promise<AssistedJoin>;
+  /**
+   * Starts an upload (§7.5). Rejects with a DeviceError when the hub cannot be reached, and with `invalid_request`
+   * for a request that cannot be made.
+   */
+  upload(request: UploadRequest): Promise<BodyUpload>;
 }
 
 export interface DeviceTransport {

@@ -3,7 +3,15 @@
 import { describe, expect, it } from "vitest";
 
 import { DeviceError, JoinError, PairError } from "./types";
-import { type WasmConnection, type WasmExports, type WasmJoin, WasmTransport, checkExports } from "./wasm";
+import {
+  type WasmConnection,
+  type WasmExports,
+  type WasmJoin,
+  type WasmResponse,
+  WasmTransport,
+  type WasmUpload,
+  checkExports,
+} from "./wasm";
 
 const HUB = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
 const KEY = Uint8Array.from({ length: 32 }, (_, i) => i);
@@ -48,6 +56,30 @@ function fakeJoin(calls: unknown[][], overrides: Partial<WasmJoin> = {}): WasmJo
   };
 }
 
+/** The binding's `HttpResponse` of an upload that the hub stored. */
+function stored(): WasmResponse {
+  return {
+    status: () => 201,
+    headers: () => ["content-type", "application/json"],
+    chunk: async () => undefined,
+    bytes: async () => Uint8Array.of(123, 125),
+  };
+}
+
+/** The binding's `Upload`, made of plain functions: it takes every piece and answers `201`. */
+function fakeUpload(calls: unknown[][], overrides: Partial<WasmUpload> = {}): WasmUpload {
+  const answer = Promise.resolve(stored());
+  return {
+    write: async (piece) => {
+      calls.push(["writePiece", piece]);
+      return true;
+    },
+    answer: () => answer,
+    abort: () => void calls.push(["abort"]),
+    ...overrides,
+  };
+}
+
 /** A module with the binding's exports, made of plain functions. */
 function fakeModule(overrides: { pair?: WasmExports["pair"]; connection?: Partial<WasmConnection> } = {}) {
   const calls: unknown[][] = [];
@@ -81,6 +113,10 @@ function fakeModule(overrides: { pair?: WasmExports["pair"]; connection?: Partia
     join: async (...args) => {
       calls.push(["join", ...args]);
       return fakeJoin(calls);
+    },
+    upload: (...args) => {
+      calls.push(["upload", ...args]);
+      return fakeUpload(calls);
     },
     ...overrides.connection,
   };
@@ -381,5 +417,115 @@ describe("checkExports", () => {
     expect(checkExports(withClass)).toBe(withClass);
     expect(() => checkExports({ default: async () => undefined })).toThrow("not this web app's");
     expect(() => checkExports({ ...module, Connection: {} })).toThrow("not this web app's");
+  });
+});
+
+describe("an upload through the binding (H2 §7.5)", () => {
+  async function connection(overrides: Partial<WasmConnection> = {}) {
+    const { module, calls } = fakeModule({ connection: overrides });
+    const opened = await new WasmTransport(module).open(KEY, { nodeId: HUB, relays: [] });
+    calls.length = 0;
+    return { opened, calls };
+  }
+
+  it("starts the upload with its length as a decimal number, and hands the pieces over", async () => {
+    const { opened, calls } = await connection();
+    const upload = await opened.upload({
+      path: "/v1/blobs",
+      headers: [["x-p2pc-sha256", "ab"]],
+      // More than a 32-bit count holds: the length never passes through the module's memory size.
+      length: 5_000_000_000,
+    });
+    expect(calls).toEqual([["upload", "/v1/blobs", ["x-p2pc-sha256", "ab"], "5000000000"]]);
+
+    expect(await upload.write(Uint8Array.of(1, 2))).toBe(true);
+    expect(calls.at(-1)).toEqual(["writePiece", Uint8Array.of(1, 2)]);
+    const response = await upload.response();
+    expect(response.status).toBe(201);
+    expect(await response.bytes(16)).toEqual(Uint8Array.of(123, 125));
+    // The answer is one promise, whoever asks.
+    expect(upload.response()).toBe(upload.response());
+    upload.abort();
+    expect(calls.at(-1)).toEqual(["abort"]);
+  });
+
+  it("connects before it starts, so that a hub out of reach fails the call itself", async () => {
+    const { opened, calls } = await connection({ connect: rejectWith({ code: "unreachable" }) });
+    await expect(opened.upload({ path: "/v1/blobs", length: 1 })).rejects.toEqual(new DeviceError("unreachable"));
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses a length that is not a whole number of bytes, without calling the binding", async () => {
+    const { opened, calls } = await connection();
+    for (const length of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+      await expect(opened.upload({ path: "/v1/blobs", length }), String(length)).rejects.toEqual(
+        new DeviceError("invalid_request"),
+      );
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("turns what the binding throws for a request it cannot make into a DeviceError", async () => {
+    const { opened } = await connection({
+      upload: () => {
+        throw JSON.stringify({ code: "invalid_request" });
+      },
+    });
+    await expect(opened.upload({ path: "no path", length: 1 })).rejects.toEqual(new DeviceError("invalid_request"));
+  });
+
+  it("says when the request takes no more of the body", async () => {
+    const { opened } = await connection({ upload: () => fakeUpload([], { write: async () => false }) });
+    const upload = await opened.upload({ path: "/v1/blobs", length: 4 });
+    expect(await upload.write(Uint8Array.of(1))).toBe(false);
+  });
+
+  it("reads anything but `true` from the binding as a body that is not taken", async () => {
+    const write = (async () => "yes") as unknown as WasmUpload["write"];
+    const { opened } = await connection({ upload: () => fakeUpload([], { write }) });
+    const upload = await opened.upload({ path: "/v1/blobs", length: 4 });
+    expect(await upload.write(Uint8Array.of(1))).toBe(false);
+  });
+
+  it("gives the hub's refusal and the request's failure as the answer", async () => {
+    const cases: Array<[object | string, DeviceError]> = [
+      [{ code: "request_body" }, new DeviceError("request_body")],
+      [{ code: "unreachable" }, new DeviceError("unreachable")],
+      [{ code: "timeout" }, new DeviceError("timeout")],
+      [{ code: "not_paired" }, new DeviceError("not_paired")],
+      ["not json", new DeviceError("other")],
+    ];
+    for (const [error, expected] of cases) {
+      const failed = rejectWith(error)();
+      failed.catch(() => {});
+      const { opened } = await connection({ upload: () => fakeUpload([], { answer: () => failed }) });
+      const upload = await opened.upload({ path: "/v1/blobs", length: 4 });
+      await expect(upload.response(), JSON.stringify(error)).rejects.toEqual(expected);
+    }
+  });
+
+  it("does not leave the failure of an upload that nobody asks about unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown): void => void unhandled.push(reason);
+    process.on("unhandledRejection", listener);
+    try {
+      const failed = rejectWith({ code: "request_body" })();
+      failed.catch(() => {});
+      const { opened } = await connection({ upload: () => fakeUpload([], { answer: () => failed }) });
+      const upload = await opened.upload({ path: "/v1/blobs", length: 4 });
+      upload.abort();
+      // A turn of the event loop: an unhandled rejection is reported after the microtasks ran.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+  });
+
+  it("refuses an answer that is not the binding's response", async () => {
+    const answer = Promise.resolve({ status: () => "ok", headers: () => [] } as unknown as WasmResponse);
+    const { opened } = await connection({ upload: () => fakeUpload([], { answer: () => answer }) });
+    const upload = await opened.upload({ path: "/v1/blobs", length: 4 });
+    await expect(upload.response()).rejects.toEqual(new DeviceError("protocol"));
   });
 });

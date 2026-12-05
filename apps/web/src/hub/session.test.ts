@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { DeviceStore } from "../storage/keystore";
 import { FakeHub } from "../testing/fake-hub";
-import { type AssistedJoin, DeviceError, JoinError } from "../transport/types";
+import { type AssistedJoin, DeviceError, type HttpResponse, JoinError } from "../transport/types";
 import { HubSession, SessionBlocked, type SessionEnv, serverOf } from "./session";
 
 const BUILD = { webVersion: "0.2.0", minHubVersion: "0.2.0" };
@@ -268,5 +268,87 @@ describe("HubSession.join (the phone's side of an invite, §5.4)", () => {
     joining.failJoinWith = new DeviceError("not_paired");
     await expect(s.join(INVITE)).rejects.toBe(joining.failJoinWith);
     expect(s.state).toEqual({ kind: "not_paired" });
+  });
+});
+
+describe("HubSession.upload (a blob's body in pieces, §7.5)", () => {
+  const PIECES = [Uint8Array.of(1, 2, 3), Uint8Array.of(4, 5)];
+
+  it("sends the body piece by piece, and the hub gets it whole with its length", async () => {
+    const s = await session();
+    const upload = await s.upload({ path: "/v1/blobs", headers: [["x-p2pc-sha256", "ab"]], length: 5 });
+    for (const piece of PIECES) expect(await upload.write(piece)).toBe(true);
+    // The body is out: the request takes no more.
+    expect(await upload.write(Uint8Array.of(6))).toBe(false);
+    expect((await upload.response()).status).toBe(404);
+    const sent = hub.requests.at(-1);
+    expect(sent).toMatchObject({ method: "POST", path: "/v1/blobs" });
+    expect(sent?.headers).toEqual([
+      ["x-p2pc-sha256", "ab"],
+      ["content-length", "5"],
+    ]);
+    expect(sent?.body).toEqual(Uint8Array.of(1, 2, 3, 4, 5));
+    expect(s.state.kind).toBe("online");
+  });
+
+  it("starts no upload with a hub that is too old, or that cannot be reached", async () => {
+    hub.version = "0.1.0";
+    const s = await session();
+    await expect(s.upload({ path: "/v1/blobs", length: 1 })).rejects.toBeInstanceOf(SessionBlocked);
+    hub.version = "0.2.0";
+    hub.reachable = false;
+    await expect(s.upload({ path: "/v1/blobs", length: 1 })).rejects.toBeInstanceOf(SessionBlocked);
+    expect(s.state).toEqual({ kind: "offline", reason: "unreachable" });
+    expect(paths().filter((path) => path.startsWith("POST"))).toEqual([]);
+  });
+
+  it("gives the hub's answer at once when the hub refuses before it reads the body", async () => {
+    class Full extends FakeHub {
+      override uploadRefusal(): HttpResponse {
+        return {
+          status: 507,
+          headers: [],
+          chunk: async () => null,
+          bytes: async () => new Uint8Array(),
+        };
+      }
+    }
+    hub = new Full();
+    env = { ...env, transport: hub };
+    const s = await session();
+    const upload = await s.upload({ path: "/v1/blobs", length: 5 });
+    expect((await upload.response()).status).toBe(507);
+    expect(await upload.write(PIECES[0] ?? new Uint8Array())).toBe(false);
+    expect(paths().filter((path) => path.startsWith("POST"))).toEqual([]);
+  });
+
+  it("fails an upload whose connection breaks, and one that is given up, without a whole body at the hub", async () => {
+    const s = await session();
+    const broken = await s.upload({ path: "/v1/blobs", length: 5 });
+    expect(await broken.write(PIECES[0] ?? new Uint8Array())).toBe(true);
+    hub.reachable = false;
+    expect(await broken.write(PIECES[1] ?? new Uint8Array())).toBe(false);
+    await expect(broken.response()).rejects.toEqual(new DeviceError("unreachable"));
+
+    hub.reachable = true;
+    const givenUp = await s.upload({ path: "/v1/blobs", length: 5 });
+    expect(await givenUp.write(PIECES[0] ?? new Uint8Array())).toBe(true);
+    givenUp.abort();
+    expect(await givenUp.write(PIECES[1] ?? new Uint8Array())).toBe(false);
+    await expect(givenUp.response()).rejects.toEqual(new DeviceError("request_body"));
+
+    const tooLong = await s.upload({ path: "/v1/blobs", length: 2 });
+    expect(await tooLong.write(PIECES[0] ?? new Uint8Array())).toBe(false);
+    await expect(tooLong.response()).rejects.toEqual(new DeviceError("request_body"));
+    expect(paths().filter((path) => path.startsWith("POST"))).toEqual([]);
+  });
+
+  it("lets a test look at an upload while it runs", async () => {
+    const seen: number[] = [];
+    hub.duringUpload = async (received) => void seen.push(received);
+    const s = await session();
+    const upload = await s.upload({ path: "/v1/blobs", length: 5 });
+    for (const piece of PIECES) await upload.write(piece);
+    expect(seen).toEqual([3, 5]);
   });
 });
