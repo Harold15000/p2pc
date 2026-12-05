@@ -45,12 +45,18 @@ pub const CLOSE_BY_SERVER: u64 = 1;
 /// A client endpoint, bound as the agent and the app bind theirs: loopback, no relays, no ALPN accepted, and the
 /// library's QUIC limits. Only the hub's own endpoint has limits of its own (R-17).
 pub async fn client_endpoint(key: &SecretKey) -> Endpoint {
+    client_endpoint_with(key, None).await
+}
+
+/// [`client_endpoint`] that grants the hub `limits` instead of the library's: a client that takes only so much of
+/// what the hub sends before it reads.
+pub async fn client_endpoint_with(key: &SecretKey, limits: Option<p2pc_net::PeerLimits>) -> Endpoint {
     let spec = p2pc_net::BindSpec {
         relay_mode: iroh::RelayMode::Disabled,
         addrs: EndpointOptions::loopback_without_relays().bind,
         port: 0,
         alpns: Vec::new(),
-        limits: None,
+        limits,
     };
     p2pc_net::bind_endpoint(key.clone(), &spec)
         .await
@@ -248,7 +254,17 @@ pub struct Peer {
 
 impl Peer {
     pub async fn connect(addr: EndpointAddr, key: &SecretKey, alpn: &[u8]) -> Result<Peer, String> {
-        let ep = client_endpoint(key).await;
+        Self::connect_with(addr, key, alpn, None).await
+    }
+
+    /// [`Peer::connect`] from an endpoint that grants the hub `limits` ([`client_endpoint_with`]).
+    pub async fn connect_with(
+        addr: EndpointAddr,
+        key: &SecretKey,
+        alpn: &[u8],
+        limits: Option<p2pc_net::PeerLimits>,
+    ) -> Result<Peer, String> {
+        let ep = client_endpoint_with(key, limits).await;
         match tokio::time::timeout(WAIT, ep.connect(addr, alpn)).await {
             Ok(Ok(conn)) => Ok(Peer { ep, conn }),
             Ok(Err(e)) => Err(e.to_string()),

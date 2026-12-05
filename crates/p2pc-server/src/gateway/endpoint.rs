@@ -13,10 +13,11 @@
 //! - **What a peer may send before it is known** (R-17): the QUIC limits of [`UNAUTHENTICATED`], granted at the
 //!   handshake: no unidirectional stream, a few bidirectional ones and a small window for the whole connection. Each
 //!   handler widens its connection once it has checked the peer (`p2pc_net::widen`): an agent after its `Join` or
-//!   `Hello` ([`AGENT_STREAMS`]), a device after its check (the window of its stream budget), a tunnel connection once
-//!   admitted (a window of two streams, as it has no credential of its own). A device or a tunnel connection gets
-//!   twice the streams of its cap, so that a stream beyond the cap is still refused at once rather than left waiting
-//!   for QUIC credit. `p2pc/pair/1` keeps them: its one `Pair` is at most 4 KiB.
+//!   `Hello` ([`AGENT_STREAMS`], and [`AGENT_WINDOW`], room for those and for the port streams the hub opens toward
+//!   it), a device after its check (the window of its stream budget), a tunnel connection once admitted (a window of
+//!   two streams, as it has no credential of its own). A device or a tunnel connection gets twice the streams of its
+//!   cap, so that a stream beyond the cap is still refused at once rather than left waiting for QUIC credit.
+//!   `p2pc/pair/1` keeps them: its one `Pair` is at most 4 KiB.
 //! - The public address that the relay observes (QUIC address discovery) is still advertised: it is the
 //!   default route's own address as seen from the internet.
 //! - **Network changes** (T05 review, carry-over 6): when [`p2pc_net::watch_network`] reports a new selection (the
@@ -31,6 +32,7 @@ use p2pc_net::{BindSpec, PeerLimits};
 use p2pc_proto::api::ServerInfo;
 use p2pc_proto::auth::ServerAddress;
 use p2pc_proto::net::{DirectAddresses, IfAddr, SelectedAddr, select_addresses};
+use p2pc_proto::protocol::MAX_PORT_STREAMS_PER_CONNECTION;
 use p2pc_proto::{PROTOCOL_ALPN_AGENT, PROTOCOL_ALPN_DEVICE, PROTOCOL_ALPN_HTTP, PROTOCOL_ALPN_PAIR};
 use url::Url;
 
@@ -209,8 +211,20 @@ pub const UNAUTHENTICATED: PeerLimits = PeerLimits {
 
 /// The streams of a known agent's connection, once its `Join` or `Hello` went through: its control stream, its uploads
 /// and its blob fetches (H2 §6.1: 8 at once), with room for streams that are still closing, so that the control
-/// stream and uploads can always open (§6.1 "Limits"). Each may hold its window: the connection's is theirs together.
+/// stream and uploads can always open (§6.1 "Limits").
 pub const AGENT_STREAMS: u32 = 32;
+
+/// The window of a known agent's connection: room for every stream on it to hold its own window at once, so that no
+/// stream waits for another one to be read. Those are the agent's own ([`AGENT_STREAMS`]) and the `PortOpen` streams
+/// the hub opens toward it (H2 §6.1: at most [`MAX_PORT_STREAMS_PER_CONNECTION`]), which hold what the hub cannot pass
+/// on to a client that stopped reading: without room for them, 32 such clients would fill the window, and the control
+/// stream, heartbeats and lease messages with it, would wait behind them. noq-proto announces new credit only once an
+/// eighth of the window is due, so the window is a seventh more than the streams' windows: its other seven eighths
+/// are theirs. What the agent can make the hub keep is still those windows: 288 streams of 512 KiB, 144 MiB.
+pub const AGENT_WINDOW: u32 = {
+    let streams = UNAUTHENTICATED.window_of(AGENT_STREAMS + MAX_PORT_STREAMS_PER_CONNECTION as u32);
+    streams + streams / 7
+};
 
 /// Binds the server's endpoint: `p2pc_net::bind_endpoint` with the ALPNs the server always accepts
 /// ([`accepted_alpns`] with no pairing ticket open), exactly the IP sockets of `options`, and what every peer is
