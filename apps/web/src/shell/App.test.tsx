@@ -13,7 +13,9 @@ import { page as settingsPage } from "../pages/settings.page";
 import type { CameraEnv } from "../pairing/camera";
 import { detectPlatform } from "../pairing/platform";
 import { DeviceStore } from "../storage/keystore";
+import { Vault } from "../storage/vault";
 import { FakeHub } from "../testing/fake-hub";
+import { ManualClock } from "../testing/manual-clock";
 import type { DeviceTransport } from "../transport/types";
 import { FORGET_LOCALLY_WARNING } from "../ui/messages";
 import { App } from "./App";
@@ -79,6 +81,8 @@ function services(overrides: Partial<Services> = {}): Services {
     pages: collectPages({ home: { page: homePage }, pair: { page: pairPage }, settings: { page: settingsPage } }),
     ticket: null,
     openStore: () => DeviceStore.open({ indexedDB: idb, crypto, now: () => 1_700_000_000_000 }),
+    openVault: () => Vault.open({ indexedDB: idb, crypto }),
+    clock: new ManualClock(),
     transport: async () => hub,
     camera: new FakeCamera(),
     crypto,

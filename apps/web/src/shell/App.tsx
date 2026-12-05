@@ -59,6 +59,8 @@ export function App({ services }: { services: Services }): JSX.Element {
     device: snapshot.device,
     session: snapshot.session,
     state: snapshot.state,
+    clock: services.clock,
+    openVault: () => services.openVault(),
     installOffer: snapshot.installOffer,
     takePendingTicket: () => shell.takePendingTicket(),
     pair: (ticket) => shell.pair(ticket),
