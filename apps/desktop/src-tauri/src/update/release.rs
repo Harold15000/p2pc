@@ -15,8 +15,11 @@
 //! | `P2PC_WEB_VERSION` | the version of this release's web build (the start of the high-water mark) |
 //! | `P2PC_NODE_IMAGE_VERSION` | the pinned node image's version (§8.3; the URL and SHA-256 are first run's pin) |
 //! | `P2PC_NODE_IMAGE_MIN_SERVER_VERSION` | the pinned node image's `min_server_version` (§14.2) |
-//! | `P2PC_HUB_RELAYS` | the release's official relay list for a hub (§10.2), comma- or space-separated; not set: n0's public relays (the beta, §10.3) |
-//! | `P2PC_WEB_RELAYS` | the relay origins the release's web build allows (its own `P2PC_WEB_RELAYS`, same format); not set: the web build's default |
+//!
+//! The relay lists of §10.2 are not among them. The release pipeline plans no relay list and builds the web app with
+//! its default one, so every build takes the beta's lists (§10.3): n0's public relays for the hub
+//! ([`Release::hub_relays`]), and the web build's default for what the web app allows ([`Release::web_relays`]). A
+//! release with its own relay names both through [`Release::with_relays`], once the pipeline carries them.
 
 use semver::Version;
 
@@ -34,9 +37,10 @@ pub struct Release {
     pub web_version: Option<Version>,
     pub image_version: Option<Version>,
     pub image_min_server_version: Option<Version>,
-    /// `P2PC_HUB_RELAYS`, as written. Empty: n0's public relays ([`Release::hub_relays`]).
+    /// The hub's relay list of a release that names its own. Empty: n0's public relays ([`Release::hub_relays`]).
     hub_relays: Vec<String>,
-    /// `P2PC_WEB_RELAYS`, as written. Empty: the web build's default ([`Release::web_relays`]).
+    /// The relay origins the web build of such a release allows. Empty: the web build's default
+    /// ([`Release::web_relays`]).
     web_relays: Vec<String>,
 }
 
@@ -72,10 +76,11 @@ impl Release {
             option_env!("P2PC_NODE_IMAGE_VERSION"),
             option_env!("P2PC_NODE_IMAGE_MIN_SERVER_VERSION"),
         )
-        .with_relays(option_env!("P2PC_HUB_RELAYS"), option_env!("P2PC_WEB_RELAYS"))
     }
 
-    /// The release with its relay lists, each comma- or space-separated (the web build's format).
+    /// A release that names its own relay lists, each comma- or space-separated (the web build's format for its
+    /// `P2PC_WEB_RELAYS`): the hub's list, and the relay origins its web build allows. In the official deployment
+    /// the hub's map is our relay only (§10.3). No build names one yet ([`Release::compiled`]).
     #[must_use]
     pub fn with_relays(mut self, hub_relays: Option<&str>, web_relays: Option<&str>) -> Self {
         self.hub_relays = list(hub_relays);
@@ -83,8 +88,9 @@ impl Release {
         self
     }
 
-    /// The release's official relay list for a hub (§10.2): `P2PC_HUB_RELAYS`, or n0's public relays, which every
-    /// endpoint uses in the beta (§10.3). In a fixed order: iroh picks the home relay by latency, not by position.
+    /// The release's official relay list for a hub (§10.2): its own when it names one, or n0's public relays, which
+    /// every endpoint uses in the beta (§10.3). In a fixed order: iroh picks the home relay by latency, not by
+    /// position.
     pub fn hub_relays(&self) -> Vec<String> {
         if !self.hub_relays.is_empty() {
             return self.hub_relays.clone();
@@ -99,8 +105,8 @@ impl Release {
         relays
     }
 
-    /// The relay origins the release's web build allows in its CSP (§9.5): `P2PC_WEB_RELAYS`, or the web build's
-    /// default.
+    /// The relay origins the release's web build allows in its CSP (§9.5): the release's own list, or the web
+    /// build's default.
     pub fn web_relays(&self) -> Vec<String> {
         if self.web_relays.is_empty() {
             DEFAULT_WEB_RELAYS.map(str::to_owned).to_vec()
@@ -188,6 +194,10 @@ mod tests {
         assert_eq!(r.web_relays(), ["https://*.relay.n0.iroh.link"]);
         // Not set and empty are the same.
         assert_eq!(Release::default().with_relays(Some("  "), Some("")), r);
+        // No build names its own lists: the release pipeline plans none, and refuses a build value it did not plan.
+        let built = Release::compiled();
+        assert_eq!(built.hub_relays(), hub);
+        assert_eq!(built.web_relays(), r.web_relays());
     }
 
     #[test]
