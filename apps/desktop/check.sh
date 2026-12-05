@@ -26,6 +26,11 @@ case "${1:-}" in
     ;;
 esac
 
+# The app's window (H2 D3): the desktop build of the web app into apps/web/dist-desktop, which the `app` feature
+# embeds (tauri.conf.json `build.frontendDist`). Needs Node.js (apps/web/.node-version) and the npm registry.
+npm --prefix "$root/apps/web" ci --ignore-scripts
+npm --prefix "$root/apps/web" run build:desktop
+
 cargo fmt --manifest-path "$manifest" --check
 cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
 cargo test --locked --manifest-path "$manifest"

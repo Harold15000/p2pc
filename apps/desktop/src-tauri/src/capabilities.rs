@@ -178,7 +178,9 @@ mod tests {
     fn the_webview_loads_only_bundled_assets() {
         let config = json(CONFIG);
         assert!(config["build"].get("devUrl").is_none(), "no dev server URL");
-        assert_eq!(config["build"]["frontendDist"], "../ui");
+        // The desktop build of the web app (H2 D3): `npm run build:desktop` in apps/web, which apps/desktop/check.sh
+        // and the release workflow run before cargo; apps/web/build/build.test.ts checks that Vite writes it there.
+        assert_eq!(config["build"]["frontendDist"], "../../web/dist-desktop");
         let windows = config["app"]["windows"].as_array().expect("windows");
         assert_eq!(windows.len(), 1);
         let main = &windows[0];

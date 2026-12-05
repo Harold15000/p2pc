@@ -7,10 +7,10 @@
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { build } from "vite";
+import { build, resolveConfig } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { CACHE_PREFIX, type ShellConfig } from "../src/sw/worker";
@@ -209,6 +209,18 @@ describe("the desktop app's build (D3): the app's `frontendDist`, under the app'
   beforeAll(async () => {
     desktop = await buildApp("desktop");
   }, 120_000);
+
+  it("is written to the folder the desktop app embeds (tauri.conf.json's `build.frontendDist`)", async () => {
+    // Vite's own reading of vite.config.ts in this mode, without the test's outDir: a folder that moved on one side
+    // only would leave the app embedding nothing, or an old build.
+    const config = await resolveConfig(
+      { root: ROOT, configFile: join(ROOT, "vite.config.ts"), mode: "desktop", logLevel: "silent" },
+      "build",
+    );
+    const app = join(ROOT, "..", "desktop", "src-tauri");
+    const tauri = JSON.parse(readFileSync(join(app, "tauri.conf.json"), "utf8")) as { build: { frontendDist: string } };
+    expect(resolve(app, tauri.build.frontendDist)).toBe(resolve(ROOT, config.build.outDir));
+  });
 
   it("writes the window's page as index.html and the uninstaller's as uninstall.html, without the browser's files", () => {
     // No service worker (§9.6 item 5), headers file, manifest or icons: no host serves this build to a browser.
