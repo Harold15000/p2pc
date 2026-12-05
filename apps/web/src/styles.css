@@ -378,3 +378,96 @@ code {
   font-size: 0.9em;
   overflow-wrap: anywhere;
 }
+
+/* The private chat (chat). */
+
+.chat .field label {
+  display: block;
+  margin-bottom: 0.35rem;
+}
+
+.chat select,
+.chat textarea {
+  font: inherit;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.chat textarea {
+  resize: vertical;
+}
+
+.chat progress {
+  width: 100%;
+}
+
+.chat-state {
+  font-weight: 600;
+}
+
+.messages {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.message {
+  max-width: 90%;
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.from-user {
+  align-self: flex-end;
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.from-user .message-text {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.from-model {
+  align-self: flex-start;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.from-model p.muted {
+  margin: 0.35rem 0 0;
+}
+
+.interrupted {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.interrupted p {
+  margin: 0;
+}
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+
+.composer label {
+  align-self: flex-start;
+}

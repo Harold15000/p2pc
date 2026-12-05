@@ -48,6 +48,12 @@ export interface Harness {
   button(label: string): HTMLButtonElement;
   /** The link whose text is `label`. */
   link(label: string): HTMLAnchorElement;
+  /** The field (input, textarea or select) of the label whose text is `label`. */
+  field(label: string): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+  /** Types `value` into the field of `label`, as a user would. */
+  type(label: string, value: string): void;
+  /** Chooses `value` in the select of `label`. */
+  choose(label: string, value: string): void;
   /** Goes to `path`, as a click on a link would. */
   go(path: string): void;
   /** A vault on the test's storage, to read what a page stored. */
@@ -117,6 +123,24 @@ export async function startApp(options: {
       const found = [...root.querySelectorAll("a")].find((a) => a.textContent?.trim() === label);
       if (found === undefined) throw new Error(`no link "${label}" in: ${text()}`);
       return found;
+    },
+    field(label) {
+      const found = [...root.querySelectorAll("label")].find((l) => l.textContent?.trim() === label);
+      const field = found?.htmlFor ? root.querySelector(`#${found.htmlFor}`) : null;
+      const ok =
+        field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement;
+      if (!ok) throw new Error(`no field "${label}" in: ${text()}`);
+      return field;
+    },
+    type(label, value) {
+      const field = harness.field(label);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    choose(label, value) {
+      const field = harness.field(label);
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
     },
     go: (path) => services.router.navigate(path),
     vault: () => Vault.open({ indexedDB: idb, crypto }),
