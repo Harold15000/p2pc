@@ -205,6 +205,21 @@ describe("/transcribe: the template", () => {
     await app.until(() => app.text().includes("Your hub could not be reached"), "the failure");
     expect(app.root.querySelector('input[type="file"]')).toBeNull();
     hub.reachable = true;
+    // Nobody taps anything. The list is asked for again when its wait is over, the session finds the hub with that,
+    // and the page asks for the template again because the session is online.
+    await ticks.next();
+    expect(app.root.querySelector('input[type="file"]')).toBeNull();
+    ticks.tick();
+    await app.until(() => app.root.querySelector('input[type="file"]') !== null, "the form");
+    expect(app.text()).not.toContain("Your hub could not be reached");
+  });
+
+  it("asks again when the shell is told to try again", async () => {
+    await phone();
+    hub.reachable = false;
+    await open();
+    await app.until(() => app.text().includes("Your hub could not be reached"), "the failure");
+    hub.reachable = true;
     // The shell's own "Try again" asks the hub; the page follows the session.
     app.root.querySelector<HTMLButtonElement>(".banner button")?.click();
     await app.until(() => app.root.querySelector('input[type="file"]') !== null, "the form");
