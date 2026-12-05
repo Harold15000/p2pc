@@ -55,7 +55,8 @@ describe("digestOf", () => {
     expect(await digestOf(file, subtle)).toEqual({ ok: true, sha256: sha256Hex(file.bytes) });
     expect(await digestOf(new TestFile(new Uint8Array()), subtle)).toEqual({
       ok: true,
-      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      // The digest of no bytes, a public constant.
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", // gitleaks:allow
     });
   });
 

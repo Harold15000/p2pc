@@ -120,7 +120,7 @@ describe("decodeInvite (as p2pc-proto's Invite::decode)", () => {
       nine,
       ["ftp://relay.example.com/"],
       ["https://user@relay.example.com/"],
-      ["https://user:pass@relay.example.com/"],
+      ["https://user:pass@relay.example.com/"], // gitleaks:allow
       ["not a url"],
       [`https://relay.example.com/${"a".repeat(512)}`],
     ]) {
