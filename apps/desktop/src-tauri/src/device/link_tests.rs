@@ -560,3 +560,25 @@ fn a_closed_link_connects_again_at_the_next_request() {
     );
     assert_eq!(hub.connections(), 2);
 }
+
+/// The names of the packages in a `Cargo.lock`.
+fn locked_packages(lock: &str) -> HashSet<&str> {
+    lock.lines()
+        .filter_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"'))
+        .collect()
+}
+
+/// H1 §10: nothing in P2PC asks the owner's router to open a port. The endpoint turns port mapping off when it is
+/// bound (`p2pc-net`), and iroh's `portmapper` feature, which brings the crate of that name, stays off at compile
+/// time too. The lock file is resolved with every feature of this crate, so the crate's absence there covers every
+/// feature combination, as `scripts/check-iroh-features.sh` does for the root workspace.
+#[test]
+fn iroh_is_built_without_port_mapping() {
+    let packages = locked_packages(include_str!("../../Cargo.lock"));
+    // Not a vacuous check: this is the lock file of this crate, and iroh is in it.
+    assert!(packages.contains("p2pc-desktop") && packages.contains("iroh"));
+    assert!(!packages.contains("portmapper"));
+    // What the lock file holds with the feature on.
+    let with_the_feature = "[[package]]\nname = \"iroh\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"portmapper\"\n";
+    assert!(locked_packages(with_the_feature).contains("portmapper"));
+}
