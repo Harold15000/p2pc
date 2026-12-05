@@ -418,7 +418,7 @@ fn stage_web(inputs: &StageInputs<'_>, out: &Path) -> Result<(), StageError> {
     )
 }
 
-/// An archive tool (`tar`, `gzip`), started without this process's environment: `sign` holds the release key's
+/// An archive tool (`tar`, `gzip`) or git, started without this process's environment: `sign` holds the release key's
 /// password in its own, and `GZIP` or `TAR_OPTIONS` there would change the archives. Only `PATH` and `LC_ALL=C` pass.
 pub(crate) fn tool(program: &str) -> Command {
     let mut cmd = Command::new(program);

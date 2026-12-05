@@ -128,9 +128,10 @@ release key.
 ## What it needs
 
 - On the release manager's machine: the Rust toolchain of `rust-toolchain.toml`, `tar` and `gzip`, coreutils
-  `timeout` (each `gh` call is bounded), and the `gh` CLI. HTTPS to the web origin and to GitHub.
+  `timeout` (each `gh` call is bounded), the `gh` CLI, and git with a checkout of the repository (`sign` checks the
+  release's tag there). HTTPS to the web origin and to GitHub.
 - For `stage` and the dry run: GNU tar 1.28 or newer (`--sort=name`, for an archive of the web build that is the same
-  from the same files).
+  from the same files). The dry run needs git too: its repository's tags are the releases'.
 
 ## Authenticode
 
