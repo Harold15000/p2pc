@@ -239,6 +239,12 @@ fn hub_error(e: HubError) -> SetupError {
         HubError::Refused(status) => {
             SetupError::with_detail(SetupErrorCode::HubFailed, format!("the hub refused (HTTP {status})"))
         }
+        HubError::NotPaired => {
+            SetupError::with_detail(SetupErrorCode::HubFailed, "the hub does not know this app's device")
+        }
+        HubError::BadAnswer => {
+            SetupError::with_detail(SetupErrorCode::HubFailed, "the hub's answer was not understood")
+        }
     }
 }
 

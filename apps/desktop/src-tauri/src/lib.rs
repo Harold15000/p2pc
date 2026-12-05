@@ -13,6 +13,7 @@
 //! - [`launch`]: start in the window or in the tray, and what a second start does (single instance);
 //! - [`keep_awake`]: "Keep this PC awake while sharing" (§8.6), `SetThreadExecutionState` behind a trait;
 //! - [`keystore`]: the device key, DPAPI-protected in `%LOCALAPPDATA%\P2PC\device.key`;
+//! - [`device`]: the app's own device connection to its hub (`p2pc/device/1`, §6.3) and the REST calls it makes;
 //! - [`navigation`]: bundled pages only, web links to the system browser;
 //! - [`commands`] and [`capabilities`]: the window's commands and the checks that pin the capability, the CSP and the
 //!   plugin list;
@@ -27,6 +28,7 @@ pub mod autostart;
 pub mod capabilities;
 pub mod commands;
 pub mod core;
+pub mod device;
 pub mod keep_awake;
 pub mod keystore;
 pub mod launch;
@@ -40,3 +42,6 @@ pub mod update;
 
 #[cfg(feature = "app")]
 pub mod app;
+
+#[cfg(test)]
+pub(crate) mod testkit;
