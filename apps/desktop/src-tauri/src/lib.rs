@@ -14,7 +14,8 @@
 //! - [`keep_awake`]: "Keep this PC awake while sharing" (§8.6), `SetThreadExecutionState` behind a trait;
 //! - [`keystore`]: the device key, DPAPI-protected in `%LOCALAPPDATA%\P2PC\device.key`;
 //! - [`device`]: the app's own device connection to its hub (`p2pc/device/1`, §6.3) and the REST calls it makes;
-//! - [`node`]: this PC's node after first run: the controls of §8.4 over `p2pc-wsl`;
+//! - [`node`]: this PC's node after first run: the controls of §8.4 over `p2pc-wsl`, and the status poll that enters
+//!   `node_removed`, `hub_unreachable`, `hub_gone` and `join_pending` (§8.8);
 //! - [`navigation`]: bundled pages only, web links to the system browser;
 //! - [`commands`] and [`capabilities`]: the window's commands and the checks that pin the capability, the CSP and the
 //!   plugin list;

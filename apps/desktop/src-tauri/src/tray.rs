@@ -18,6 +18,10 @@ pub const HUB_NOTICE: &str =
 pub const NODE_REMOVED_HUB_NOTICE: &str =
     "This PC was removed from your cloud. Your cloud keeps running; this PC no longer takes work.";
 
+/// What a PC says while its node waits to be approved on the hub PC (§8.8 `join_pending`). The window shows the node
+/// phrase next to it.
+pub const JOIN_PENDING_NOTICE: &str = "Approve this PC in the P2PC app on your hub PC";
+
 /// The side of the square tray icon, in pixels.
 pub const ICON_SIZE: u32 = 32;
 
