@@ -1798,6 +1798,46 @@ class CheckHeaders(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("relay.example.invalid", out)
 
+    def test_a_connect_src_that_allows_no_relay_fails(self):
+        # §9.5: the build's CSP names its relays. With none, the web app reaches no hub, even with no --relay given.
+        csp = dict(self.headers)["Content-Security-Policy"]
+        n0 = " https://*.relay.n0.iroh.link wss://*.relay.n0.iroh.link"
+        self.assertIn(n0, csp)
+        self._set("Content-Security-Policy", csp.replace(n0, ""))
+        code, out = self._check(self.url)
+        self.assertEqual(code, 1, out)
+        self.assertIn("connect-src allows no relay", out)
+
+    def _ac11_headers(self, relays: list[str]) -> h2core.Check:
+        """AC-H2-11's headers check, as run.py runs it, against this server."""
+        import os
+        from unittest import mock
+
+        import ach2_11_security as ac11
+
+        options = h2context.Options(repo=REPO, bin_dir=REPO / "target" / "debug", relays=relays, web_url=self.url)
+        ctx = h2context.Context(options)
+        res = ctx.begin(ac11.ID, ac11.TITLE)
+        with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+            ac11._headers_check(res, ctx)
+        return res.checks[-1]
+
+    def test_ac_h2_11_with_relay_n0_requires_n0_s_relays_in_the_csp(self):
+        import ach2_11_security as ac11
+
+        # The origin the web build allows for n0's relays (apps/web/build/csp.ts).
+        self.assertIn(f'["{ac11.N0_RELAYS}"]', (REPO / "apps" / "web" / "build" / "csp.ts").read_text(encoding="utf-8"))
+        chk = self._ac11_headers(["n0"])
+        self.assertEqual(chk.status, h2core.PASS, chk.reason)
+        self.assertIn(f"--relay {ac11.N0_RELAYS}", chk.steps[0].command_text())
+        # Our relay instead of n0's: a CSP that the official beta build never sends.
+        csp = dict(self.headers)["Content-Security-Policy"]
+        self._set("Content-Security-Policy", csp.replace("*.relay.n0.iroh.link", "relay.example.invalid"))
+        chk = self._ac11_headers(["n0", "https://relay.example.invalid/"])
+        self.assertEqual(chk.status, h2core.FAIL, chk.reason)
+        self.assertIn("relay.n0.iroh.link", chk.reason)
+        self.assertNotIn("relay.example.invalid", chk.reason)
+
     def test_each_broken_header_is_named(self):
         csp = dict(self.headers)["Content-Security-Policy"]
         cases = [

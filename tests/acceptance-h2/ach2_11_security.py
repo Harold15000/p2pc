@@ -11,8 +11,9 @@ and the web app's vitest and sink lint when ``apps/web/node_modules`` exists) an
 * SI-1 to SI-13, from spec H1 §8.1: the tests the H1 suite's AC-11 expects (its patterns, imported from
   ``tests/acceptance``), the ``si<n>_`` naming convention and citations, in the root workspace's run.
 
-``--web-url`` runs ``check-headers.sh`` against the deployed web app (with each ``--relay`` that its CSP must allow);
-without it the check is a skip. The pentest is the manual protocol.
+``--web-url`` runs ``check-headers.sh`` against the deployed web app, with each ``--relay`` that its CSP must allow
+(``n0`` as n0's relay origin, ``https://*.relay.n0.iroh.link``); a CSP that allows no relay fails. Without
+``--web-url`` the check is a skip. The pentest is the manual protocol.
 """
 
 from __future__ import annotations
@@ -38,7 +39,8 @@ AUTOMATED = (
     "lint)",
     "each of SI-H2-1 to SI-H2-22: the tests that cite it exist and pass",
     "each of H1's SI-1 to SI-13: the tests the H1 suite's AC-11 expects exist and pass",
-    "with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app",
+    "with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app, with a CSP that allows at "
+    "least one relay and every --relay (n0: n0's public relays)",
 )
 
 HERE = Path(__file__).resolve().parent
@@ -46,6 +48,8 @@ SPEC_H2 = "docs/specs/H2-desktop-app.md"
 SPEC_H1 = "docs/specs/H1-personal-cloud.md"
 SUITES = "the test suites ran (root workspace, desktop app, web app)"
 HEADERS = "the deployed web app sends the headers of §9.5 (check-headers.sh)"
+# The origin that the web build's CSP allows for n0's public relays (DEFAULT_WEB_RELAYS in apps/web/build/csp.ts).
+N0_RELAYS = "https://*.relay.n0.iroh.link"
 
 CRITICAL = (
     "Critical means: from outside the owner's paired devices and admin keys, a way to run code on a PC, to read or "
@@ -134,7 +138,7 @@ def _headers_check(res: h2core.Result, ctx) -> None:
             )
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
-        relays = [r.rstrip("/") for r in ctx.options.relays if r != "n0"]
+        relays = list(dict.fromkeys(N0_RELAYS if r == "n0" else r.rstrip("/") for r in ctx.options.relays))
         argv = ["bash", str(HERE / "check-headers.sh"), *[a for r in relays for a in ("--relay", r)], origin]
         step = ctx.exec(argv, label="check-headers.sh", timeout=180)
         c.evidence["output"] = [line for line in step.stdout.splitlines() if line.strip()][:40]

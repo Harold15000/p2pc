@@ -49,7 +49,7 @@ The output of `run.py --list` (a self-test keeps this table equal to it):
 | AC-H2-8 | Pause, resume, stop sharing, turn off | the tests of §8.4's controls pass: p2pc-agent share set (pause, refusals), a share change sent as InventoryUpdate within seconds, the hub storing it and placing nothing on a paused node, and the desktop app's controls and states | `share-change`, `hub-pc-controls`, `joined-pc-controls` |
 | AC-H2-9 | Uninstall | the tests of §8.7 and §8.8 pass: the cleanup's order and backup rule, only the app's own folders and values removed, the hub PC deleting every other node first, a deleted node's agent told not_enrolled and exiting 7, and the app's 14-day hub_gone count with an injected clock | `inventory-backup-kept`, `inventory-backup-deleted`, `joined-pc-leaves`, `hub-uninstall` |
 | AC-H2-10 | Update from N to N+1 | the tests of SI-H2-14, SI-H2-15 and SI-H2-22 pass (signatures, versions, rollbacks and downgrades refused); the release dry run publishes two test-signed releases into one channel and they verify with the app's and the hub's code; the distro upgrade keeps the hub's and the agent's directories byte for byte; a distro is never downgraded and a joined PC waits for its hub | `n-to-n-plus-1` |
-| AC-H2-11 | Security invariants, headers and pentest | the root workspace's, the desktop app's and the web app's test suites run once (cargo test, vitest and the sink lint); each of SI-H2-1 to SI-H2-22: the tests that cite it exist and pass; each of H1's SI-1 to SI-13: the tests the H1 suite's AC-11 expects exist and pass; with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app | `internal-pentest` |
+| AC-H2-11 | Security invariants, headers and pentest | the root workspace's, the desktop app's and the web app's test suites run once (cargo test, vitest and the sink lint); each of SI-H2-1 to SI-H2-22: the tests that cite it exist and pass; each of H1's SI-1 to SI-13: the tests the H1 suite's AC-11 expects exist and pass; with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app, with a CSP that allows at least one relay and every --relay (n0: n0's public relays) | `internal-pentest` |
 | AC-H2-12 | H1 regression | with --h1-machines: the H1 harness (tests/acceptance/run.py) passes AC-1 to AC-12 with this checkout's hub; with --h1-cli: every command of the v0.1 CLI that needs no node works against a hub of this checkout on loopback; with --h1-cli: the v0.1 CLI's MCP server lists its seven tools and runs machines, estimate, run, status and cancel; with --h1-sdk: the v0.1 Python SDK lists nodes, estimates, creates, reads, lists and cancels a job, and lists keys and join tokens | none |
 | AC-H2-13 | Relays | for each --relay (our relay's https URL, or n0 for n0's public relays): a hub with that relay map and no direct address, and a native test device with no direct address, pair and exchange requests through the relay alone | `phone-n0-relay`, `phone-our-relay`, `egress-gate` |
 | AC-H2-14 | Docs for beta testers and self-hosters | docs/beta-guide.md covers each topic the spec lists (with the app's own words) plus joining a second PC and how to report a problem, and states the free space that the app's disk arithmetic asks for; docs/self-hosting.md covers the web app and the relay; SECURITY.md has its H2 section and its known limits; every button and message the guides quote is still in the app's sources; every relative link of both guides resolves, to its heading when it names one | `fresh-tester` |
@@ -75,7 +75,7 @@ Why some parts can only be manual on this machine:
 | `--repo DIR` | The checkout to test (default: this one). |
 | `--bin-dir DIR` | The built binaries (default: `target/debug/` of the checkout). |
 | `--sheet FILE` | The manual result sheet that `record.py` fills in. |
-| `--relay URL` | AC-H2-13: a relay to reach the hub through, alone: our relay's `https://` URL, or `n0` for n0's public relays. Repeatable. Needs the internet. |
+| `--relay URL` | AC-H2-13: a relay to reach the hub through, alone: our relay's `https://` URL, or `n0` for n0's public relays. Repeatable. Needs the internet. With `--web-url`, AC-H2-11 also requires each one in the web app's CSP. |
 | `--web-url URL` | AC-H2-11: the deployed web app's origin, for the header check of §9.5 (`check-headers.sh`, below). |
 | `--h1-machines FILE` | AC-H2-12: the H1 harness's machines file; the H1 harness then runs AC-1 to AC-12 against the lab. |
 | `--h1-cli FILE` | AC-H2-12: the `p2pc` binary of the v0.1 release, to run against a hub of this checkout. |
@@ -140,9 +140,10 @@ key, a join token, a pairing ticket or an invite.
   The SDK check runs `uv run --project <sdk> --frozen --no-dev`, so it needs `uv` and the SDK's locked dependencies
   (from PyPI).
 - **Relays** (AC-H2-13): `--relay https://relay.example.com/ --relay n0`, on a machine with the internet.
-- **The deployed web app** (AC-H2-11): `--web-url https://app.example.com`. The same check runs alone:
-  `bash tests/acceptance-h2/check-headers.sh [--relay ORIGIN]... URL [PATH]...` fetches the app's pages and reports each
-  header of §9.5 that is missing or different.
+- **The deployed web app** (AC-H2-11): `--web-url https://app.example.com`. Its CSP must allow each `--relay` (`n0`
+  as `https://*.relay.n0.iroh.link`, the origin the web build allows for n0's relays), and a CSP that allows no relay
+  fails. The same check runs alone: `bash tests/acceptance-h2/check-headers.sh [--relay ORIGIN]... URL [PATH]...`
+  fetches the app's pages and reports each header of §9.5 that is missing or different.
 
 ## Tests of the harness
 

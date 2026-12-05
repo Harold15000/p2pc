@@ -4,7 +4,7 @@
 # AC-H2-11: does a deployed web app send the security headers of H2 spec §9.5? It fetches / and /index.html, and every
 # PATH given, from URL with curl, and checks each answer:
 #   - Content-Security-Policy: exactly the directives of §9.5, each with exactly its sources; connect-src is 'self'
-#     followed by relay origins, each one as https://… and as wss://…, among them every --relay;
+#     followed by at least one relay origin, each as https://… and as wss://…, among them every --relay;
 #   - X-Content-Type-Options, Referrer-Policy, Permissions-Policy, Cross-Origin-Opener-Policy and
 #     Strict-Transport-Security: exactly the values of §9.5;
 #   - each header sent once, on a 2xx answer (a redirect is not followed: pass the URL it points to).
@@ -120,11 +120,13 @@ csp_problems() {
       if (!("connect-src" in got)) { print "the CSP has no connect-src"; exit }
       m = split(got["connect-src"], t, " ")
       if (t[1] != "'"'self'"'") print "the CSP'"'"'s connect-src does not start with '"'self'"'"
+      relay_count = 0
       for (j = 2; j <= m; j++) {
-        if (t[j] ~ /^https:\/\/[^\/]+$/) https[substr(t[j], 9)] = 1
-        else if (t[j] ~ /^wss:\/\/[^\/]+$/) wss[substr(t[j], 7)] = 1
+        if (t[j] ~ /^https:\/\/[^\/]+$/) { https[substr(t[j], 9)] = 1; relay_count++ }
+        else if (t[j] ~ /^wss:\/\/[^\/]+$/) { wss[substr(t[j], 7)] = 1; relay_count++ }
         else print "the CSP'"'"'s connect-src allows " t[j] ", which is no relay origin (https://… or wss://…)"
       }
+      if (relay_count == 0) print "the CSP'"'"'s connect-src allows no relay origin: a build lists its relays there"
       for (h in https) if (!(h in wss)) print "the CSP'"'"'s connect-src has https://" h " without wss://" h
       for (h in wss) if (!(h in https)) print "the CSP'"'"'s connect-src has wss://" h " without https://" h
       r = split(relays, rel, " ")
