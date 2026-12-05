@@ -1100,7 +1100,10 @@ mod tests {
         let err = loop {
             assert!(reads < 100, "the deadline never stopped the reads");
             match body.read(&mut buf) {
-                Ok(_) => reads += 1,
+                Ok(n) => {
+                    assert_eq!(n, buf.len(), "a read before the deadline reads");
+                    reads += 1;
+                }
                 Err(e) => break e,
             }
         };
