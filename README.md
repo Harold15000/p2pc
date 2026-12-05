@@ -29,8 +29,9 @@ sandbox and returns its live log, its exit code and its output files.
 - **Nodes:** Linux with rootless Podman, and Windows 11 with a dedicated WSL2 distro. NVIDIA GPUs through CDI on both.
 - **Isolation:** each job runs in a sandbox with no network. Domains a job requests are reached through the node's
   allowlist proxy, which refuses private ranges: jobs cannot reach the LAN, the host or the tailnet.
-- **Networking:** nodes connect outbound over QUIC (iroh) and open no ports, so they work behind NAT. Tested on home
-  networks so far.
+- **Networking:** nodes connect outbound over QUIC (iroh) and open no ports, so they work behind NAT. The one bounded
+  exception is the desktop app's hub PC, whose hub accepts incoming iroh connections (see
+  [Architecture](#architecture)). Tested on home networks so far.
 - **Access control:** scoped API keys with an optional expiry, daily compute cap and image allowlist; single-use,
   expiring join tokens. No telemetry.
 
@@ -76,11 +77,21 @@ flowchart LR
 - **The server** (`p2pc-server`) is the control plane: one process on one always-on Linux machine, with SQLite. Its REST
   API listens on `127.0.0.1` only. Clients elsewhere reach it through its **server address** (`p2pc_srv_…`), over an
   end-to-end encrypted iroh tunnel, with no open port.
-- **The agents** (`p2pc-agent`) run on your machines and always dial the server: nodes never listen on the network.
+- **The agents** (`p2pc-agent`) run on your machines and always dial the server: nodes never listen on the network
+  ([hard rule 4](CONTRIBUTING.md#hard-rules-non-negotiable-breaking-one-is-a-p1-in-review)). The rule has one bounded
+  exception, in force since O-16 (ADR-016, [H2 spec §4.3](docs/specs/H2-desktop-app.md)): on the desktop app's hub
+  PC, while the hub is enabled, the hub's own iroh endpoint accepts incoming QUIC, with every protocol behind a ticket,
+  a token, a key or a paired device; and a PC that is joining runs a relay-only invite listener, with no IP transport,
+  for that one join. Nothing else listens beyond the server's loopback REST listener, and every agent still only dials
+  out.
 - **Every job runs in a sandbox:** rootless Podman on Linux, a dedicated WSL2 distro on Windows (root inside it, with
   `--userns=auto`). All capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits on CPU,
   memory, PIDs, disk and time. No host paths except the job's own scratch directories (`/inputs`, `/outputs` and the
-  agent's helper directory), and never the Podman socket.
+  agent's helper directory), and never the Podman socket
+  ([hard rule 3](CONTRIBUTING.md#hard-rules-non-negotiable-breaking-one-is-a-p1-in-review)). The rule has one
+  exception, in force since O-16 (ADR-015, [H2 spec §4.3](docs/specs/H2-desktop-app.md)): a **persistent volume** for
+  service and template jobs, a directory the agent creates itself per account and names by a hash (never a path from
+  the job), size-limited, checked without following links before every mount and deleted without following links.
 - **Egress goes only through the agent's proxy,** and only to the domains the job asked for. The proxy resolves DNS
   itself and always refuses loopback, private ranges, CGNAT (Tailscale included), link-local addresses and the host.
 

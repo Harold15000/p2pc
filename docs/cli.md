@@ -396,6 +396,35 @@ A key can never be more powerful than the key that creates it: the server answer
 `p2pc keys list` shows the keys and `p2pc keys revoke ID` revokes one (the ID is the 12 characters after `p2pc_sk_`).
 The server refuses to revoke the last unrestricted admin key (`last_admin_key`). Needs an admin key.
 
+### `p2pc devices pair [--scopes SCOPE,…] [--cap UNITS] [--image PATTERN]…`
+
+Pairs a new device, such as a phone, with your cloud: it creates a pairing ticket and prints its URL **once, on
+stdout**, alone on its line, so `url=$(p2pc devices pair)` captures only the URL. On a terminal, a QR code of the URL
+follows, for a phone's camera. A summary goes to stderr:
+
+```
+Created pairing ticket ptk_…. Its URL is shown only this once and works for one device until 2026-11-05T12:10:00Z: open it on the device, or scan the QR code.
+```
+
+The URL is a secret: whoever opens it first pairs a device. It works once and expires after 10 minutes. `--json`
+prints the hub's whole answer instead (`id`, `ticket`, `url` and `expires_at`).
+
+| Flag | Meaning |
+|---|---|
+| `--scopes SCOPE` | What the device may do: `admin`, `jobs:write`, `jobs:read`, `nodes:read`, `nodes:write`, `services:connect`, `templates:launch`, `blobs:write`, `nodes:invite` or `nodes:join`. Comma separated or repeated (`--scope` works too). Without it, the device gets the phone profile: launch templates, upload blobs and ask to join PCs. |
+| `--cap UNITS` | The device's daily cap in compute units (1 unit = 1 vCPU-hour reserved), for example `10` or `2.5`. |
+| `--image PATTERN` | An image the device may run, as a glob on the normalized reference. Repeatable. Without any, every image is allowed. |
+
+Needs an admin key. A device never gets more than the key that pairs it: the hub answers `escalation_denied`
+otherwise. The hub builds the URL from its `[devices] web_app_origin` setting, and answers `web_app_origin_unset`
+without one.
+
+`p2pc devices ls` lists the devices: label, platform, scopes, daily cap, expiry, last use, and whether each is live,
+expired or revoked. `p2pc devices revoke ID` revokes one (the ID is `dev_…`): the hub closes its connections at once,
+and it can never connect again. It prints `revoked dev_…` (`--json`: `{"revoked": "dev_…"}`). Needs an admin key. The
+hub refuses to revoke a device that is the account's last unrestricted admin, key or device (`last_admin_device`), and
+an admin key with limits cannot revoke a device it could not have paired (`escalation_denied`).
+
 ### `p2pc audit [--limit N] [--all]`
 
 Shows the audit log: key and join-token events, nodes enrolled and deleted, failed authentications. Needs an admin key.
