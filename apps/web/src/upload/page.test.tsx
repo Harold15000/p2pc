@@ -532,6 +532,38 @@ describe("/transcribe: the job survives the tab (§9.4)", () => {
     expect(shared).toEqual([{ title: "Transcript", text: "Hello, world." }]);
   });
 
+  it("hands no file to the browser once the page is left", async () => {
+    await earlierJobs();
+    await open();
+    await app.until(() => rows().length === 3, "the list");
+    openRow(2);
+    await app.until(() => app.root.querySelector(".transcript") !== null, "the transcript");
+    // The body of the file arrives only after the page is left.
+    let arrive = (): void => {};
+    const arrived = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    let asked = false;
+    hub.instead.set("output", () => {
+      const answer = bytesResponse(200, new TextEncoder().encode("1\n"));
+      asked = true;
+      return {
+        ...answer,
+        bytes: async (limit: number) => {
+          await arrived;
+          return answer.bytes(limit);
+        },
+      };
+    });
+    app.button("Download subtitles (SRT)").click();
+    await app.until(() => asked, "the request for the file");
+    app.router.navigate("/");
+    await app.until(() => app.text().includes("The home page"), "the home page");
+    arrive();
+    await ticks.settled();
+    expect(saved).toEqual([]);
+  });
+
   it("offers no Share where the browser has no share sheet", async () => {
     services.share = null;
     await earlierJobs();
@@ -757,5 +789,20 @@ describe("/transcribe: the page and the browser", () => {
     }
     expect(browserServices().crypto).toBe(globalThis.crypto);
     expect(browserServices().formatTime(1_900_000_000_000)).not.toBe("");
+  });
+
+  it("reports a share sheet that throws as one that could not be opened", async () => {
+    const refuse = (): never => {
+      throw new TypeError("not now");
+    };
+    Object.defineProperty(navigator, "share", { configurable: true, value: refuse });
+    try {
+      const share = browserServices().share;
+      expect(share).not.toBeNull();
+      const outcome = share?.({ title: "Transcript", text: "Hello." });
+      await expect(outcome).rejects.toThrow("not now");
+    } finally {
+      delete (navigator as { share?: unknown }).share;
+    }
   });
 });

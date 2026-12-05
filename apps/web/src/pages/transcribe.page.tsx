@@ -471,12 +471,13 @@ function JobDetail(props: {
     });
   };
 
-  useEffect(() => {
-    shown.current = true;
-    return () => {
+  // As the page goes, not after the next one is painted: a file that arrives later is not handed to the browser.
+  useLayoutEffect(
+    () => () => {
       shown.current = false;
-    };
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (done) fetchText();
@@ -649,7 +650,8 @@ export function browserServices(): TranscribeServices {
       link.click();
       link.remove();
     },
-    share: typeof navigator.share === "function" ? (data) => navigator.share(data) : null,
+    // An async function: a share sheet that throws is one that rejects.
+    share: typeof navigator.share === "function" ? async (data) => navigator.share(data) : null,
     formatTime: (ms) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(ms),
   };
 }
