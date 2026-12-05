@@ -1169,6 +1169,9 @@ fn install_offered(report: &ChecksReport, wsl_installed: bool) -> bool {
 mod after;
 pub use after::WebAccessView;
 
+#[path = "join.rs"]
+mod join;
+
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod tests;
