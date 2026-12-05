@@ -258,18 +258,22 @@ export class JoinFlow {
       }
       const join = this.#join;
       if (join === null) throw new Error("the join has no request");
+      // A join that is given up in the turn in which a step ends says nothing more, and takes no further step.
       if (this.#step === "reveal") {
         this.#set({ kind: "revealing" });
         await join.reveal();
+        if (this.#cancelled) return this.#state;
         this.#step = "approval";
       }
       if (this.#step === "approval") {
         this.#set({ kind: "awaiting_approval" });
         await join.approved();
+        if (this.#cancelled) return this.#state;
         this.#step = "deliver";
       }
       this.#set({ kind: "delivering", hubPhrase: join.hubPhrase });
       await join.deliver();
+      if (this.#cancelled) return this.#state;
       this.#step = "over";
       join.close();
       return this.#set({ kind: "done", hubPhrase: join.hubPhrase });

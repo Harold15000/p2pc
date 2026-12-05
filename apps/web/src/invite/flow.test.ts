@@ -459,6 +459,46 @@ describe("JoinFlow.cancel", () => {
     expect(hub.lastRequest?.state).toBe("rejected");
   });
 
+  it.each(["reveal", "approved", "deliver"] as const)(
+    "says nothing more, and takes no further step, when it is given up in the turn in which %s ends",
+    async (last) => {
+      const steps = ["reveal", "approved", "deliver"] as const;
+      const calls: string[] = [];
+      let cancelling: Promise<void> | undefined;
+      env = {
+        ...env,
+        join: async (invite) => {
+          const join = await connection.join(invite);
+          for (const step of steps) {
+            const take = join[step].bind(join);
+            join[step] = async () => {
+              calls.push(step);
+              await take();
+              // The step is over, and the flow has not gone on yet: its `await` resumes a turn later.
+              if (step === last) cancelling = flow.cancel();
+            };
+          }
+          return join;
+        },
+      };
+      const { flow, watcher } = flowFor(pc.invite());
+      const run = flow.run();
+      if (last !== "reveal") {
+        await watcher.reached("awaiting_approval");
+        hub.approve();
+      }
+      expect(await run).toEqual({ kind: "cancelled" });
+      await cancelling;
+      expect(flow.state).toEqual({ kind: "cancelled" });
+      expect(watcher.states.at(-1)).toEqual({ kind: "cancelled" });
+      // No step is asked for on a join that was given up.
+      expect(calls).toEqual(steps.slice(0, steps.indexOf(last) + 1));
+      // What the step did stands: only a hand-over that had ended gave the new PC a token.
+      expect(hub.tokens).toHaveLength(last === "deliver" ? 1 : 0);
+      expect(pc.taken === null).toBe(last !== "deliver");
+    },
+  );
+
   it("changes nothing once the join is done, and runs nothing after it", async () => {
     const { flow, watcher } = flowFor(pc.invite());
     const run = flow.run();
