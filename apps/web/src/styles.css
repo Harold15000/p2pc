@@ -333,13 +333,14 @@ progress {
   overflow-wrap: anywhere;
 }
 
-.jobs {
+/* The list of transcriptions has a class of its own: the list of /jobs has the class `jobs` beside `cards`. */
+.transcriptions {
   margin: 0.5rem 0;
   padding: 0;
   list-style: none;
 }
 
-.jobs li {
+.transcriptions li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -348,11 +349,11 @@ progress {
   border-top: 1px solid var(--border);
 }
 
-.jobs li[aria-current="true"] .job-state {
+.transcriptions li[aria-current="true"] .job-state {
   font-weight: 700;
 }
 
-.jobs time {
+.transcriptions time {
   color: var(--muted);
 }
 

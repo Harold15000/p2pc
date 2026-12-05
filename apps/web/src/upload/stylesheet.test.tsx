@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // @vitest-environment happy-dom
 //
-// The app's one stylesheet on the list of transcriptions, on its page in the whole app: the list has to get the
-// rules that are written for it.
+// The app's one stylesheet on its two lists of jobs, each on its page in the whole app: the cards of /jobs and the
+// rows of /transcribe. Each list has to get the rules that are written for it, and none of the other list's.
 
 import { webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -12,8 +12,10 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { mountApp, pairedBrowser } from "../invite/harness";
+import { page as jobsPage } from "../pages/jobs.page";
 import { type TranscribeServices, transcribePage } from "../pages/transcribe.page";
 import type { PageDef } from "../shell/pages";
+import { startApp } from "../testing/app-harness";
 import { BlobHub, Ticks } from "./testing";
 
 const STYLESHEET = join(dirname(fileURLToPath(import.meta.url)), "..", "styles.css");
@@ -46,7 +48,29 @@ function styled(element: Element | null | undefined): Record<string, string> {
   return style;
 }
 
-describe("the stylesheet and the list of transcriptions", () => {
+describe("the stylesheet and the two lists of jobs", () => {
+  it("shows the jobs of /jobs as cards, and as nothing but cards", async () => {
+    const app = await startApp({
+      path: "/jobs",
+      pages: { home: { page: HOME }, jobs: { page: jobsPage } },
+      prepare: (cloud) => void cloud.addJob({ status: "running" }),
+    });
+    close = () => app.stop();
+    await app.until(() => app.root.querySelector("ul.cards > li") !== null, "the jobs");
+    const list = app.root.querySelector("ul.cards");
+    if (list === null) throw new Error("no list of jobs");
+    expect(styled(list)).toMatchObject({ display: "flex", "flex-direction": "column", "list-style": "none" });
+    expect(styled(list.querySelector("li"))).toMatchObject({ display: "flex", "flex-direction": "column" });
+
+    // The same list with the class `cards` alone: any other class of the list is a name, and brings no rule.
+    const cards = list.cloneNode(true) as Element;
+    cards.className = "cards";
+    list.after(cards);
+    const all = (root: Element): Array<Record<string, string>> => [root, ...root.querySelectorAll("*")].map(styled);
+    expect(all(list)).toEqual(all(cards));
+    cards.remove();
+  });
+
   it("shows the transcriptions of /transcribe as rows, with no indent and no bullets", async () => {
     const hub = new BlobHub();
     const browser = await pairedBrowser(hub);

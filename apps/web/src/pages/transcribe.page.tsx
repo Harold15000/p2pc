@@ -626,7 +626,7 @@ function JobList(props: {
       )}
       {list.loaded && list.jobs.length === 0 && <p class="muted">No transcriptions yet.</p>}
       {list.jobs.length > 0 && (
-        <ul class="jobs">
+        <ul class="transcriptions">
           {list.jobs.map((job) => (
             <li key={job.id} aria-current={job.id === props.opened ? "true" : undefined}>
               <time dateTime={new Date(job.createdAt).toISOString()}>{props.formatTime(job.createdAt)}</time>

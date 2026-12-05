@@ -97,11 +97,11 @@ function sent(): string[] {
 }
 
 function rows(): string[] {
-  return [...app.root.querySelectorAll(".jobs li")].map((row) => row.textContent ?? "");
+  return [...app.root.querySelectorAll(".transcriptions li")].map((row) => row.textContent ?? "");
 }
 
 function openRow(index: number): void {
-  const button = app.root.querySelectorAll<HTMLButtonElement>(".jobs li button")[index];
+  const button = app.root.querySelectorAll<HTMLButtonElement>(".transcriptions li button")[index];
   if (button === undefined) throw new Error(`no row ${index} in: ${app.text()}`);
   button.click();
 }
@@ -461,10 +461,12 @@ describe("/transcribe: the job survives the tab (§9.4)", () => {
     expect(rows()[1]).toContain("Failed");
     expect(rows()[2]).toContain("Done");
     expect(rows()[0]).toContain("at 2030-03-17T17:48:40.000Z");
-    const times = [...app.root.querySelectorAll(".jobs time")].map((time) => time.getAttribute("datetime"));
+    const times = [...app.root.querySelectorAll(".transcriptions time")].map((time) => time.getAttribute("datetime"));
     expect(times).toEqual(["2030-03-17T17:48:40.000Z", "2030-03-17T17:47:40.000Z", "2030-03-17T17:46:40.000Z"]);
     // Each row's button says which transcription it opens, for whoever does not see the row around it.
-    const labels = [...app.root.querySelectorAll(".jobs li button")].map((button) => button.getAttribute("aria-label"));
+    const labels = [...app.root.querySelectorAll(".transcriptions li button")].map((button) =>
+      button.getAttribute("aria-label"),
+    );
     expect(labels[2]).toBe("Open the transcription from at 2030-03-17T17:46:40.000Z");
     expect(new Set(labels).size).toBe(3);
     expect(hub.requests.some((r) => r.path === "/v1/jobs?kind=batch&limit=100")).toBe(true);
@@ -479,14 +481,16 @@ describe("/transcribe: the job survives the tab (§9.4)", () => {
     await transcribe(new TestFile(someBytes(4 * PIECE)));
     await gate.reached;
     await app.until(() => app.root.querySelector("progress") !== null, "the upload");
-    const buttons = [...app.root.querySelectorAll<HTMLButtonElement>(".jobs li button")];
+    const buttons = [...app.root.querySelectorAll<HTMLButtonElement>(".transcriptions li button")];
     expect(buttons.map((button) => button.disabled)).toEqual([true, true, true]);
     openRow(2);
     gate.open();
     // The upload went on to its job, which is now the newest of four.
     await app.until(() => rows().length === 4, "the new job");
     expect(app.text()).toContain("Waiting for one of your PCs");
-    expect([...app.root.querySelectorAll<HTMLButtonElement>(".jobs li button")].some((b) => b.disabled)).toBe(false);
+    expect(
+      [...app.root.querySelectorAll<HTMLButtonElement>(".transcriptions li button")].some((b) => b.disabled),
+    ).toBe(false);
   });
 
   it("keeps showing a finished job that the hub's list holds no more", async () => {
