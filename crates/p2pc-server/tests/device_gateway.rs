@@ -71,6 +71,28 @@ async fn hub_with_echo(edit: impl FnOnce(&mut p2pc_server::config::Config)) -> H
     Hub::start_full(edit, limits(), with_echo, "127.0.0.1:9".parse().unwrap()).await
 }
 
+/// Bytes of the body of `GET /big`: far more than a QUIC stream buffers toward a peer that does not read.
+const BIG_BODY: usize = 8 << 20;
+
+/// The API's device router plus `GET /big`, an ordinary (not upgraded) response of [`BIG_BODY`] bytes, behind the same
+/// device authentication as every other route.
+fn with_big_response(state: &AppState) -> Option<Router> {
+    async fn big() -> Response {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(vec![b'x'; BIG_BODY]))
+            .unwrap()
+    }
+    let big = Router::new()
+        .route("/big", get(big))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            p2pc_server::auth::require_device,
+        ));
+    Some(p2pc_server::app::device_router(state.clone()).merge(big))
+}
+
 /// Upgrades a new stream of `peer` to the echo connection.
 async fn upgraded(peer: &Peer) -> HttpStream {
     let mut s = peer.stream().await;
@@ -588,6 +610,49 @@ async fn device_streams_get_the_rest_listeners_slow_client_limits() {
         (hub.gw.device_streams_in_use() == 0).then_some(())
     })
     .await;
+    assert_eq!(peer.get("/v1/whoami").await.unwrap().status, 200);
+}
+
+/// R-8 (S-2 of the H2 security pass), H2 §6.3: a response that the device stops reading holds its stream only until
+/// its write has made no progress for the keep-alive limit. Then the hub ends the stream, which gives its slot of the
+/// device budget back; the connection stays, and serves the next stream.
+#[tokio::test]
+async fn a_response_the_device_stops_reading_ends_its_stream_after_the_keepalive_limit() {
+    let hub = Hub::start_full(
+        |c| c.http.keepalive_idle_ms = 300,
+        limits(),
+        with_big_response,
+        "127.0.0.1:9".parse().unwrap(),
+    )
+    .await;
+    let key = SecretKey::generate();
+    phone(&hub, &key).await;
+    let peer = hub.device(&key).await;
+    let mut stream = peer.stream().await;
+    let asked = Instant::now();
+    stream.send_request("GET", "/big", "", "").await.unwrap();
+    // The device reads the head of the response, then nothing more.
+    let mut head = Vec::new();
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut chunk = [0u8; 1024];
+        let read = tokio::time::timeout(WAIT, stream.recv.read(&mut chunk)).await.unwrap();
+        let n = read.unwrap().expect("the response head");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
+    assert_eq!(hub.gw.device_streams_in_use(), 1);
+
+    eventually("the stream of the unread response gives its slot back", || async {
+        (hub.gw.device_streams_in_use() == 0).then_some(())
+    })
+    .await;
+    assert!(
+        asked.elapsed() >= StdDuration::from_millis(300),
+        "ended {:?} after the request, before the keep-alive limit",
+        asked.elapsed()
+    );
+    // Only the stream ended.
+    assert!(peer.is_open());
     assert_eq!(peer.get("/v1/whoami").await.unwrap().status, 200);
 }
 
