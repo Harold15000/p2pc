@@ -17,7 +17,7 @@ use super::*;
 use crate::keystore::KeyError;
 use crate::setup::disk::GIB;
 use crate::setup::host::{HubInit, JoinToken, NodeFacts};
-use crate::setup::hub::PairedDevice;
+use crate::setup::hub::{PairedDevice, TicketUse};
 use crate::setup::web_access::WebAccess;
 
 const NODE_ID: &str = "4f1c9d5c3b2a19e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4";
@@ -241,10 +241,14 @@ struct FakeHub {
     unwired: bool,
     calls: Mutex<Vec<String>>,
     token_requests: Mutex<Vec<JoinTokenRequest>>,
+    /// The live devices, as `GET /v1/devices` lists them.
     devices: Mutex<Vec<PairedDevice>>,
-    tickets: Mutex<u32>,
+    /// Every pairing ticket made, as `GET /v1/devices/pairing-tickets` lists them.
+    tickets: Mutex<Vec<TicketUse>>,
     /// The next mints that fail as unreachable.
     mint_failures: Mutex<u32>,
+    /// The next revocation of a device fails with this.
+    revoke_failure: Mutex<Option<HubError>>,
     /// The flow whose window closes while the next pairing ticket is being made.
     close_on_create: Mutex<Option<Arc<Setup>>>,
 }
@@ -260,6 +264,28 @@ impl FakeHub {
     }
     fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("lock").clone()
+    }
+    /// A device that was paired some other way (another ticket, `p2pc-server devices add`).
+    fn add_device(&self, id: &str, platform: &str) {
+        self.devices.lock().expect("lock").push(PairedDevice {
+            id: id.into(),
+            platform: platform.into(),
+        });
+    }
+    /// A phone pairs with the ticket `ticket` (§5.3): in one transaction, the hub adds the device and marks the
+    /// ticket as used by it (§5.2).
+    fn pair(&self, ticket: &str, device: &str, platform: &str) {
+        let mut tickets = self.tickets.lock().expect("lock");
+        let used = tickets
+            .iter_mut()
+            .find(|t| t.id == ticket)
+            .expect("a ticket the app made");
+        assert!(
+            used.device_id.is_none() && !used.revoked,
+            "a ticket pairs once, and never once revoked"
+        );
+        used.device_id = Some(device.into());
+        self.add_device(device, platform);
     }
 }
 
@@ -285,16 +311,41 @@ impl HubApi for FakeHub {
         if let Some(setup) = closing {
             setup.close_pairing().expect("close");
         }
-        let mut n = self.tickets.lock().expect("lock");
-        *n += 1;
+        let mut tickets = self.tickets.lock().expect("lock");
+        let id = format!("pt_{}", tickets.len() + 1);
+        tickets.push(TicketUse {
+            id: id.clone(),
+            device_id: None,
+            revoked: false,
+        });
         Ok(PairingTicket {
-            id: format!("pt_{n}"),
+            id,
             url: Zeroizing::new(TICKET_URL.into()),
             expires_at: "2026-11-12T10:10:00Z".into(),
         })
     }
     fn revoke_pairing_ticket(&self, id: &str) -> Result<(), HubError> {
-        self.call(format!("revoke_pairing_ticket {id}"))
+        self.call(format!("revoke_pairing_ticket {id}"))?;
+        // A used ticket is left as it is (the hub revokes its device instead).
+        for t in self.tickets.lock().expect("lock").iter_mut() {
+            if t.id == id && t.device_id.is_none() {
+                t.revoked = true;
+            }
+        }
+        Ok(())
+    }
+    fn pairing_tickets(&self) -> Result<Vec<TicketUse>, HubError> {
+        self.call("pairing_tickets")?;
+        Ok(self.tickets.lock().expect("lock").clone())
+    }
+    fn revoke_device(&self, id: &str) -> Result<(), HubError> {
+        self.call(format!("revoke_device {id}"))?;
+        if let Some(e) = self.revoke_failure.lock().expect("lock").take() {
+            return Err(e);
+        }
+        // `GET /v1/devices` as the app reads it lists only the live devices.
+        self.devices.lock().expect("lock").retain(|d| d.id != id);
+        Ok(())
     }
     fn devices(&self) -> Result<Vec<PairedDevice>, HubError> {
         self.call("devices")?;
@@ -405,9 +456,11 @@ fn no_command_runs_outside_its_step() {
     assert_eq!(s.apply_share(share(90)), Err(CommandError::NotAllowed));
     assert_eq!(s.create_cloud(), Err(CommandError::NotAllowed));
     assert_eq!(s.pair_phone(), Err(CommandError::NotAllowed));
+    assert_eq!(s.revoke_phone("dev_phone"), Err(CommandError::NotAllowed));
     assert_eq!(s.finish_phone().map(|_| ()), Err(CommandError::NotAllowed));
     assert_eq!(s.download_image(false), Err(CommandError::NotAllowed));
     assert!(w.host.calls().is_empty(), "{:?}", w.host.calls());
+    assert!(w.hub.calls().is_empty(), "{:?}", w.hub.calls());
 }
 
 // --- Step 2 ---
@@ -1165,28 +1218,39 @@ fn add_my_phone_shows_a_qr_code_and_the_web_app_s_address_never_the_ticket() {
     assert!(!file.contains("p2pc_pair_"));
 }
 
+/// A phone of step 5, as the window shows it.
+fn phone(id: &str, platform: &str, revoked: bool) -> PairedPhone {
+    PairedPhone {
+        id: id.into(),
+        platform: platform.into(),
+        revoked,
+    }
+}
+
 #[test]
-fn a_paired_phone_is_shown_and_continue_finishes_first_run() {
+fn the_phone_that_used_the_ticket_is_shown_and_continue_finishes_first_run() {
     let w = World::new();
-    w.hub.devices.lock().expect("lock").push(PairedDevice {
-        id: "dev_owner".into(),
-        platform: "Windows".into(),
-    });
+    w.hub.add_device("dev_owner", "Windows");
     let s = to_phone(&w);
     s.pair_phone().expect("pair");
     let v = s.phone_status().expect("status");
-    assert_eq!(v.phone.expect("phone").paired, None);
-    w.hub.devices.lock().expect("lock").push(PairedDevice {
-        id: "dev_phone".into(),
-        platform: "iOS\u{7} Safari".into(),
-    });
+    let shown = v.phone.expect("phone");
+    assert_eq!(shown.paired, []);
+    assert!(shown.watching, "the code may still pair a phone");
+    w.hub.pair("pt_1", "dev_phone", "iOS\u{7} Safari");
     let v = s.phone_status().expect("status");
-    assert_eq!(v.phone.expect("phone").paired.as_deref(), Some("iOS  Safari"));
+    let shown = v.phone.expect("phone");
+    assert_eq!(shown.paired, [phone("dev_phone", "iOS  Safari", false)]);
+    assert_eq!(shown.qr, None, "a used ticket pairs nothing more: its code is gone");
+    assert!(!shown.watching, "nothing is left to pair or to find");
     let (v, role) = s.finish_phone().expect("finish");
     assert_eq!(role, Some(Role::Hub));
     assert_eq!(v.step, Step::Ready);
     assert_eq!(v.hub_notice, Some(HUB_NOTICE));
-    assert!(w.hub.calls().contains(&"revoke_pairing_ticket pt_1".to_owned()));
+    assert!(
+        !w.hub.calls().contains(&"revoke_pairing_ticket pt_1".to_owned()),
+        "a used ticket is not revoked: the hub leaves a used ticket as it is"
+    );
     assert_eq!(
         w.saved().phone,
         Some(PhoneOutcome::Paired {
@@ -1194,6 +1258,143 @@ fn a_paired_phone_is_shown_and_continue_finishes_first_run() {
         })
     );
     assert_eq!(w.saved().finished(), Some(Role::Hub));
+}
+
+#[test]
+fn a_device_that_paired_another_way_is_not_taken_for_the_phone() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    // Another admin paired a device with a ticket of its own while this QR code was shown.
+    w.hub.add_device("dev_other", "Firefox");
+    let v = s.phone_status().expect("status");
+    let shown = v.phone.expect("phone");
+    assert_eq!(shown.paired, []);
+    assert!(shown.qr.is_some() && shown.watching);
+}
+
+#[test]
+fn every_phone_that_used_a_code_of_this_step_is_shown() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    // The first code pairs a phone, and "New code" replaces it before the window has noticed.
+    w.hub.pair("pt_1", "dev_a", "iOS Safari");
+    s.pair_phone().expect("new code");
+    let v = s.phone_status().expect("status");
+    let shown = v.phone.expect("phone");
+    assert_eq!(shown.paired, [phone("dev_a", "iOS Safari", false)]);
+    assert!(shown.qr.is_some() && shown.watching, "the new code is still open");
+    w.hub.pair("pt_2", "dev_b", "Android Chrome");
+    let v = s.phone_status().expect("status");
+    assert_eq!(
+        v.phone.expect("phone").paired,
+        [
+            phone("dev_a", "iOS Safari", false),
+            phone("dev_b", "Android Chrome", false)
+        ]
+    );
+}
+
+#[test]
+fn a_phone_that_paired_as_the_window_closed_is_still_found() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    w.hub.pair("pt_1", "dev_phone", "iOS Safari");
+    s.close_pairing().expect("close");
+    let v = s.phone_status().expect("status");
+    let shown = v.phone.expect("phone");
+    assert_eq!(shown.paired, [phone("dev_phone", "iOS Safari", false)]);
+    assert!(!shown.watching);
+}
+
+#[test]
+fn a_code_revoked_unused_is_watched_no_longer() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    s.close_pairing().expect("close");
+    let v = s.phone_status().expect("status");
+    assert!(!v.phone.expect("phone").watching);
+    let asked = w.hub.calls().len();
+    s.phone_status().expect("status");
+    assert_eq!(w.hub.calls().len(), asked, "nothing is left to ask the hub");
+}
+
+#[test]
+fn not_you_revokes_the_phone_on_the_hub() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    w.hub.pair("pt_1", "dev_phone", "iOS Safari");
+    s.phone_status().expect("status");
+    let v = s.revoke_phone("dev_phone").expect("revoke");
+    assert!(w.hub.calls().contains(&"revoke_device dev_phone".to_owned()));
+    assert_eq!(v.error, None);
+    assert_eq!(v.phone.expect("phone").paired, [phone("dev_phone", "iOS Safari", true)]);
+    assert_eq!(
+        s.revoke_phone("dev_phone"),
+        Err(CommandError::InvalidArgument),
+        "a revoked phone has nothing left to revoke"
+    );
+    // A revoked phone is not the phone that was added.
+    let (v, role) = s.finish_phone().expect("finish");
+    assert_eq!((v.step, role), (Step::Ready, Some(Role::Hub)));
+    assert_eq!(w.saved().phone, Some(PhoneOutcome::Skipped));
+}
+
+#[test]
+fn only_a_phone_shown_at_step_5_can_be_revoked_there() {
+    let w = World::new();
+    w.hub.add_device("dev_owner", "Windows");
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    w.hub.add_device("dev_other", "Firefox");
+    s.phone_status().expect("status");
+    for id in ["dev_owner", "dev_other", "dev_unknown", ""] {
+        assert_eq!(s.revoke_phone(id), Err(CommandError::InvalidArgument), "{id:?}");
+    }
+    assert!(
+        !w.hub.calls().iter().any(|c| c.starts_with("revoke_device")),
+        "{:?}",
+        w.hub.calls()
+    );
+}
+
+#[test]
+fn a_revocation_the_hub_refuses_is_reported_and_the_phone_stays() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    w.hub.pair("pt_1", "dev_phone", "iOS Safari");
+    s.phone_status().expect("status");
+    *w.hub.revoke_failure.lock().expect("lock") = Some(HubError::Refused(403));
+    let v = s.revoke_phone("dev_phone").expect("the view");
+    let error = v.error.expect("an error");
+    assert_eq!(error.code, SetupErrorCode::PhoneNotRevoked);
+    assert_eq!(error.detail.as_deref(), Some("the hub refused (HTTP 403)"));
+    assert!(!error.try_again, "the phone's own Revoke button asks again");
+    assert_eq!(
+        v.phone.expect("phone").paired,
+        [phone("dev_phone", "iOS Safari", false)]
+    );
+    // Asked again, it is revoked.
+    let v = s.revoke_phone("dev_phone").expect("revoke");
+    assert_eq!(v.phone.expect("phone").paired, [phone("dev_phone", "iOS Safari", true)]);
+}
+
+#[test]
+fn a_phone_revoked_elsewhere_is_shown_as_revoked() {
+    let w = World::new();
+    let s = to_phone(&w);
+    s.pair_phone().expect("pair");
+    w.hub.pair("pt_1", "dev_phone", "iOS Safari");
+    // "Forget this cloud" on the phone revoked it before the window looked.
+    w.hub.devices.lock().expect("lock").retain(|d| d.id != "dev_phone");
+    let v = s.phone_status().expect("status");
+    assert_eq!(v.phone.expect("phone").paired, [phone("dev_phone", "a device", true)]);
+    assert_eq!(s.revoke_phone("dev_phone"), Err(CommandError::InvalidArgument));
 }
 
 #[test]

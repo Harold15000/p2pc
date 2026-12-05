@@ -111,6 +111,25 @@ struct Live {
     client: DeviceClient,
 }
 
+/// The app's connection as the window's transport uses it (`crate::bridge`, H2 §9.1).
+#[derive(Clone)]
+pub struct LinkDevice {
+    /// The client of the hub that the source names.
+    pub client: DeviceClient,
+    /// The endpoint it dials from: its home relay is the one the window shows.
+    pub endpoint: Endpoint,
+    /// The link's runtime: what the window waits for runs on it, as the link's own requests do.
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for LinkDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkDevice")
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The app's device connection.
 pub struct DeviceLink {
     source: Box<dyn LinkSource>,
@@ -139,6 +158,26 @@ impl DeviceLink {
             options,
             runtime: Some(runtime),
             live: Mutex::new(None),
+        })
+    }
+
+    /// The client of the hub that the source names now, as a request of the app gets it: the live one, or a new
+    /// endpoint and client made within `timeout` (nothing is dialled yet). It blocks while it binds: call it from a
+    /// thread that may block.
+    pub fn device(&self, timeout: Duration) -> Result<LinkDevice, HubError> {
+        let deadline = Instant::now() + timeout;
+        let hub = self.source.hub()?;
+        let (client, endpoint) = self.client(&hub, deadline)?;
+        // `None` only while the link is dropped.
+        let runtime = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+            .ok_or(HubError::Unreachable)?;
+        Ok(LinkDevice {
+            client,
+            endpoint,
+            runtime,
         })
     }
 
@@ -183,9 +222,9 @@ impl DeviceLink {
         let _ = self.wait(Instant::now() + CLOSE_WAIT, async move { endpoint.close().await });
     }
 
-    /// The client for `hub`: the live one, or a new endpoint and a new client when there is none, when the hub's
-    /// address changed, or when the last one was closed.
-    fn client(&self, hub: &HubAddr, deadline: Instant) -> Result<DeviceClient, HubError> {
+    /// The client for `hub` and its endpoint: the live ones, or a new endpoint and a new client when there is none,
+    /// when the hub's address changed, or when the last one was closed.
+    fn client(&self, hub: &HubAddr, deadline: Instant) -> Result<(DeviceClient, Endpoint), HubError> {
         let mut live = self.live();
         if let Some(current) = live.as_ref()
             // A client the hub answered `not_paired` is kept: that answer is final for this hub (§5.5), and the
@@ -193,7 +232,7 @@ impl DeviceLink {
             && current.named == *hub
             && current.client.status() != Status::Closed
         {
-            return Ok(current.client.clone());
+            return Ok((current.client.clone(), current.endpoint.clone()));
         }
         if let Some(old) = live.take() {
             self.end(old);
@@ -203,9 +242,9 @@ impl DeviceLink {
         let made = self
             .wait(deadline, bind(secret, hub.clone(), self.options.clone()))
             .ok_or(HubError::Unreachable)??;
-        let client = made.client.clone();
+        let made_now = (made.client.clone(), made.endpoint.clone());
         *live = Some(made);
-        Ok(client)
+        Ok(made_now)
     }
 }
 
@@ -223,7 +262,7 @@ impl HubTransport for DeviceLink {
     fn send(&self, request: &HubRequest) -> Result<HubResponse, HubError> {
         let deadline = Instant::now() + request.timeout;
         let hub = self.source.hub()?;
-        let client = self.client(&hub, deadline)?;
+        let (client, _) = self.client(&hub, deadline)?;
         self.wait(deadline, exchange(client, request.clone()))
             .unwrap_or(Err(HubError::Unreachable))
     }

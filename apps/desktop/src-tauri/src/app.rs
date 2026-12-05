@@ -12,7 +12,8 @@
 //! - **Window** (§8.9): created in Rust from `tauri.conf.json` (`create: false`) so that the navigation guard
 //!   ([`crate::navigation`]) is installed before it loads anything; `window.open` never opens a window.
 //! - **Autostart** (§8.1): the `Run` entry is reconciled with the setting at every start and on every change.
-//! - **Commands** (§8.9): [`crate::commands::COMMANDS`], each validating its arguments in Rust.
+//! - **Commands** (§8.9): [`crate::commands::COMMANDS`], each validating its arguments in Rust. The `device_*` ones
+//!   are the web app's transport over the app's device connection ([`crate::bridge`], T2-48).
 //! - **First run** (§8.2, T2-43): [`crate::setup`]'s flow over the real WSL host (`%LOCALAPPDATA%\P2PC`), the
 //!   DPAPI device key and the app's device connection to its hub ([`crate::wiring`]). Its commands run on a blocking
 //!   thread; the app starts in `setup` until `setup.json` says first run has finished.
@@ -40,6 +41,8 @@ use p2pc_wsl::Layout;
 use p2pc_wsl::runner::{Pause, ThreadPause};
 
 use crate::autostart::{self, AutostartError};
+use crate::bridge::Bridge;
+use crate::bridge::glue as bridge;
 use crate::capabilities::MAIN_WINDOW;
 use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run_reserved};
 use crate::keep_awake::{KeepAwake, Wish};
@@ -130,6 +133,7 @@ pub fn run() -> ExitCode {
             setup_create_cloud,
             setup_pair_phone,
             setup_phone_status,
+            setup_revoke_phone,
             setup_finish_phone,
             share_change,
             web_access,
@@ -140,7 +144,26 @@ pub fn run() -> ExitCode {
             update_install,
             web_verify,
             set_update_checks,
-            distro_upgrade
+            distro_upgrade,
+            bridge::device_open,
+            bridge::device_close,
+            bridge::device_connect,
+            bridge::device_status_changed,
+            bridge::device_request,
+            bridge::device_body_chunk,
+            bridge::device_body_bytes,
+            bridge::device_port_open,
+            bridge::device_port_read,
+            bridge::device_port_write,
+            bridge::device_port_shutdown,
+            bridge::device_port_close,
+            bridge::device_upload_start,
+            bridge::device_upload_write,
+            bridge::device_upload_answer,
+            bridge::device_upload_abort,
+            bridge::device_join,
+            bridge::device_join_step,
+            bridge::device_join_close
         ])
         .setup(move |app| setup(app, launch));
     let Ok(app) = builder.build(context) else {
@@ -172,9 +195,11 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
         let _ = reconcile_autostart(settings.autostart);
     }
     let layout = Layout::from_env();
-    // The one client of this PC's hub, over the app's own device connection: first run, the controls and the
-    // template delivery share it. Nothing is bound or dialled before the first call.
-    let hub = wiring::hub_client(layout.as_ref());
+    // The app's own device connection, and the one client of this PC's hub over it: first run, the controls and the
+    // template delivery share the client, and the window's transport (`device_*`) the connection. Nothing is bound or
+    // dialled before the first call.
+    let link = wiring::device_link(layout.as_ref());
+    let hub = wiring::hub_client_over(link.clone());
     let first_run = Arc::new(build_setup(layout.clone(), &hub));
     let node = wiring::node(layout.clone(), &hub);
     // `setup` until `setup.json` says first run has finished, then `sharing` with the recorded role. The status poll
@@ -192,6 +217,7 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
         keep_awake: KeepAwake::start_for_this_os(),
     });
     app.manage(Updates::new(app.handle(), hub, first_run));
+    app.manage(Bridge::new(link));
     updates::spawn_background(app.handle().clone(), app_facts, |app| {
         let app = app.clone();
         tauri::async_runtime::block_on(async move {
@@ -607,6 +633,13 @@ async fn setup_pair_phone(app: AppHandle) -> Result<SetupView, CommandError> {
 async fn setup_phone_status(app: AppHandle) -> Result<SetupView, CommandError> {
     let s = first_run(&app);
     blocking(move || s.phone_status()).await
+}
+
+/// Step 5's "Not you? Revoke" (§5.3 step 5), for a phone that step 5 shows.
+#[tauri::command(rename_all = "snake_case")]
+async fn setup_revoke_phone(app: AppHandle, device_id: String) -> Result<SetupView, CommandError> {
+    let s = first_run(&app);
+    blocking(move || s.revoke_phone(&device_id)).await
 }
 
 /// Ends step 5; when first run has finished, the app leaves `setup` for `sharing` (§8.4 "setup done").

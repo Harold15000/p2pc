@@ -310,6 +310,7 @@ fn an_id_that_is_not_one_never_makes_a_path() {
     ] {
         let c = client([Ok(HubResponse::new(204, Vec::new()))]);
         assert_eq!(c.revoke_pairing_ticket(id), Err(HubError::BadAnswer), "{id:?}");
+        assert_eq!(c.revoke_device(id), Err(HubError::BadAnswer), "{id:?}");
         assert_eq!(
             HubClient::delete_node(&c, id, CALL_TIMEOUT),
             Err(HubError::BadAnswer),
@@ -318,6 +319,84 @@ fn an_id_that_is_not_one_never_makes_a_path() {
         assert_eq!(c.cancel_jobs_on(id), Err(HubError::BadAnswer), "{id:?}");
         assert_eq!(sent(&c), [], "{id:?}");
     }
+}
+
+// --- GET /v1/devices/pairing-tickets, DELETE /v1/devices/{id} ---
+
+#[test]
+fn the_tickets_say_which_device_each_one_paired() {
+    let c = client([
+        answer(
+            200,
+            json!({
+                "items": [
+                    {
+                        "id": "ptk_1",
+                        "scopes": ["jobs:read"],
+                        "consumed_at": "2026-11-12T10:01:00Z",
+                        "device_id": "dev_phone",
+                        "revoked_at": null,
+                    },
+                    {"id": "ptk_2", "device_id": null, "revoked_at": "2026-11-12T10:02:00Z"},
+                ],
+                "next_cursor": "c2",
+            }),
+        ),
+        answer(200, json!({"items": [{"id": "ptk_3", "a_field_of_a_newer_hub": 1}]})),
+    ]);
+    assert_eq!(
+        c.pairing_tickets(),
+        Ok(vec![
+            TicketUse {
+                id: "ptk_1".into(),
+                device_id: Some("dev_phone".into()),
+                revoked: false,
+            },
+            TicketUse {
+                id: "ptk_2".into(),
+                device_id: None,
+                revoked: true,
+            },
+            TicketUse {
+                id: "ptk_3".into(),
+                device_id: None,
+                revoked: false,
+            },
+        ])
+    );
+    assert_eq!(
+        sent(&c),
+        [
+            (Method::Get, "/v1/devices/pairing-tickets?limit=100".to_owned(), None),
+            (
+                Method::Get,
+                "/v1/devices/pairing-tickets?limit=100&cursor=c2".to_owned(),
+                None
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_ticket_s_device_that_is_not_text_is_not_an_answer() {
+    let c = client([answer(200, json!({"items": [{"id": "ptk_1", "device_id": 42}]}))]);
+    assert_eq!(c.pairing_tickets(), Err(HubError::BadAnswer));
+}
+
+#[test]
+fn a_device_is_revoked_by_its_id() {
+    let c = client([Ok(HubResponse::new(204, Vec::new()))]);
+    assert_eq!(c.revoke_device("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"), Ok(()));
+    assert_eq!(
+        sent(&c),
+        [(
+            Method::Delete,
+            "/v1/devices/dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            None
+        )]
+    );
+    let c = client([answer(403, json!({"code": "escalation_denied"}))]);
+    assert_eq!(c.revoke_device("dev_1"), Err(HubError::Refused(403)));
 }
 
 // --- GET /v1/devices ---
@@ -641,6 +720,8 @@ fn a_client_without_a_connection_answers_not_available_for_every_call() {
         Err(HubError::NotAvailable)
     );
     assert_eq!(hub.revoke_pairing_ticket("pt_1"), Err(HubError::NotAvailable));
+    assert_eq!(hub.pairing_tickets().map(|_| ()), Err(HubError::NotAvailable));
+    assert_eq!(hub.revoke_device("dev_1"), Err(HubError::NotAvailable));
     assert_eq!(hub.devices().map(|_| ()), Err(HubError::NotAvailable));
     assert_eq!(hub.served_bundle(), Err(HubError::NotAvailable));
     assert_eq!(hub.cancel_jobs_on("node_1"), Err(HubError::NotAvailable));

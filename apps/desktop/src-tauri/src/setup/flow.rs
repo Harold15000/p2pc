@@ -81,15 +81,18 @@ enum Download {
     Failed(SetupError),
 }
 
-/// Step 5's pairing ticket and what came of it. In memory only: the ticket is never written anywhere.
+/// Step 5's pairing tickets and what came of them. In memory only: a ticket is never written anywhere.
 #[derive(Debug, Default)]
 struct Phone {
+    /// The open ticket, whose QR code is shown.
     ticket: Option<PairingTicket>,
     qr: Option<QrView>,
     web_app_url: Option<String>,
-    /// The devices that existed when the ticket was made.
-    known: Vec<String>,
-    paired: Option<String>,
+    /// The ids of this step's tickets whose outcome is not known yet: the open one, and those that "New code" or a
+    /// closed window revoked since, which a phone may have used just before.
+    watched: Vec<String>,
+    /// Every phone that used a ticket of this step, in the order they were found.
+    paired: Vec<PairedPhone>,
 }
 
 #[derive(Debug)]
@@ -161,16 +164,31 @@ pub struct QrView {
     pub rows: Vec<String>,
 }
 
+/// A phone that used a pairing ticket of step 5: "Paired: <platform> — not you? Revoke" (§5.3 step 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairedPhone {
+    /// The device's id on the hub, for "Not you? Revoke" (`setup_revoke_phone`).
+    pub id: String,
+    /// The platform hint it sent, cleaned for the window ([`MAX_PLATFORM_CHARS`], no control characters).
+    pub platform: String,
+    /// It was revoked: with "Not you? Revoke", or elsewhere (the phone's own "Forget this cloud").
+    pub revoked: bool,
+}
+
 /// Step 5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PhoneView {
-    /// The QR code of the pairing ticket's URL. The ticket itself never reaches the window as text.
+    /// The QR code of the open pairing ticket's URL. The ticket itself never reaches the window as text.
     pub qr: Option<QrView>,
     /// The web app's address, shown as text.
     pub web_app_url: Option<String>,
     pub expires_at: Option<String>,
-    /// "Paired: <platform>".
-    pub paired: Option<String>,
+    /// Every phone that used a ticket of this step. The hub's ticket list ties each one to its ticket: a device that
+    /// was paired some other way meanwhile is not among them.
+    pub paired: Vec<PairedPhone>,
+    /// A ticket of this step may still pair a phone, or may have paired one that was not found yet: the window asks
+    /// again (`setup_phone_status`).
+    pub watching: bool,
 }
 
 /// What the window shows during first run (the `setup_status` command and every setup command's answer).
@@ -249,6 +267,14 @@ fn hub_error(e: HubError) -> SetupError {
         HubError::BadAnswer => {
             SetupError::with_detail(SetupErrorCode::HubFailed, "the hub's answer was not understood")
         }
+    }
+}
+
+/// "Not you? Revoke" failed: the phone stays paired. The detail says why, as for the other hub calls.
+fn phone_not_revoked(e: HubError) -> SetupError {
+    SetupError {
+        code: SetupErrorCode::PhoneNotRevoked,
+        detail: hub_error(e).detail,
     }
 }
 
@@ -494,6 +520,7 @@ impl Setup {
             web_app_url: inner.phone.web_app_url.clone(),
             expires_at: inner.phone.ticket.as_ref().map(|t| t.expires_at.clone()),
             paired: inner.phone.paired.clone(),
+            watching: !inner.phone.watched.is_empty(),
         });
         Ok(SetupView {
             step,
@@ -968,10 +995,6 @@ impl Setup {
             s.at(Step::AddPhone)?;
             let closes = s.inner()?.pairing_closes;
             s.revoke_ticket()?;
-            let known = match s.hub.devices() {
-                Ok(devices) => devices.into_iter().map(|d| d.id).collect(),
-                Err(e) => return s.set_error(hub_error(e)),
-            };
             let ticket = match s.hub.create_pairing_ticket(&PairingTicketRequest::PHONE) {
                 Ok(t) => t,
                 Err(e) => return s.set_error(hub_error(e)),
@@ -986,37 +1009,88 @@ impl Setup {
                 let _ = s.hub.revoke_pairing_ticket(&ticket.id);
                 return Ok(());
             }
-            inner.phone = Phone {
-                ticket: Some(ticket),
-                qr,
-                web_app_url,
-                known,
-                paired: None,
-            };
+            inner.phone.watched.push(ticket.id.clone());
+            inner.phone.ticket = Some(ticket);
+            inner.phone.qr = qr;
+            inner.phone.web_app_url = web_app_url;
             Ok(())
         })
     }
 
-    /// Step 5: looks for the phone that paired with the ticket ("Paired: <platform>").
+    /// Step 5: finds the phones that used this step's tickets ("Paired: <platform>", §5.3 step 5). The hub's ticket
+    /// list ties each device to the ticket it used, so a device that was paired some other way meanwhile is never
+    /// taken for the phone, and a phone that used a code just before "New code" replaced it is found too.
     pub fn phone_status(&self) -> Result<SetupView, CommandError> {
         self.act(|s| {
             s.at(Step::AddPhone)?;
-            let (open, known) = {
-                let inner = s.inner()?;
-                (
-                    inner.phone.ticket.is_some() && inner.phone.paired.is_none(),
-                    inner.phone.known.clone(),
-                )
-            };
-            if !open {
+            let watched = s.inner()?.phone.watched.clone();
+            if watched.is_empty() {
                 return Ok(());
             }
-            let devices = match s.hub.devices() {
-                Ok(devices) => devices,
+            let tickets = match s.hub.pairing_tickets() {
+                Ok(tickets) => tickets,
                 Err(e) => return s.set_error(hub_error(e)),
             };
-            if let Some(new) = devices.into_iter().find(|d| !known.contains(&d.id)) {
-                s.inner()?.phone.paired = Some(clean_platform(&new.platform));
+            let mut settled = Vec::new();
+            let mut used = Vec::new();
+            for ticket in tickets.into_iter().filter(|t| watched.contains(&t.id)) {
+                match ticket.device_id {
+                    Some(device) => {
+                        used.push(device);
+                        settled.push(ticket.id);
+                    }
+                    None if ticket.revoked => settled.push(ticket.id),
+                    None => {}
+                }
+            }
+            // Read after the tickets: the hub adds a device and marks its ticket in one transaction, so a device that
+            // used a ticket is listed, unless it was revoked since.
+            let live = if used.is_empty() {
+                Vec::new()
+            } else {
+                match s.hub.devices() {
+                    Ok(devices) => devices,
+                    Err(e) => return s.set_error(hub_error(e)),
+                }
+            };
+            let mut inner = s.inner()?;
+            let phone = &mut inner.phone;
+            for device in used {
+                if phone.paired.iter().any(|p| p.id == device) {
+                    continue;
+                }
+                let listed = live.iter().find(|d| d.id == device);
+                phone.paired.push(PairedPhone {
+                    platform: clean_platform(listed.map_or("", |d| d.platform.as_str())),
+                    revoked: listed.is_none(),
+                    id: device,
+                });
+            }
+            phone.watched.retain(|id| !settled.contains(id));
+            // The open ticket was used (or revoked elsewhere): it pairs nothing more, so its code goes.
+            if phone.ticket.as_ref().is_some_and(|t| settled.contains(&t.id)) {
+                phone.ticket = None;
+                phone.qr = None;
+                phone.web_app_url = None;
+            }
+            Ok(())
+        })
+    }
+
+    /// Step 5's "Not you? Revoke" (§5.3 step 5): the hub revokes `device_id` (§5.5), which must be a phone that used
+    /// one of this step's tickets and is not revoked yet. Any other device is not this step's to revoke.
+    pub fn revoke_phone(&self, device_id: &str) -> Result<SetupView, CommandError> {
+        self.act(|s| {
+            s.at(Step::AddPhone)?;
+            let ours = s.inner()?.phone.paired.iter().any(|p| p.id == device_id && !p.revoked);
+            if !ours {
+                return Err(CommandError::InvalidArgument);
+            }
+            if let Err(e) = s.hub.revoke_device(device_id) {
+                return s.set_error(phone_not_revoked(e));
+            }
+            for p in s.inner()?.phone.paired.iter_mut().filter(|p| p.id == device_id) {
+                p.revoked = true;
             }
             Ok(())
         })
@@ -1028,7 +1102,13 @@ impl Setup {
         let view = self.act(|s| {
             s.at(Step::AddPhone)?;
             s.revoke_ticket()?;
-            let paired = s.inner()?.phone.paired.take();
+            let paired = s
+                .inner()?
+                .phone
+                .paired
+                .iter()
+                .find(|p| !p.revoked)
+                .map(|p| p.platform.clone());
             let outcome = match paired {
                 Some(platform) => PhoneOutcome::Paired { platform },
                 None => PhoneOutcome::Skipped,

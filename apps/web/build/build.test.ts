@@ -3,14 +3,14 @@
 // Builds the web app (without the WebAssembly module) and checks what a static host would serve (H2 §9.5): the CSP
 // <meta> before anything it governs, SRI on every script and stylesheet, one script bundle, /pair served by the same
 // page, the headers file, the web app manifest with its icons, and the service worker (§9.6 item 5). Then builds it
-// again, to check that the same sources give the same bytes (T2-34), and builds the desktop app's pages.
+// again, to check that the same sources give the same bytes (T2-34), and builds the desktop app's window (D3).
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { build } from "vite";
+import { build, resolveConfig } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { CACHE_PREFIX, type ShellConfig } from "../src/sw/worker";
@@ -196,10 +196,77 @@ describe("a reproducible build (T2-34)", () => {
   }, 120_000);
 });
 
-describe("the desktop app's build", () => {
-  it("has no service worker, which is the browser's (§9.6 item 5)", async () => {
-    const desktop = await buildApp("desktop");
-    expect(files(desktop)).toContain("index.html");
-    expect(files(desktop)).not.toContain("sw.js");
+/** The one script of the build in `dir`, as text. */
+function bundleOf(dir: string): string {
+  const scripts = readdirSync(join(dir, "assets")).filter((name) => name.endsWith(".js"));
+  expect(scripts).toHaveLength(1);
+  return read(`assets/${scripts[0] ?? ""}`, dir).toString("utf8");
+}
+
+describe("the desktop app's build (D3): the app's `frontendDist`, under the app's own CSP (H2 §8.9)", () => {
+  let desktop = "";
+
+  beforeAll(async () => {
+    desktop = await buildApp("desktop");
+  }, 120_000);
+
+  it("is written to the folder the desktop app embeds (tauri.conf.json's `build.frontendDist`)", async () => {
+    // Vite's own reading of vite.config.ts in this mode, without the test's outDir: a folder that moved on one side
+    // only would leave the app embedding nothing, or an old build.
+    const config = await resolveConfig(
+      { root: ROOT, configFile: join(ROOT, "vite.config.ts"), mode: "desktop", logLevel: "silent" },
+      "build",
+    );
+    const app = join(ROOT, "..", "desktop", "src-tauri");
+    const tauri = JSON.parse(readFileSync(join(app, "tauri.conf.json"), "utf8")) as { build: { frontendDist: string } };
+    expect(resolve(app, tauri.build.frontendDist)).toBe(resolve(ROOT, config.build.outDir));
+  });
+
+  it("writes the window's page as index.html and the uninstaller's as uninstall.html, without the browser's files", () => {
+    // No service worker (§9.6 item 5), headers file, manifest or icons: no host serves this build to a browser.
+    expect(files(desktop).filter((path) => !path.startsWith("assets/")).sort()).toEqual([
+      "THIRD-PARTY-NOTICES.txt",
+      "index.html",
+      "uninstall.html",
+    ]);
+    expect(read("uninstall.html", desktop).equals(read("index.html", desktop))).toBe(true);
+  });
+
+  it("loads one script and its stylesheet from the app with SRI, and nothing inline or remote; the app sets the CSP", () => {
+    const html = read("index.html", desktop).toString("utf8");
+    expect(html).not.toContain("Content-Security-Policy");
+    const scripts = [...html.matchAll(/<script\b([^>]*)>/g)].map((m) => m[1] ?? "");
+    const styles = [...html.matchAll(/<link\b([^>]*rel="stylesheet"[^>]*)>/g)].map((m) => m[1] ?? "");
+    expect(scripts).toHaveLength(1);
+    expect(styles.length).toBeGreaterThan(0);
+    for (const attrs of [...scripts, ...styles]) {
+      const url = /(?:src|href)="\/([^"]+)"/.exec(attrs)?.[1] ?? "<none>";
+      expect(attrs, url).toContain(`integrity="${integrityOf(read(url, desktop))}"`);
+    }
+    expect(html).not.toMatch(/\sstyle=|\son[a-z]+=/i);
+    expect(html).not.toMatch(/(?:src|href)="(?:[a-z]+:)?\/\//i);
+    expect(html).not.toContain("manifest");
+  });
+
+  it("runs the desktop app's pages over its commands and the Tauri transport, without WebAssembly or a service worker", () => {
+    const code = bundleOf(desktop);
+    expect(code).toContain("uninstall_run");
+    expect(code).toContain("device_open");
+    expect(code).not.toContain("serviceWorker");
+    expect(code).not.toContain(".wasm");
+    expect(files(desktop).some((path) => path.endsWith(".wasm"))).toBe(false);
+  });
+
+  it("leaves the desktop app's pages and its transport out of the browser's build", () => {
+    const code = bundleOf(out);
+    expect(code).not.toContain("uninstall_run");
+    expect(code).not.toContain("device_open");
+  });
+
+  it("gives the same bytes from the same sources", async () => {
+    const again = await buildApp("desktop");
+    const names = files(desktop).sort();
+    expect(files(again).sort()).toEqual(names);
+    for (const name of names) expect(read(name, desktop).equals(read(name, again)), name).toBe(true);
   }, 120_000);
 });

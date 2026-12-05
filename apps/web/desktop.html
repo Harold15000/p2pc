@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- The desktop app's window (H2 D3, §8): `vite build --mode desktop` writes this page as index.html and as -->
+<!-- uninstall.html (the uninstaller's cleanup, §8.7), with SRI on the script and the stylesheet (build/plugin.ts). -->
+<!-- The app sets the CSP of §8.9 (apps/desktop/src-tauri/tauri.conf.json): no <meta> repeats it here. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>P2PC</title>
+    <script type="module" src="/src/desktop/main.tsx"></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript>P2PC needs JavaScript.</noscript>
+  </body>
+</html>

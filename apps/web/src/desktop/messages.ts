@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Every sentence the desktop app's window says that the app does not send itself, in one place (as src/ui/messages.ts
+// for the web app). The app sends the rest: the states' labels, the controls' names, the §8.6 and §8.8 notices of
+// `status`, and first run's errors.
+
+import type { CommandCode } from "./native";
+import type { AttentionCode, ControlId, DistroPlanName, SetupStep } from "./views";
+
+/** What a refused command means to the user (the app's `CommandError` codes). */
+const COMMAND_MESSAGES: Record<CommandCode, string> = {
+  invalid_argument: "That is not a valid choice.",
+  not_allowed: "That is not possible right now.",
+  busy: "Another action is still running.",
+  not_available: "This is not available in this version of the app yet.",
+  failed: "That did not work. Try again.",
+  internal: "Something went wrong. Restart P2PC.",
+};
+
+export function commandMessage(code: CommandCode): string {
+  return COMMAND_MESSAGES[code];
+}
+
+/** What the window asks before a control that loses work or takes the cloud offline (§8.4). */
+export const CONFIRMATIONS: Partial<Record<ControlId, string>> = {
+  stop_sharing: "Stop sharing this PC? Work running here stops and is retried on another PC.",
+  stop_sharing_this_pc: "Stop sharing this PC? Its running jobs are cancelled. Your cloud stays on.",
+  turn_off_cloud: "Turn off your cloud? Your phone and your other PCs lose your cloud until you turn it on again.",
+};
+
+/** The §8.8 errors of `attention`, in the spec's words ("The app shows"). */
+export const ATTENTION: Record<AttentionCode, string> = {
+  distro_unhealthy: "A check of P2PC's Linux environment on this PC failed.",
+  hub_unreachable: "Your hub PC is off or offline.",
+  hub_gone: "Your cloud is gone: remove P2PC from this PC, or join another cloud.",
+  node_removed: "This PC was removed from your cloud.",
+};
+
+export const CLOUD_READY = "Your cloud is ready.";
+
+export const STARTING = "Starting P2PC...";
+
+/** The page was opened by something other than the app: it has no commands to call. */
+export const OUTSIDE_THE_APP = "This page is the P2PC desktop app's window: open the P2PC app.";
+
+// --- First run (§8.2) ---
+
+/** Step 1: what P2PC does and does not do, in five lines. */
+export const WELCOME_LINES: readonly string[] = [
+  "P2PC runs only what you start.",
+  "Nothing of it is visible on your network.",
+  "You can stop sharing or uninstall P2PC at any time.",
+  "There is no account.",
+  "There is no telemetry.",
+];
+
+export const STEP_TITLES: Record<SetupStep, string> = {
+  welcome: "Welcome",
+  checks: "Checking this PC",
+  share: "What this PC shares",
+  create_or_join: "Create or join",
+  add_phone: "Add my phone",
+  ready: "Your cloud is ready",
+};
+
+export const UPDATE_CHECKS_QUESTION = "Check for updates and verify the web app automatically:";
+export const CHANGE_LATER = "You can change this later in Settings.";
+
+/** What the window says while one of first run's actions runs. */
+export const SETUP_ACTIONS = {
+  saving: "Saving…",
+  checking: "Checking this PC…",
+  downloadingAgain: "Downloading P2PC again…",
+  installingWsl: "Installing WSL…",
+  /** Step 3 opens: the node is imported and its disk measured. */
+  preparingFirst: "Preparing P2PC on this PC. This takes about a minute…",
+  preparing: "Preparing P2PC on this PC…",
+  creating: "Creating your cloud…",
+  makingCode: "Making a pairing code…",
+  revoking: "Revoking the phone…",
+  finishing: "Finishing…",
+} as const;
+
+export const CHECKS_PASSED = "This PC is ready for P2PC.";
+
+/** The node image's download (steps 2 and 3), in MB of 2^20 bytes. */
+export function downloadLine(state: string, done: number, total: number | null, error: string | null): string | null {
+  const mb = (bytes: number): number => Math.round(bytes / 1048576);
+  if (state === "running") return `Downloading P2PC: ${mb(done)} MB${total === null ? "" : ` of ${mb(total)} MB`}`;
+  if (state === "done") return "P2PC is downloaded and verified.";
+  if (state === "failed" && error !== null) return `Download: ${error}`;
+  return null;
+}
+
+export const VIRTUALIZATION_GUIDE =
+  "Restart your PC, open its firmware settings (often with F2 or Del at start-up) and turn on Intel VT-x or AMD-V " +
+  "(SVM). Then open P2PC again.";
+
+export const INSTALL_WSL =
+  "P2PC runs its work inside WSL, Windows' own Linux environment, which this PC does not have yet (or has in a version " +
+  "that is too old). Windows asks once for administrator permission to install it; it may then ask you to restart.";
+
+export const RESTART_FOR_WSL = "Restart your PC to finish installing WSL. P2PC opens again after the restart.";
+
+export function templatesNote(templatesGib: number): string {
+  return `Marked: ${templatesGib} GiB for the AI chat and transcription.`;
+}
+
+export function templatesWarning(templatesGib: number): string {
+  return `The AI chat and transcription may not run on this PC (they need ${templatesGib} GiB).`;
+}
+
+export const CREATE_HINT = "Create your cloud on the PC that is on most often.";
+
+export const SCAN_CODE = "Scan this code with your phone's camera.";
+export const QR_LABEL = "QR code to pair your phone";
+export const PAIR_PHONE_HINT = "Use your cloud from your phone: pair it with this PC.";
+
+export function openOnPhone(url: string): string {
+  return `Or open ${url} on your phone.`;
+}
+
+export const WAITING_FOR_PHONE = "Waiting for your phone… The code is valid for 10 minutes.";
+
+/** Step 5's list (§5.3 step 5): "Paired: <platform> — not you? Revoke", for a phone that used this step's code. */
+export function pairedPhone(platform: string): string {
+  return `Paired: ${platform === "" ? "a phone" : platform}`;
+}
+
+export const NOT_YOU = "— not you?";
+export const REVOKE = "Revoke";
+export const REVOKED = "— revoked";
+
+export const READY_NOTE = "Your PCs and your phones show in this window.";
+
+// --- The join flow (§5.4, T2-44) ---
+
+export const JOIN_COMING_SOON = "Joining a cloud from another PC comes in a later version of the app.";
+
+// --- This PC, after first run (§8.4) ---
+
+export const SHARE_APPLYING = "Applying the share…";
+export const SHARE_APPLIED = "Applied. Work that already runs keeps what it has.";
+
+/** §8.8 `join_pending`: the fixed words, with the node phrase to compare on the hub PC. */
+export function joinPending(message: string, nodePhrase: string | null): string {
+  return nodePhrase === null ? message : `${message}. This PC's phrase: ${nodePhrase}`;
+}
+
+// --- Settings ---
+
+export const WEB_ACCESS_ORIGIN_LABEL = "The address your phone opens (pairing QR codes point to it)";
+export const WEB_ACCESS_RELAYS_LABEL = "Relays of your cloud, one per line";
+export const WEB_ACCESS_UNSET = "No web app address is set: your cloud cannot add a phone until one is saved.";
+export const WEB_ACCESS_OFFICIAL = "This is the P2PC web app of this release.";
+/** §9.6 item 2: an origin other than the official one cannot carry the release signature. */
+export const WEB_ACCESS_SELF_BUILT = "Not verified: self-built copy";
+export const WEB_ACCESS_SAVING = "Saving, and restarting your cloud…";
+export const WEB_ACCESS_RESTART =
+  "Saving restarts your cloud. After a change of the address, pair your phones again: their keys belong to the old " +
+  "address.";
+
+export function lastCheck(when: string | null): string {
+  return when === null ? "No check for updates yet." : `Last check: ${when}`;
+}
+
+/** What the distro's update plan means to the user (§14.2); `null` where there is nothing to say. */
+export const DISTRO_PLANS: Partial<Record<DistroPlanName, string>> = {
+  wait_for_hub: "Waiting for your hub PC to update",
+  update_app_first: "The P2PC distro is newer than this app: update the app first.",
+  upgrade_now: "The P2PC distro is being updated.",
+  ask: "The P2PC distro needs an update. It stops what runs on this PC for about a minute.",
+};
+
+// --- The uninstaller's cleanup (§8.7) ---
+
+export const UNINSTALL_WHAT =
+  "This removes P2PC from this PC: its scheduled task, the p2pc-node WSL distro (its container images and model files) " +
+  "and its files in your profile.";
+export const UNINSTALL_HUB_OK = "I understand: delete my cloud";
+export const UNINSTALL_WORKING = "Removing P2PC… This can take a minute.";
+
+export function uninstallStopped(message: string): string {
+  return `P2PC was not removed: ${message}`;
+}
+
+export function uninstallLog(log: string): string {
+  return `What was done is logged in ${log}.`;
+}

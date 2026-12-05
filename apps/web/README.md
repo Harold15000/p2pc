@@ -2,8 +2,9 @@
 
 The P2PC web app (H2 spec §9): a static TypeScript app for the phone and any browser (pairing, device key storage,
 home, jobs, chat, transcribe, uploads, invites). It talks to the hub through `crates/p2pc-device` compiled to
-WebAssembly (`crates/p2pc-device-wasm`). The desktop app (`apps/desktop`) embeds the same UI build; its own pages go
-under `src/desktop/`.
+WebAssembly (`crates/p2pc-device-wasm`). The desktop app (`apps/desktop`) shows the desktop build of the same code
+(H2 D3): `desktop.html`, whose pages under `src/desktop/` call the app's own commands, and whose transport
+(`src/transport/tauri.ts`) reaches the hub over the app's own device connection instead of WebAssembly.
 
 Built with [Preact](https://preactjs.com/), TypeScript and Vite, with a small hash router of its own. Every dependency
 is pinned in `package-lock.json`.
@@ -21,7 +22,7 @@ From `apps/web`, after `npm ci --ignore-scripts`:
 | `npm run licenses` | Every npm package's license against `deny.toml`'s allow list, its registry and its integrity. |
 | `npm audit --audit-level=high --omit=dev` | The advisory check of `package-lock.json`: fails on a high or critical advisory against a run-time package. It asks the npm registry, so it needs the network, and fails when the registry cannot answer. |
 | `npm run build` | The production build into `dist/`. It needs `wasm-pkg/`, which `scripts/build-web.sh` makes. |
-| `npm run build:desktop` | The desktop app's build, with the pages under `src/desktop/`. |
+| `npm run build:desktop` | The desktop app's window into `dist-desktop/`, the app's `frontendDist`. It needs no `wasm-pkg/`. `apps/desktop/check.sh` runs it before cargo, which embeds it in the app. |
 | `npm run deploy-configs -- <dir>` | Writes the host configs of `deploy/web/` (`_headers`, `vercel.json`, `nginx.conf`) into `<dir>`, for the relays of `P2PC_WEB_RELAYS`. |
 
 The whole build, WebAssembly included, is `scripts/build-web.sh` from the repository root. It needs the
@@ -67,27 +68,32 @@ byte for byte; `build/build.test.ts` checks the same of the build without the mo
   version, SPDX license and license files. A package that ships no license file gets the standard texts of its
   licenses from `build/licenses/` (SPDX License List 3.27.0) and its authors; one with no text to give fails the build.
 
+`dist-desktop/` is the desktop app's window (`npm run build:desktop`): `desktop.html` written as `index.html` (the
+window) and `uninstall.html` (the uninstaller's cleanup, §8.7), with SRI on its script and stylesheet, `assets/` and
+`THIRD-PARTY-NOTICES.txt`. It has no CSP `<meta>` (the app sets the CSP of §8.9), no WebAssembly, no service worker
+and none of a host's files. `build/build.test.ts` checks it, and that the browser's build holds none of it.
+
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `src/main.tsx` | The entry: checks the browser, builds the shell's services. |
 | `src/shell/` | The shell: router, page collection, start-up, the address and install-offer handling. |
-| `src/pages/` | The pages of both builds: `*.page.tsx`. |
-| `src/desktop/` | The desktop app's own pages (T2-43, T2-44): `*.page.tsx`, in the desktop build only. |
+| `src/pages/` | The web app's pages: `*.page.tsx`. |
+| `src/desktop/` | The desktop app's window, in the desktop build only: its entry (`main.tsx`), its shell (`DesktopApp.tsx`), its pages (`*.page.tsx`: first run while the app is in `setup`, "This PC", Settings, `/join`), the uninstaller's page, the app's commands (`native.ts`) with what they answer (`views.ts`), and its sentences (`messages.ts`). |
 | `src/pairing/` | Pairing tickets, the QR scanner's camera, platform detection, the pairing flow (§5). |
 | `src/storage/` | The device key in IndexedDB, sealed with a non-extractable AES-GCM key (§9.3). |
 | `src/hub/` | The session with the hub: connection state, version checks (§14.3), forgetting the device. |
-| `src/transport/` | `DeviceTransport`, the only way to the hub, and its WebAssembly implementation. |
+| `src/transport/` | `DeviceTransport`, the only way to the hub: the browser's over WebAssembly (`wasm.ts`) and the desktop app's over its commands (`tauri.ts`), which one suite checks alike (`contract.test.ts`). |
 | `src/ui/` | Shared components and every sentence the app shows (`messages.ts`). |
 | `src/sw/` | The service worker (§9.6 item 5) and its registration. |
-| `src/testing/` | The in-memory hub the tests use. |
+| `src/testing/` | The in-memory hub the tests use, and fakes of the desktop app's commands and device connection. |
 | `build/` | The build steps of §9.5 (CSP, SRI, headers, manifest, icons), the service worker's build, the hosts' configs and the third-party notices, as a Vite plugin. |
 | `scripts/` | The sink lint, the license check and the writer of the hosts' configs. |
 
 ## Adding a page
 
-Add `src/pages/<name>.page.tsx` (or `src/desktop/` for a desktop-only page) exporting `page`:
+Add `src/pages/<name>.page.tsx` exporting `page`:
 
 ```tsx
 import type { PageDef, PageProps } from "../shell/pages";
@@ -104,6 +110,11 @@ The shell finds it; no list is edited. `nav` places it in the navigation bar; `u
 device that is not paired (otherwise the shell sends the user to `/pair`). Requests go through `app.session`
 (`request`, `openPort`), which refuses them while the hub is below `min_hub_version`.
 
+A page of the desktop app's window is `src/desktop/<name>.page.tsx` exporting a `DesktopPageDef`
+(`src/desktop/context.ts`). Its component gets `desktop`: the app's commands (`desktop.native`), the app's state
+(`desktop.status`, asked again every five seconds) and the app's device connection (`desktop.device()`, which holds
+neither the device key nor the hub's address). `duringSetup: true` shows it during first run too.
+
 ## Rules for the code
 
 - Untrusted text (model output, logs, file names, hub and device names) is shown as JSX text or with `textContent`.
@@ -111,4 +122,5 @@ device that is not paired (otherwise the shell sends the user to `/pair`). Reque
   `dangerouslySetInnerHTML` and their relatives; the CSP enforces Trusted Types where the browser supports it.
 - No inline scripts or styles: the CSP allows neither. Styles go in `src/styles.css`.
 - No third-party code at run time, no remote fonts or images, no analytics.
-- Everything the app says is in `src/ui/messages.ts`, so that it can be read and reviewed in one place.
+- Everything the app says is in `src/ui/messages.ts`, so that it can be read and reviewed in one place; the desktop
+  app's window says its own in `src/desktop/messages.ts`.

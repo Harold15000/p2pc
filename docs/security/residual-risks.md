@@ -406,7 +406,7 @@ security test, P3 is an improvement. The review found no P1.
     There is no setting for a self-hosted copy (P2).
   - Smaller ones (P3). The mark is saved with no lock and no "never lower" rule
     (`apps/desktop/src-tauri/src/update/glue.rs:163-171`, `:307-309`). The window shows the verdict's messages and
-    not its offers (`apps/desktop/ui/updates.js:32`).
+    not its offers (`apps/web/src/desktop/settings.page.tsx:298-304`).
 - **What would close it.** A deadline for the whole verification, off the update thread. The desktop crate's tests in
   CI. A `web_app_origin` setting. The residual stays: only a copy that the owner hosts takes the host out (H2 §9.6).
 
@@ -445,20 +445,20 @@ security test, P3 is an improvement. The review found no P1.
   - `p2pc/pair/1` is served only while a ticket is open (`crates/p2pc-server/src/gateway/pair.rs:80-106`), behind
     the limits of H2 §5.3 (`:65-73`, `:113-137`, `:161-163`, `:182-203`, `:222-224`, `:314-322`).
   - The web app takes the ticket out of the address bar (`apps/web/src/shell/address.ts:27-42`).
-  - The desktop app revokes the ticket when its step is left (`apps/desktop/src-tauri/src/setup/flow.rs:996-1015`)
-    and shows the device that paired (`:952-974`, `apps/desktop/ui/setup.js:421-423`).
+  - The desktop app revokes the ticket when its step is left (`apps/desktop/src-tauri/src/setup/flow.rs:1101-1104`,
+    `:1125-1144`). Step 5 lists each phone that used one of its tickets, found by the ticket's `device_id`
+    (`:1020-1078`), as "Paired: <platform> — not you? Revoke" (`apps/web/src/desktop/setup/FirstRun.tsx:557-576`),
+    and "Revoke" revokes that device on the hub (`flow.rs:1080-1097`,
+    `apps/desktop/src-tauri/src/device/api.rs:430-442`).
 - **Not on `main` yet (T2-47).** The app's setup is not connected to a hub: it is given a stand-in
   (`apps/desktop/src-tauri/src/app.rs:214`, `apps/desktop/src-tauri/src/setup/hub.rs:116-149`).
 - **What is left.**
-  - What the spec accepts: a race inside the window. Whoever presents the ticket first is the device.
-  - "The app shows each new device" is thinner than step 5 of H2 §5.3 (P2). The screen has no "not you? Revoke",
-    shows only the first new device and does not tie it to the ticket, and the hub interface the app uses has no call
-    that revokes a device. What it shows is a label and a platform that the pairing phone chose
-    (`crates/p2pc-proto/src/pair.rs:423-424`, `:534-535`).
+  - What the spec accepts: a race inside the window. Whoever presents the ticket first is the device. Step 5 shows
+    it with a platform that the pairing phone chose (`crates/p2pc-proto/src/pair.rs:423-424`, `:534-535`), and the
+    owner can revoke it there.
   - `p2pc devices pair` never says which device paired (`crates/p2pc-cli/src/commands/devices.rs:101-136`) (P3).
-- **What would close it.** Step 5 as the spec words it, tied to the ticket's `device_id`
-  (`crates/p2pc-proto/src/api.rs:3019-3021`), with the revoke action. The race itself would need a confirmation on
-  the hub PC before a device is live, which the spec does not ask for.
+- **What would close it.** The race would need a confirmation on the hub PC before a device is live, which the spec
+  does not ask for.
 
 ## R-15 · A photographed invite QR, or a compromised web origin during a join (H2 §15.2)
 

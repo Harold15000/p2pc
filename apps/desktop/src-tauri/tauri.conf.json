@@ -4,7 +4,7 @@
   "mainBinaryName": "P2PC",
   "identifier": "p2pc.desktop",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../../web/dist-desktop"
   },
   "app": {
     "withGlobalTauri": true,

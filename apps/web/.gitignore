@@ -2,5 +2,7 @@
 # Installed by `npm ci --ignore-scripts`, built by `npm run build` and `scripts/build-web.sh`: never committed.
 /node_modules/
 /dist/
+# The desktop app's window, built by `npm run build:desktop` (apps/desktop/check.sh): the app's `frontendDist`.
+/dist-desktop/
 # The WebAssembly module and its JavaScript glue, written by `scripts/build-web.sh` (wasm-bindgen).
 /wasm-pkg/

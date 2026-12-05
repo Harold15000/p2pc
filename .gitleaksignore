@@ -18,3 +18,5 @@ f2a30a458d77f6a48e545ac57710cb1e60cdc749:sdk/python/tests/test_client.py:generic
 e8bec9a106f4b4ff173ea56ce0574364bd9cb660:sdk/python/tests/test_client.py:generic-api-key:860
 931018369c152ca88aa2f94390ffef1c1c8ec626:sdk/python/tests/test_models.py:generic-api-key:431
 931018369c152ca88aa2f94390ffef1c1c8ec626:sdk/python/tests/test_server_errors.py:generic-api-key:27
+# T2-48: a test's public iroh NodeId (an Ed25519 public key, not a secret), committed before its gitleaks:allow.
+6bd061284b0718f7d8903e93c6e319a5757ed79d:apps/desktop/src-tauri/src/bridge/wire.rs:generic-api-key:592

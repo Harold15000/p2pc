@@ -56,6 +56,9 @@ pub enum SetupErrorCode {
     HubFailed,
     /// Not in §8.8: this build cannot do it yet (no pinned node image, or no device connection to the hub).
     NotAvailable,
+    /// Not in §8.8: step 5's "Not you? Revoke" failed (§5.3 step 5), and the phone stays paired. Stays at 5; the
+    /// phone's own Revoke button asks again.
+    PhoneNotRevoked,
 }
 
 impl SetupErrorCode {
@@ -83,6 +86,7 @@ impl SetupErrorCode {
             }
             SetupErrorCode::HubFailed => "Your cloud could not be created",
             SetupErrorCode::NotAvailable => "This is not available in this version of the app yet",
+            SetupErrorCode::PhoneNotRevoked => "The phone could not be revoked: it is still paired with your cloud",
         }
     }
 
@@ -101,6 +105,7 @@ impl SetupErrorCode {
             | SetupErrorCode::ShareFailed
             | SetupErrorCode::ShareTooLarge => Step::Share,
             SetupErrorCode::JoinRejected | SetupErrorCode::HubFailed => Step::CreateOrJoin,
+            SetupErrorCode::PhoneNotRevoked => Step::AddPhone,
             // Wherever it happened.
             SetupErrorCode::NotAvailable => Step::Welcome,
         }
@@ -110,7 +115,10 @@ impl SetupErrorCode {
     pub fn try_again(self) -> bool {
         !matches!(
             self,
-            SetupErrorCode::VirtualizationOff | SetupErrorCode::NotAvailable | SetupErrorCode::ShareTooLarge
+            SetupErrorCode::VirtualizationOff
+                | SetupErrorCode::NotAvailable
+                | SetupErrorCode::ShareTooLarge
+                | SetupErrorCode::PhoneNotRevoked
         )
     }
 }
@@ -235,7 +243,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [SetupErrorCode; 14] = [
+    const ALL: [SetupErrorCode; 15] = [
         SetupErrorCode::VirtualizationOff,
         SetupErrorCode::WslInstallFailed,
         SetupErrorCode::WslTooOld,
@@ -250,6 +258,7 @@ mod tests {
         SetupErrorCode::ShareTooLarge,
         SetupErrorCode::HubFailed,
         SetupErrorCode::NotAvailable,
+        SetupErrorCode::PhoneNotRevoked,
     ];
 
     #[test]
@@ -286,6 +295,7 @@ mod tests {
             (C::ImportFailed, Step::Share),
             (C::JoinRejected, Step::CreateOrJoin),
             (C::ShareTooLarge, Step::Share),
+            (C::PhoneNotRevoked, Step::AddPhone),
         ] {
             assert_eq!(code.step(), step, "{code:?}");
         }
