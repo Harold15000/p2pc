@@ -606,8 +606,8 @@ security test, P3 is an improvement. The review found no P1.
   - A stable release does not build without Authenticode (`.github/workflows/release.yml:56-66`).
 - **What is left.** What the spec accepts: users may be tricked until signing (open item O-1). A hash on the page
   that a user downloads from says nothing against a fake page. "Official links only" is not code: the README names
-  the releases page (`README.md:106`), and no document warns against other sources (P3). No test reads the release
-  notes for the hash (P3).
+  the releases page (`README.md:106`), and `SECURITY.md` says that it is the only source and asks for reports of
+  copies offered elsewhere. No test reads the release notes for the hash (P3).
 - **What would close it.** Code signing (O-1).
 
 ## R-21 · The npm supply chain (H2 §15.2)
