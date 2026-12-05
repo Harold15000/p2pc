@@ -39,6 +39,7 @@ import {
   joinCloudName,
 } from "../messages";
 import { commandErrorOf } from "../native";
+import { Phrase } from "../Phrase";
 import { Qr } from "../setup/Qr";
 import type { JoinPhase, JoinView } from "../views";
 
@@ -370,18 +371,5 @@ function Ended(props: { words: string | null; alert?: boolean; children: JSX.Ele
       )}
       <p class="row">{props.children}</p>
     </>
-  );
-}
-
-/** A check phrase (§5.4, §5.5): its six words, as the app sends them. */
-function Phrase({ words, label }: { words: string | null; label: string }): JSX.Element | null {
-  if (words === null) return null;
-  return (
-    <ol class="phrase" aria-label={label}>
-      {words.split(" ").map((word, i) => (
-        // A phrase may hold a word twice, and its words never move: a word's place is its key.
-        <li key={i}>{word}</li>
-      ))}
-    </ol>
   );
 }
