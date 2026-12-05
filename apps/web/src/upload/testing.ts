@@ -182,6 +182,11 @@ export class BlobHub extends FakeHub {
   readonly instead = new Map<BlobRoute, () => HttpResponse>();
   /** Set: the answer to a stored upload, instead of the blob's JSON. */
   storedInstead: HttpResponse | null = null;
+  /**
+   * Runs once the hub has handled a request of these routes, before its answer leaves. A test that throws a
+   * `DeviceError` here loses the answer on its way, as a connection that breaks does.
+   */
+  afterServe: ((request: HttpRequest, response: HttpResponse) => void) | null = null;
   /** The templates of the bundle the hub serves. */
   templates: Array<Record<string, unknown>> = [transcribeTemplate()];
   bundleError: string | null = null;
@@ -479,6 +484,7 @@ export class BlobHub extends FakeHub {
     const response = this.#route(device, request);
     if (response === null) return super.serve(device, request);
     this.requests.push({ ...request, device });
+    this.afterServe?.(request, response);
     return response;
   }
 }
@@ -540,4 +546,52 @@ export function someBytes(length: number, seed = 1): Uint8Array {
     bytes[i] = value;
   }
   return bytes;
+}
+
+/** Yields to the event loop until `check` holds; fails after a bounded number of turns, never on a clock. */
+export async function turnsUntil(check: () => boolean, what: string): Promise<void> {
+  for (let turn = 0; turn < 500; turn++) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error(`never happened: ${what}`);
+}
+
+/** The waits of a job watch, in a test's hands: a wait ends when the test says so, or when its signal aborts. */
+export class Ticks {
+  readonly #waits: Array<() => void> = [];
+  /** The length of the wait that was asked for last, in milliseconds. */
+  lastMs: number | null = null;
+
+  readonly wait = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise((resolve) => {
+      this.lastMs = ms;
+      const done = (): void => {
+        const at = this.#waits.indexOf(done);
+        if (at >= 0) this.#waits.splice(at, 1);
+        resolve();
+      };
+      this.#waits.push(done);
+      signal.addEventListener("abort", done, { once: true });
+    });
+
+  /** How many waits are pending. */
+  get waiting(): number {
+    return this.#waits.length;
+  }
+
+  /** Resolves when a wait is pending. */
+  next(): Promise<void> {
+    return turnsUntil(() => this.#waits.length > 0, "a wait");
+  }
+
+  /** Ends the pending wait. */
+  tick(): void {
+    this.#waits[0]?.();
+  }
+
+  /** Lets what is under way come to rest: a fixed number of turns of the event loop, for "nothing more happens". */
+  async settled(): Promise<void> {
+    for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
 }

@@ -66,7 +66,7 @@ export type DigestOutcome = { ok: true; sha256: string } | { ok: false; problem:
 export type UploadOutcome = { ok: true; uploaded: boolean } | { ok: false; problem: UploadProblem };
 
 export interface UploadOptions {
-  /** Called with the bytes handed over so far, from 0 to `total`. */
+  /** Called with the bytes handed over so far, from 0 to `total`; not at all when the hub has the blob. */
   onProgress?(sent: number, total: number): void;
   /** Aborting it gives the upload up. */
   signal?: AbortSignal;
@@ -217,10 +217,7 @@ export async function uploadBlob(
     return fail(unanswered(error));
   }
   if (cancelled()) return fail("cancelled");
-  if (head.status === 200) {
-    options.onProgress?.(total, total);
-    return { ok: true, uploaded: false };
-  }
+  if (head.status === 200) return { ok: true, uploaded: false };
   if (head.status === 403) return fail("not_allowed");
   if (head.status !== 404) return fail("failed");
 

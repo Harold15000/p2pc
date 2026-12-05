@@ -140,7 +140,7 @@ describe("uploadBlob (H2 §7.5, §9.4)", () => {
     expect(outcome).toEqual({ ok: true, uploaded: false });
     expect(sent()).toEqual([`HEAD /v1/blobs/${digest}`]);
     expect(file.sliceReads).toEqual([]);
-    expect(progress).toEqual([[file.size, file.size]]);
+    expect(progress).toEqual([]);
   });
 
   it("uploads an empty file as an empty body", async () => {
