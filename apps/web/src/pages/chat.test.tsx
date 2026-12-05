@@ -371,6 +371,53 @@ describe("chatting (§9.4)", () => {
     await page.shows("Interrupted");
     expect(lastAnswer(page)).toBe("Hel");
   });
+
+  it("stops the answer on Stop, keeping what came as interrupted, and Retry asks again", async () => {
+    const { page, ollama } = await chat(READY);
+    await whenReady(page);
+    ollama.answers.push({ tokens: ["Half", " an", " answer"], held: true }, { tokens: ["Whole answer"] });
+    await send(page, "Tell me");
+    ollama.release();
+    await page.until(() => lastAnswer(page) === "Half", "the first token");
+    page.button("Stop").click();
+    await page.until(() => ollama.connections.size === 0, "the stream to close");
+    await page.shows("Interrupted");
+    // Stopped on request: nothing failed, so no reason is given.
+    expect(page.root.querySelector(".interrupted p")?.textContent).toBe("Interrupted");
+    expect(lastAnswer(page)).toBe("Half");
+    expect(buttonsIn(page.root, "Stop")).toHaveLength(0);
+    const stored = await storedUntil(page, (m) => m.at(-1)?.content === "Half", "the stopped answer");
+    expect(stored.at(-1)).toEqual({ role: "assistant", content: "Half", model: "qwen3:4b-instruct", interrupted: true });
+    page.button("Retry").click();
+    await page.until(() => lastAnswer(page) === "Whole answer", "the answer asked again");
+  });
+
+  it("stops an answer whose stream is still opening: the question is not sent", async () => {
+    const { page, ollama } = await chat(READY);
+    await whenReady(page);
+    await page.until(() => ollama.received.some((r) => r.path === "/api/tags"), "the models");
+    // The hub holds the next port until the test lets it open, as it does while the service gets ready.
+    const ports = page.hub.ports;
+    if (ports === null) throw new Error("no port opener");
+    let letOpen = (): void => {};
+    const opening = new Promise<void>((resolve) => {
+      letOpen = resolve;
+    });
+    let asked = false;
+    page.hub.ports = async (jobId, port, waitReady) => {
+      asked = true;
+      await opening;
+      return ports(jobId, port, waitReady);
+    };
+    await send(page, "Hi");
+    await page.until(() => asked, "the answer's stream to be opening");
+    page.button("Stop").click();
+    letOpen();
+    await page.shows("Interrupted");
+    await page.until(() => ollama.connections.size === 0, "the late stream to close");
+    expect(ollama.chats).toHaveLength(0);
+    expect(page.root.querySelector(".interrupted p")?.textContent).toBe("Interrupted");
+  });
 });
 
 describe("the history (§9.4)", () => {

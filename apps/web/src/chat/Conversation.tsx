@@ -4,7 +4,7 @@
 // changes: a question at once, the answer while it streams (every 2 s on the shell's clock) and when it ends. Each
 // answer streams in its own port connection; it shows as it arrives, through the Markdown renderer (§9.5). An answer
 // that stops early keeps what came, marked "interrupted", and the last one offers "Retry", which asks again and
-// replaces it. Leaving the page closes the stream and keeps the answer so far as interrupted.
+// replaces it. Leaving the page, or "Stop", closes the stream and keeps the answer so far as interrupted.
 
 import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -46,6 +46,8 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
   const current = useRef<ChatMessage[]>([]);
   /** The answer's stream while one is open. */
   const stream = useRef<PortStream | null>(null);
+  /** Stop was asked for the answer that streams now. */
+  const stopped = useRef(false);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -101,6 +103,7 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
     };
     show(asked);
     save();
+    stopped.current = false;
     setStreaming(true);
     setFailure(null);
     setThinking(false);
@@ -109,7 +112,8 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
     const due: { cancel: (() => void) | null } = { cancel: null };
     const open = async (): Promise<PortStream> => {
       const opened = await session.openPort(job.id, OLLAMA_PORT, true);
-      if (!mounted.current) {
+      // Left or stopped while the port opened: the question is not sent.
+      if (!mounted.current || stopped.current) {
         opened.close();
         throw new SessionBlocked("offline");
       }
@@ -134,7 +138,9 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
       show({ role: "assistant", content: visibleAnswer(raw, true).text, model });
     } catch (error) {
       show({ ...asked, content: visibleAnswer(raw, true).text });
-      if (mounted.current) setFailure(error instanceof ChatError ? error : new ChatError("interrupted"));
+      // Stopped on request, the answer is cut short but nothing failed: no reason is given.
+      const why = stopped.current ? null : error instanceof ChatError ? error : new ChatError("interrupted");
+      if (mounted.current) setFailure(why);
     } finally {
       due.cancel?.();
       stream.current = null;
@@ -151,6 +157,12 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
     if (question === "" || streaming) return;
     setDraft("");
     void ask([...current.current, { role: "user", content: question }]);
+  };
+
+  /** Stops the answer that streams: what came stays, as interrupted. */
+  const stop = (): void => {
+    stopped.current = true;
+    stream.current?.close();
   };
 
   const retry = (): void => {
@@ -216,9 +228,16 @@ export function Conversation({ app, job, model }: Props): JSX.Element {
             disabled={streaming}
             onInput={(event) => setDraft(event.currentTarget.value)}
           />
-          <button type="button" class="primary" disabled={streaming || draft.trim() === ""} onClick={send}>
-            Send
-          </button>
+          <div class="row">
+            <button type="button" class="primary" disabled={streaming || draft.trim() === ""} onClick={send}>
+              Send
+            </button>
+            {streaming && (
+              <button type="button" class="secondary" onClick={stop}>
+                Stop
+              </button>
+            )}
+          </div>
         </div>
       )}
       {messages.length > 0 &&
