@@ -7,8 +7,9 @@
 //! check fails the release build when a built `.exe` imports it anyway.
 //!
 //! It reads the import tables of each PE file named on the command line (the regular imports and the delay-loaded
-//! ones), prints the DLLs, and exits with 1 when one of them belongs to the Visual C++ runtime, and with 2 when a file
-//! cannot be read as a PE image: a file it cannot read is not a file it passed.
+//! ones), prints the DLLs, and exits with 1 when one of them belongs to the Visual C++ redistributable (the runtime,
+//! the C++ library, MFC, OpenMP, …), and with 2 when a file cannot be read as a PE image: a file it cannot read is
+//! not a file it passed.
 //!
 //! It uses the standard library only. The release workflow therefore builds it with plain `rustc` in a moment, and
 //! it runs on the Linux build host against a cross-built `.exe` as well:
@@ -238,16 +239,34 @@ fn imported_dlls(image: &[u8]) -> Result<Vec<String>, PeError> {
     Ok(dlls)
 }
 
-/// Whether a DLL belongs to the Visual C++ runtime, which a clean Windows 11 lacks: `VCRUNTIME140.dll` and its
-/// siblings (`VCRUNTIME140_1.dll`, the debug ones) and the C++ library that ships with them (`MSVCP140.dll`, …). DLL
-/// names are not case-sensitive.
+/// The DLLs of the Visual C++ redistributable, which a clean Windows 11 lacks, by the start of their names (with
+/// their debug builds): the runtime (`VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`), the C++ library (`MSVCP140.dll`, …),
+/// the concurrency runtime, the C++/CX library, OpenMP, C++ AMP, and MFC (with its managed and language DLLs). Also
+/// `ucrtbased.dll`, the debug build of the universal C runtime, which only Visual Studio installs.
+///
+/// A prefix can also match a DLL of Windows itself (`msvcp_win.dll`). Such a false alarm fails the release loudly;
+/// it never lets through a program that does not start.
+const VC_REDISTRIBUTABLE: [&str; 9] = [
+    "vcruntime",
+    "msvcp",
+    "concrt140",
+    "vccorlib140",
+    "vcomp140",
+    "vcamp140",
+    "mfc140",
+    "mfcm140",
+    "ucrtbased",
+];
+
+/// Whether a DLL belongs to the Visual C++ redistributable ([`VC_REDISTRIBUTABLE`]). DLL names are not
+/// case-sensitive.
 fn is_vc_runtime(dll: &str) -> bool {
     let name = dll.to_ascii_lowercase();
-    name.starts_with("vcruntime") || name.starts_with("msvcp")
+    VC_REDISTRIBUTABLE.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Checks each file, writes what it imports to `out` and each problem to `err`, and returns the exit code: 0 when
-/// no file needs the Visual C++ runtime, 1 when one does, 2 when one could not be read (or none was named).
+/// no file needs the Visual C++ redistributable, 1 when one does, 2 when one could not be read (or none was named).
 fn run(paths: &[PathBuf], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     if paths.is_empty() {
         let _ = writeln!(err, "usage: exe-imports <file.exe>...");
@@ -266,8 +285,8 @@ fn run(paths: &[PathBuf], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
                 for dll in dlls.iter().filter(|dll| is_vc_runtime(dll)) {
                     let _ = writeln!(
                         err,
-                        "error: {shown} imports {dll}: a clean Windows 11 has no Visual C++ runtime, so it must be \
-                         linked statically (H2 §14.4)"
+                        "error: {shown} imports {dll}: a clean Windows 11 has no Visual C++ redistributable, so it \
+                         must be linked statically (H2 §14.4)"
                     );
                     code = code.max(1);
                 }
@@ -450,6 +469,37 @@ mod tests {
             "WS2_32.dll",
             "",
         ] {
+            assert!(!is_vc_runtime(dll), "{dll}");
+        }
+    }
+
+    #[test]
+    fn every_dll_of_the_visual_c_redistributable_is_recognised() {
+        for dll in [
+            // The concurrency runtime, the C++/CX library, OpenMP and C++ AMP, with their debug builds.
+            "concrt140.dll",
+            "CONCRT140D.DLL",
+            "vccorlib140.dll",
+            "vccorlib140d.dll",
+            "VCOMP140.DLL",
+            "vcomp140d.dll",
+            "vcamp140.dll",
+            "vcamp140d.dll",
+            // MFC: ANSI and Unicode, debug, managed, and the language DLLs.
+            "mfc140.dll",
+            "MFC140U.dll",
+            "mfc140ud.dll",
+            "mfcm140.dll",
+            "mfcm140u.dll",
+            "mfc140chs.dll",
+            "MFC140DEU.DLL",
+            // The debug build of the universal C runtime, which only Visual Studio installs.
+            "ucrtbased.dll",
+        ] {
+            assert!(is_vc_runtime(dll), "{dll}");
+        }
+        // Names that only look alike, of DLLs that Windows itself ships: the release universal C runtime, and MFC 4.2.
+        for dll in ["ucrtbase.dll", "mfc42.dll", "mfc42u.dll"] {
             assert!(!is_vc_runtime(dll), "{dll}");
         }
     }

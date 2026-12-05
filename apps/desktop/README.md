@@ -48,8 +48,8 @@ Without the webview toolkit, the `app` glue can still be type-checked and linted
 A clean Windows 11 has no Visual C++ runtime, so no built `.exe` may import `VCRUNTIME140.dll` (§14.4). Tauri's
 build script links that runtime statically by default (`build > windows > staticVCRuntime`), and the release
 workflow's app job runs `src-tauri/examples/exe-imports.rs` on the app and the installer: it fails when one of them
-imports a DLL of that runtime. The check reads PE files on any OS, so a cross-built app can be checked on the build
-host:
+imports a DLL of the Visual C++ redistributable (the runtime, the C++ library, MFC, OpenMP, …). The check reads PE
+files on any OS, so a cross-built app can be checked on the build host:
 
 ```sh
 cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml --example exe-imports -- <path to an .exe>…
