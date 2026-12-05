@@ -5,8 +5,7 @@
 //! that accepts TCP connections and never answers, so nothing leaves the machine.
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::sync::mpsc as std_mpsc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use iroh::endpoint::ConnectionError;
 use iroh::{EndpointAddr, RelayMode};
@@ -20,9 +19,7 @@ use time::OffsetDateTime;
 use url::Url;
 
 use super::*;
-
-/// The longest one step may take: on loopback a dial and an exchange take milliseconds.
-const STEP: Duration = Duration::from_secs(20);
+use crate::invite::testing::{BlackHole, STEP, runtime};
 
 /// The hub the phone's join request went to.
 const HUB: u8 = 0x11;
@@ -41,14 +38,6 @@ fn token_for(hub: EndpointKey) -> JoinToken {
 
 fn refused(code: InviteErrorCode) -> Option<InviteResponse> {
     Some(InviteResponse::InviteError { code })
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// An endpoint on loopback with relays disabled.
@@ -374,33 +363,6 @@ fn dropping_the_listener_closes_its_endpoint() {
     });
     assert_eq!(closed, Some(Closed::Cancelled));
     assert!(endpoint.is_closed());
-}
-
-/// A "relay" on loopback: it accepts TCP connections and never answers. The listener's endpoint dials it, which shows
-/// that the endpoint is up, and nothing leaves the machine.
-struct BlackHole {
-    url: RelayUrl,
-    accepted: std_mpsc::Receiver<()>,
-}
-
-impl BlackHole {
-    fn start() -> Self {
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let url = format!("http://{}/", socket.local_addr().unwrap()).parse().unwrap();
-        let (accepted_tx, accepted) = std_mpsc::channel();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = socket.accept() {
-                let _ = accepted_tx.send(());
-                // Held, unanswered, until the endpoint lets go of it.
-                let _ = std::io::copy(&mut stream, &mut std::io::sink());
-            }
-        });
-        Self { url, accepted }
-    }
-
-    fn dialled(&self) {
-        self.accepted.recv_timeout(STEP).expect("the endpoint dials its relay");
-    }
 }
 
 /// The hard rule of §5.4: the invite listener never has an IP transport. Bound relay-only, its endpoint has no IP
