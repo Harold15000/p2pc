@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The security headers of H2 §9.5, made from the build's relay list. The static host sends them (the `_headers` file
-// this build writes, in Cloudflare Pages' format; T2-34's configs for the other hosts take them from the same place),
-// and `index.html` repeats the CSP in a <meta> tag for a host that drops headers. One function makes both, so the two
-// cannot drift; a test parses them back.
+// The security headers of H2 §9.5, made from the build's relay list. The static host sends them (hosts.ts writes each
+// host's config from them: the `_headers` file the build writes, and deploy/web/), and `index.html` repeats the CSP in
+// a <meta> tag for a host that drops headers. One function makes all of them, so they cannot drift; tests parse them
+// back.
 
 /** The beta's relays (§10.2, §10.3): n0's public relays. The official build adds ours once it runs (O-3). */
 export const DEFAULT_WEB_RELAYS: readonly string[] = ["https://*.relay.n0.iroh.link"];
@@ -92,26 +92,3 @@ export function securityHeaders(relays: readonly string[]): Array<[string, strin
   ];
 }
 
-/** The headers as a `_headers` file (Cloudflare Pages), for every path. */
-export function headersFile(relays: readonly string[]): string {
-  const lines = securityHeaders(relays).map(([name, value]) => `  ${name}: ${value}`);
-  return `/*\n${lines.join("\n")}\n`;
-}
-
-/** Reads a `_headers` file: path patterns, each followed by its indented `Name: value` lines. */
-export function parseHeadersFile(text: string): Record<string, Record<string, string>> {
-  const rules: Record<string, Record<string, string>> = {};
-  let current: Record<string, string> | null = null;
-  for (const line of text.split("\n")) {
-    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
-    if (!/^\s/.test(line)) {
-      current = {};
-      rules[line.trim()] = current;
-      continue;
-    }
-    const colon = line.indexOf(":");
-    if (current === null || colon < 0) throw new Error(`malformed _headers line: ${line}`);
-    current[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
-  }
-  return rules;
-}

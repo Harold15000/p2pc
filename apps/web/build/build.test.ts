@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { contentSecurityPolicy, parseHeadersFile, securityHeaders } from "./csp";
+import { contentSecurityPolicy, securityHeaders } from "./csp";
+import { ASSET_CACHE_CONTROL, cloudflareHeaders, parseCloudflareHeaders } from "./hosts";
 import { integrityOf } from "./html";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -89,8 +90,12 @@ describe("the built web app (H2 §9.5)", () => {
     expect(text("pair/index.html")).toBe(text("index.html"));
   });
 
-  it("writes the headers of §9.5 for the static host", () => {
-    expect(parseHeadersFile(text("_headers"))).toEqual({ "/*": Object.fromEntries(securityHeaders(RELAYS)) });
+  it("writes the headers of §9.5 for the static host, as deploy/web/_headers has them for its relays", () => {
+    expect(parseCloudflareHeaders(text("_headers"))).toEqual({
+      "/*": Object.fromEntries(securityHeaders(RELAYS)),
+      "/assets/*": { "Cache-Control": ASSET_CACHE_CONTROL },
+    });
+    expect(text("_headers")).toBe(cloudflareHeaders(RELAYS));
   });
 
   it("ships the web app manifest, with the icons it names at their sizes", () => {

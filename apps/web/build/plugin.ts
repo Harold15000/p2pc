@@ -5,12 +5,13 @@
 // - Subresource Integrity on every script and stylesheet index.html loads, which requires the whole app to be one
 //   script (a chunk loaded with `import()` would escape it), and on the WebAssembly file (`virtual:p2pc-wasm`);
 // - `pair/index.html`, the same page, for the pairing link `https://<origin>/pair#…` (§5.2);
-// - `_headers` with the headers of §9.5, the web app manifest and its icons;
+// - `_headers` with the headers of §9.5 (Cloudflare Pages' file, as deploy/web/ has it: hosts.ts), the web app
+//   manifest and its icons;
 // - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts).
 
 import type { Plugin } from "vite";
 
-import { headersFile } from "./csp.ts";
+import { HostConfigError, cloudflareHeaders } from "./hosts.ts";
 import { HtmlError, addIntegrity, withCspMeta } from "./html.ts";
 import { iconPng } from "./icons.ts";
 import { APPLE_TOUCH_ICON, ICONS, webManifest } from "./manifest.ts";
@@ -107,7 +108,14 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
           for (const fileName of ["index.html", "pair/index.html"]) {
             this.emitFile({ type: "asset", fileName, source: html });
           }
-          this.emitFile({ type: "asset", fileName: "_headers", source: headersFile(options.relays) });
+          let headers: string;
+          try {
+            headers = cloudflareHeaders(options.relays);
+          } catch (error) {
+            if (error instanceof HostConfigError) this.error(error.message);
+            throw error;
+          }
+          this.emitFile({ type: "asset", fileName: "_headers", source: headers });
           for (const [fileName, source] of staticFiles()) this.emitFile({ type: "asset", fileName, source });
           let notices: string;
           try {

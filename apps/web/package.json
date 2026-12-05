@@ -18,7 +18,8 @@
     "lint": "node scripts/lint-sinks.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "licenses": "node scripts/check-licenses.mjs"
+    "licenses": "node scripts/check-licenses.mjs",
+    "deploy-configs": "node --experimental-strip-types scripts/deploy-configs.ts"
   },
   "dependencies": {
     "jsqr": "1.4.0",
