@@ -430,7 +430,7 @@ mod tests {
 
     use super::*;
     use crate::core::{ControlError, JoinPending};
-    use crate::node::agent::Connection;
+    use crate::node::agent::{Connection, RunningLeases};
     use crate::state::{AttentionCode, Control, Event, Machine, Role, State};
     use crate::tray::JOIN_PENDING_NOTICE;
 
@@ -446,7 +446,7 @@ mod tests {
             pending_approval: false,
             owner_paused: Some(false),
             server_version: None,
-            running_leases: None,
+            running_leases: RunningLeases::NotSaid,
         }
     }
 

@@ -55,6 +55,17 @@ impl Connection {
     }
 }
 
+/// What the agent says about the leases that run on this node now (`running_leases`, §14.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningLeases {
+    /// The agent does not print the key: an agent from before it.
+    NotSaid,
+    /// This many leases run now, whatever their phase. 0 when no agent runs.
+    Count(u64),
+    /// The agent runs but could not read its leases (`null`), or printed something this app cannot read.
+    Unknown,
+}
+
 /// The node's status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatus {
@@ -74,8 +85,8 @@ pub struct AgentStatus {
     pub owner_paused: Option<bool>,
     /// The hub's version, from its last `Welcome`.
     pub server_version: Option<Version>,
-    /// How many leases run on this node, when the agent says (a newer agent).
-    pub running_leases: Option<u64>,
+    /// How many leases run on this node, when the agent says.
+    pub running_leases: RunningLeases,
 }
 
 impl AgentStatus {
@@ -96,19 +107,20 @@ impl AgentStatus {
             owner_paused: flag("owner_paused"),
             server_version: text("server_version").and_then(|v| Version::parse(v).ok()),
             running_leases: match object.get("running_leases") {
-                Some(Value::Number(count)) => count.as_u64(),
-                Some(Value::Array(leases)) => u64::try_from(leases.len()).ok(),
-                _ => None,
+                None => RunningLeases::NotSaid,
+                Some(leases) => leases.as_u64().map_or(RunningLeases::Unknown, RunningLeases::Count),
             },
         })
     }
 
-    /// Whether work runs on this node now: the running leases when the agent reports them, and otherwise whether
-    /// the agent runs at all.
+    /// Whether work runs on this node now: the running leases when the agent counts them, and whether the agent
+    /// runs at all when it is an agent from before the key. Leases the agent could not count are taken as running,
+    /// so that the user is asked rather than interrupted.
     pub fn work_running(&self) -> bool {
         match self.running_leases {
-            Some(leases) => leases > 0,
-            None => self.agent_running,
+            RunningLeases::Count(leases) => leases > 0,
+            RunningLeases::Unknown => true,
+            RunningLeases::NotSaid => self.agent_running,
         }
     }
 }
@@ -177,7 +189,7 @@ mod tests {
     use super::*;
     use crate::testkit::{FakePause, FakeRunner, output, runs};
 
-    /// The status as the agent prints it: every key, always.
+    /// The status as an agent from before `running_leases` prints it: every key, always.
     fn full() -> Value {
         json!({
             "agent_version": "0.2.0",
@@ -220,7 +232,7 @@ mod tests {
                 pending_approval: false,
                 owner_paused: Some(false),
                 server_version: Some(Version::new(0, 2, 1)),
-                running_leases: None,
+                running_leases: RunningLeases::NotSaid,
             })
         );
         assert!(with("pending_approval", json!(true)).pending_approval);
@@ -246,7 +258,7 @@ mod tests {
                     // Unknown: the app's state does not follow a pause nobody reported.
                     owner_paused: None,
                     server_version: None,
-                    running_leases: None,
+                    running_leases: RunningLeases::NotSaid,
                 }),
                 "{body}"
             );
@@ -324,29 +336,27 @@ mod tests {
     }
 
     #[test]
-    fn running_leases_are_read_as_a_count_or_a_list_when_the_agent_reports_them() {
-        assert_eq!(with("running_leases", json!(0)).running_leases, Some(0));
-        assert_eq!(with("running_leases", json!(2)).running_leases, Some(2));
-        assert_eq!(with("running_leases", json!([])).running_leases, Some(0));
-        assert_eq!(
-            with(
-                "running_leases",
-                json!([{"lease_id": "lse_1"}, {"lease_id": "lse_2"}, {}])
-            )
-            .running_leases,
-            Some(3)
-        );
-        // Anything else says nothing: today's rule applies.
+    fn running_leases_are_a_count_and_anything_else_the_agent_prints_is_unknown() {
+        assert_eq!(with("running_leases", json!(0)).running_leases, RunningLeases::Count(0));
+        assert_eq!(with("running_leases", json!(2)).running_leases, RunningLeases::Count(2));
+        // `null`: the agent runs but could not read its leases. So is anything this app cannot read as a count.
         for other in [
             json!(null),
             json!(-1),
             json!(1.5),
             json!("2"),
+            json!([{"lease_id": "lse_1"}]),
             json!({"count": 2}),
             json!(true),
         ] {
-            assert_eq!(with("running_leases", other.clone()).running_leases, None, "{other}");
+            assert_eq!(
+                with("running_leases", other.clone()).running_leases,
+                RunningLeases::Unknown,
+                "{other}"
+            );
         }
+        // An agent from before the key does not print it.
+        assert_eq!(parse(&full()).expect("a status").running_leases, RunningLeases::NotSaid);
     }
 
     #[test]
@@ -368,19 +378,24 @@ mod tests {
 
     #[test]
     fn work_runs_by_the_leases_when_reported_and_by_the_agent_otherwise() {
-        let leases = |n: Value, running: bool| {
+        let leases = |n: Option<Value>, running: bool| {
             let mut status = full();
-            status["running_leases"] = n;
+            if let Some(n) = n {
+                status["running_leases"] = n;
+            }
             status["agent_running"] = json!(running);
             parse(&status).expect("a status").work_running()
         };
-        // A newer agent says how many leases run: an idle node can be upgraded without asking.
-        assert!(!leases(json!(0), true));
-        assert!(leases(json!(1), true));
-        assert!(leases(json!([{}]), false));
-        // An agent that does not say: today's rule, whether the agent runs.
-        assert!(leases(Value::Null, true));
-        assert!(!leases(Value::Null, false));
+        // The agent says how many leases run: an idle node can be upgraded without asking.
+        assert!(!leases(Some(json!(0)), true));
+        assert!(leases(Some(json!(1)), true));
+        // Unknown counts as something running, whatever else the status says: the user is asked.
+        assert!(leases(Some(Value::Null), true));
+        assert!(leases(Some(Value::Null), false));
+        assert!(leases(Some(json!("many")), false));
+        // An agent from before the key: today's rule, whether the agent runs.
+        assert!(leases(None, true));
+        assert!(!leases(None, false));
     }
 
     #[test]
