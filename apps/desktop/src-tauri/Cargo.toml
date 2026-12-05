@@ -21,6 +21,13 @@ name = "p2pc-desktop"
 path = "src/main.rs"
 required-features = ["app"]
 
+# The release pipeline's check that a built `.exe` needs no Visual C++ runtime (H2 §14.4): not part of the app. Its
+# unit tests run with the crate's. It uses the standard library only, so the release workflow builds it with `rustc`.
+[[example]]
+name = "exe-imports"
+path = "examples/exe-imports.rs"
+test = true
+
 [features]
 default = []
 # The Tauri glue: builder, tray, window, commands. Off by default, so that everything else builds and is tested on a
@@ -35,11 +42,29 @@ app = [
 
 # The same versions as the root workspace (and its lock file) where the crate is shared.
 [dependencies]
+# Request bodies of the device connection (`DeviceClient::request` takes an `http_body::Body`). Already in the tree
+# through Tauri and `p2pc-wsl`.
+bytes = "1.12.1"
 # The device key: 32 bytes from the OS generator (already in the tree through `rand`).
 getrandom = "0.4.3"
+http-body-util = "0.1.5"
+# The request type of `DeviceClient::request` (`hyper::Request`, a re-export of `http`). No feature: the HTTP/1.1
+# client that runs over each stream is `p2pc-device`'s.
+hyper = { version = "1.12.0", default-features = false }
+# The app's device endpoint (H2 §8.9): it only dials, serves no ALPN and maps no port. The root workspace's version
+# and features (`ring`; never `portmapper`, H1 §10).
+iroh = { version = "~1.4.1", default-features = false, features = ["tls-ring"] }
 # The device key's public half, the app's device NodeId (`p2pc-server init --owner-device`, H2 §5.3, §8.2 step 4). The
 # root workspace's version and features (key types only, no networking).
 iroh-base = { version = "~1.4.1", default-features = false, features = ["key"] }
+# The app's own device connection to its hub (H2 §6.3, §8.4): `p2pc/device/1`, one HTTP/1.1 exchange per stream,
+# authenticated by the device key. First run, the uninstaller, the template bundles and the hub PC's controls use it.
+p2pc-device = { version = "0.1.0", path = "../../../crates/p2pc-device" }
+# Binds the device endpoint under the §10 address rules (no port mapping, default-route addresses only, no address
+# lookup) and checks the hub's relay list before "Create my cloud" writes it (H2 §10.3).
+p2pc-net = { version = "0.1.0", path = "../../../crates/p2pc-net" }
+# The wire types of the hub's REST API and the hub's address (`p2pc_srv_…`): no second copy of them here.
+p2pc-proto = { version = "0.1.0", path = "../../../crates/p2pc-proto" }
 # The WSL side of first run (H2 §8.3, T2-40): checks, image download, import, the scheduled task, `wsl.exe` runs.
 p2pc-wsl = { version = "0.1.0", path = "../../../crates/p2pc-wsl" }
 # The pairing QR code of first-run step 5 (H2 §8.2), as a module matrix the window draws: the ticket never reaches the
@@ -48,6 +73,9 @@ qrcode = { version = "0.14.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+# The runtime the device connection runs on (iroh and `p2pc-device` are async; the app's seams are blocking): two
+# worker threads and their timers. Already in the tree through Tauri; the root workspace's version.
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
 # The hub's `server.toml`: "Create my cloud" sets `[blobs] blobs_quota_mb` (H2 §7.5, §8.2) in the file `p2pc-server init`
 # wrote. Already in the tree through Tauri; the root workspace's version.
 toml = { version = "1.2.0", default-features = false, features = ["std", "serde", "parse", "display"] }
@@ -89,10 +117,16 @@ windows-registry = "0.6.1"
 tauri-build = { version = "2.7.4", optional = true }
 
 [dev-dependencies]
+# The in-process fake hub of the device connection's tests serves HTTP/1.1 on its `p2pc/device/1` streams, on
+# loopback with relays disabled (as `p2pc-device`'s own tests do).
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 # Signs test fixtures with throwaway keys made at test time (the root workspace's version, as in
 # `scripts/templates-bundle`).
 minisign = "0.10.0"
 tempfile = "3.27.0"
+# `io-util`: the fake hub joins a stream's two halves into one connection.
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "rt-multi-thread", "sync", "time"] }
 
 [lints.rust]
 # The workspace forbids `unsafe`; this crate denies it and allows it only in `keystore::dpapi` (Windows FFI to

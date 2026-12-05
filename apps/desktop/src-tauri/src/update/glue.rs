@@ -7,16 +7,17 @@
 //! - **App update** (§14.1): Tauri's updater plugin with the compiled-in key and endpoint (`requireSignedVersion` in
 //!   `tauri.conf.json`), then [`super::artifact::check_artifact`] on the downloaded bytes; the update is kept on disk
 //!   ([`super::pending`]) and installed when the user agrees or at the next start, never in first run.
-//! - **Template bundle** (§14.1, hub PC): [`super::templates::check_templates`]. Until the device connection lands
-//!   (T2-30) the app cannot ask the hub which bundle it serves (`GET /v1/templates`), so it delivers none
-//!   ([`HubTemplates::Unknown`]).
-//! - **Web app** (§9.6): [`super::web::verify_web_app`] at the official origin, its mark kept in `update-state.json`.
+//! - **Template bundle** (§14.1, hub PC): [`super::templates::check_templates`], with the bundle the hub serves now
+//!   (`GET /v1/templates`, over the app's device connection). A hub that cannot be asked gets none
+//!   ([`super::templates::HubTemplates::Unknown`]).
+//! - **Web app** (§9.6): [`super::web::verify_web_app`] at the origin this app wrote into its hub (the official one
+//!   unless Settings changed it), its mark kept in `update-state.json`.
 //! - **Distro** (§14.2): [`super::distro::plan`], then `p2pc-wsl`'s upgrade with the pinned image, now or deferred.
 //! - **Background** (hard rule 6): one thread wakes every hour; it checks only when [`policy::auto_check_due`] says so.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use p2pc_wsl::Layout;
@@ -33,11 +34,14 @@ use super::pending::PendingFiles;
 use super::policy::{self, InstallMoment, UpdateState, UpdateStateFile};
 use super::release::Release;
 use super::signature::{ReleaseKey, UpdaterKey};
-use super::templates::{HubTemplates, check_templates};
+use super::templates::check_templates;
 use super::web::{Offer, WebCheck, WebVerdict, verify_web_app};
 use crate::core::CommandError;
-use crate::setup::wsl_host::{AGENT_BIN, AGENT_CONFIG, compiled_image_pin};
+use crate::node::agent;
+use crate::setup::flow::Setup;
+use crate::setup::wsl_host::compiled_image_pin;
 use crate::state::{Role, State as AppState};
+use crate::wiring::{self, AppHub};
 
 /// The update requests' time limit (the check and the artifact's download).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -78,6 +82,10 @@ pub struct UpdateView {
 /// The updates' state, managed by Tauri.
 pub struct Updates {
     release: Release,
+    /// The app's client of its hub: which template bundle the hub serves (§14.1).
+    hub: Arc<AppHub>,
+    /// First run's record: the web app's origin this app wrote into its hub (§9.6 item 3).
+    setup: Arc<Setup>,
     state_file: Option<UpdateStateFile>,
     pending: Option<PendingFiles>,
     ready: Mutex<Option<String>>,
@@ -125,8 +133,9 @@ impl Drop for Busy<'_> {
 }
 
 impl Updates {
-    /// The updates of this app: its compiled-in release values and its local data folder.
-    pub fn new(app: &AppHandle) -> Self {
+    /// The updates of this app: its compiled-in release values, its local data folder, its client of its hub and
+    /// first run's record.
+    pub fn new(app: &AppHandle, hub: Arc<AppHub>, setup: Arc<Setup>) -> Self {
         let local: Option<PathBuf> = app.path().app_local_data_dir().ok();
         let pending = local.as_deref().map(PendingFiles::in_dir);
         let ready = pending
@@ -138,6 +147,8 @@ impl Updates {
         let deferral = state_file.as_ref().and_then(|f| f.load().distro_deferral);
         Self {
             release: Release::compiled(),
+            hub,
+            setup,
             state_file,
             pending,
             ready: Mutex::new(ready),
@@ -274,11 +285,17 @@ pub async fn install(app: &AppHandle, moment: InstallMoment, in_first_run: bool)
     Ok(true)
 }
 
-/// Verifies the web app at the official origin (§9.6) and keeps the verdict and the mark.
+/// Verifies the web app at the configured origin (§9.6 item 2) and keeps the verdict and the mark. The configured
+/// origin is the one this app wrote into its hub, which is the official one unless Settings changed it (item 3); a
+/// PC without a hub of its own checks the official one.
 pub async fn verify_web(app: &AppHandle) -> Result<WebShown, CommandError> {
     let updates = app.state::<Updates>();
     let release = updates.release.clone();
-    let origin = release.web_origin.clone().ok_or(CommandError::NotAvailable)?;
+    let origin = updates
+        .setup
+        .configured_web_origin()
+        .or_else(|| release.web_origin.clone())
+        .ok_or(CommandError::NotAvailable)?;
     let stored = updates.state().web_mark;
     let checked_origin = origin.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -325,15 +342,18 @@ async fn check_bundle(app: &AppHandle) {
     let Some(endpoint) = release.templates_endpoint.clone() else {
         return;
     };
+    let hub = Arc::clone(&updates.hub);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let key = release
             .release_pubkey
             .as_deref()
             .and_then(|k| ReleaseKey::parse(k).ok());
         let fetch = HttpsGet::new().map_err(|e| e.to_string())?;
+        // What the hub serves now. A hub that cannot be asked did not say, and gets no bundle.
+        let served = wiring::hub_templates(hub.served_bundle());
         let (runner, pause) = (SystemRunner, ThreadPause);
         let sink = WslBundleSink(Host::new(&runner, &pause));
-        check_templates(&fetch, key.as_ref(), &endpoint, HubTemplates::Unknown, &sink).map_err(|e| e.to_string())
+        check_templates(&fetch, key.as_ref(), &endpoint, served, &sink).map_err(|e| e.to_string())
     })
     .await;
     if let Ok(Err(e)) = outcome {
@@ -341,27 +361,12 @@ async fn check_bundle(app: &AppHandle) {
     }
 }
 
-/// What `p2pc-agent status --json` says that the distro decision needs: the hub's version and whether the agent runs.
+/// What `p2pc-agent status --json` says that the distro decision needs: the hub's version and whether work runs
+/// here. "Work runs" is the agent's `running_leases` when it counts them (unknown is taken as running), and "the
+/// agent runs" for an agent from before that key; a status that cannot be read is taken as running, so the user is
+/// asked rather than interrupted.
 fn agent_facts(host: Host<'_>) -> (Option<semver::Version>, bool) {
-    let inv = in_distro(&[AGENT_BIN, "--config", AGENT_CONFIG, "status", "--json"]).timeout(IN_DISTRO_TIMEOUT);
-    let Some(v) = host
-        .run_wsl(&inv)
-        .ok()
-        .filter(|o| o.success())
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-    else {
-        // Unknown: taken as running, so the user is asked rather than interrupted.
-        return (None, true);
-    };
-    let hub = v
-        .get("server_version")
-        .and_then(|s| s.as_str())
-        .and_then(|s| semver::Version::parse(s).ok());
-    let running = v
-        .get("agent_running")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    (hub, running)
+    agent::distro_facts(agent::read_status(host).as_ref())
 }
 
 /// The distro's facts and the decision (§14.2). `None` without a distro to manage.
@@ -429,7 +434,8 @@ pub async fn check_now(app: &AppHandle, facts: AppFacts, with_web: bool) -> Resu
     let started = now();
     updates.update_state(|s| s.attempted(started));
     let reached = check_app(app).await.unwrap_or(false);
-    if facts.role == Some(Role::Hub) {
+    // Only while the cloud is on: a hub that is off cannot say what it serves, and nothing starts its distro.
+    if facts.role == Some(Role::Hub) && matches!(facts.state, AppState::Sharing | AppState::Paused) {
         check_bundle(app).await;
     }
     if with_web {

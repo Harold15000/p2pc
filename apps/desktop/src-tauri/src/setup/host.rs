@@ -20,6 +20,7 @@ use p2pc_wsl::image::Progress;
 
 use super::errors::SetupError;
 use super::record::{NetworkingMode, ShareRecord};
+use super::web_access::WebAccess;
 
 /// How the elevated `wsl --install --no-distribution` of step 2a ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,11 +133,19 @@ pub trait SetupHost: Send + Sync {
     /// Step 4: sets `[blobs] blobs_quota_mb` in the hub's `server.toml`.
     fn set_blobs_quota(&self, quota_mb: u64) -> Result<(), SetupError>;
 
+    /// Step 4, and the Settings field of §9.6: sets `[devices] web_app_origin` and `[iroh] relays` in the hub's
+    /// `server.toml` (§10.2). The hub reads its config when it starts.
+    fn set_web_access(&self, access: &WebAccess) -> Result<(), SetupError>;
+
     /// Step 4: writes `hub.enabled`, then enables and starts the scheduled task, so `p2pc-run` starts the hub (§8.5).
     fn enable_hub(&self) -> Result<(), SetupError>;
 
     /// Step 4: `p2pc-agent join -` in the distro, the token on stdin.
     fn join_agent(&self, token: &JoinToken) -> JoinResult;
+
+    /// "Join again" on the hub PC (§8.8 `node_removed`): `p2pc-agent join --force -` in the distro, the token on
+    /// stdin. Forced, because the agent's config still names the hub that removed it.
+    fn rejoin_agent(&self, token: &JoinToken) -> JoinResult;
 
     /// Step 4: restarts the node's supervisor (task disabled, ended, distro terminated, then enabled and started), so
     /// the agent, now enrolled, runs.
@@ -192,10 +201,16 @@ impl SetupHost for UnavailableHost {
     fn set_blobs_quota(&self, _: u64) -> Result<(), SetupError> {
         unavailable()
     }
+    fn set_web_access(&self, _: &WebAccess) -> Result<(), SetupError> {
+        unavailable()
+    }
     fn enable_hub(&self) -> Result<(), SetupError> {
         unavailable()
     }
     fn join_agent(&self, _: &JoinToken) -> JoinResult {
+        JoinResult::Failed { exit_code: None }
+    }
+    fn rejoin_agent(&self, _: &JoinToken) -> JoinResult {
         JoinResult::Failed { exit_code: None }
     }
     fn restart_node(&self) -> Result<(), SetupError> {
@@ -220,6 +235,18 @@ mod tests {
         assert_eq!(
             h.join_agent(&JoinToken::new("x".into())),
             JoinResult::Failed { exit_code: None }
+        );
+        assert_eq!(
+            h.rejoin_agent(&JoinToken::new("x".into())),
+            JoinResult::Failed { exit_code: None }
+        );
+        let access = WebAccess {
+            web_app_origin: "https://app.example.invalid".into(),
+            relays: Vec::new(),
+        };
+        assert_eq!(
+            h.set_web_access(&access),
+            Err(SetupError::new(SetupErrorCode::NotAvailable))
         );
     }
 

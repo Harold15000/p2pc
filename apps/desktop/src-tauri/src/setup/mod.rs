@@ -15,8 +15,10 @@
 //! - [`record`]: `setup.json`, the resume point;
 //! - [`errors`]: the §8.8 codes and their fixed messages;
 //! - [`host`]: the Windows and WSL actions behind [`host::SetupHost`]; [`wsl_host`] is the real one, over `p2pc-wsl`;
-//! - [`hub`]: the hub's REST calls over the app's device connection, behind [`hub::HubApi`] (unwired until T2-30), and
-//!   the app's device NodeId;
+//! - [`hub`]: the hub's REST calls over the app's device connection, behind [`hub::HubApi`] (the real one is
+//!   [`crate::device::HubClient`]), and the app's device NodeId;
+//! - [`web_access`]: the web app's origin and the relay list that "Create my cloud" writes into the hub's config
+//!   (§10.2), and that Settings changes (§9.6);
 //! - [`flow`]: the steps themselves and what the window is shown.
 //!
 //! "Join my cloud" (§5.4) is T2-44 (`invite/`).
@@ -38,6 +40,7 @@ pub mod flow;
 pub mod host;
 pub mod hub;
 pub mod record;
+pub mod web_access;
 pub mod wsl_host;
 
 #[cfg(test)]
