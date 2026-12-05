@@ -109,6 +109,24 @@ changes; they are listed under **Changed** or **Removed**.
   raises (`deploy/wsl/image-version`), a gate that stops a release not above its channel before anything is built, the
   signed web build deployed before the app update, the signed template bundle, signing only where the tag is the built
   commit, and a dry run of two releases with a throwaway key.
+- Server, agent and proto: `[devices] min_web_version`, reported by `GET /v1/server`; `running_leases`
+  in `p2pc-agent status --json`; a repeated `status` in `GET /v1/jobs`; a `reason_code` beside `reason` that says why a
+  queued job waits (a forward-only migration adds its column); and the device protocol's port waits and refused-stream
+  code as shared constants in `p2pc-proto`. The Python SDK's job models gain `reason_code`, and `jobs.list` takes
+  several states (H2 §7.2, §14.2, §14.3).
+- Desktop app: the app talks to its hub over its own device connection and drives its node. "Create my cloud" sets the
+  web app's address and the relays, the controls pause, resume, stop and start the node, a status poll shows a PC that
+  was removed, a hub that is unreachable or gone and an approval that is pending, the share and the web app's address
+  can be changed after first run, template bundles reach the hub, and uninstalling the hub PC removes the other PCs from
+  the cloud first.
+- Desktop app: the window is now the desktop build of the web app (first run, This PC, Settings and the uninstaller),
+  and it reaches the hub through the app's own device connection. First run's "Add my phone" lists each phone that
+  paired with its code, with "Not you? Revoke".
+- Release: the app job fails when a built `.exe` imports a DLL of the Visual C++ redistributable, which a clean
+  Windows 11 lacks.
+- Security docs: `docs/security/residual-risks.md` covers the risks that H2 adds (R-3 to R-21);
+  `docs/security/model-loader-check.md` records the check that the template images run no code from model files, pinned
+  by a `templates-bundle` test; `SECURITY.md` lists the H2 surfaces in scope.
 
 ### Changed
 
@@ -126,6 +144,11 @@ changes; they are listed under **Changed** or **Removed**.
   - `install.ps1 -Upgrade` carries `/var/lib/p2pc-server`, after checking that the drives have room.
   - `p2pc-test-distro` checks that nothing of the distro listens on a non-loopback TCP address.
   - Each binary ships its `LICENSE` and `THIRD-PARTY-LICENSES`.
+- Server: `p2pc-server serve` refuses to start when a relay of `[iroh] relays` is one phones cannot use (H2 §10.3).
+  `PATCH /v1/server` applies the whole hub name rule from `p2pc-proto`, so a name over 128 bytes is now `422 too_large`.
+- Web app: a new PC's invite link (`/invite#p2pc_inv_…`) now opens on every static host and offline; a hub without a
+  name shows as "your cloud" on every page; the web build needs an H2 hub (`min_hub_version` `0.2.0-0`), and the release
+  pipeline's `plan` refuses a web build that would accept an H1 hub.
 
 ### Security
 
@@ -136,6 +159,16 @@ changes; they are listed under **Changed** or **Removed**.
 - RUSTSEC-2026-0459 (bundled SQLite in `libsqlite3-sys` 0.37): not yet fixed upstream for `sqlx`. The server opens only
   its own database, so the exposure is limited to restoring a database backup from an untrusted source: don't. The
   advisory is ignored in `deny.toml` until a `sqlx` release allows `libsqlite3-sys` 0.39.
+- The hub limits what a peer may send before it is checked: 4 streams, no unidirectional stream and 64 KiB unread per
+  connection, widened per protocol after the check, with room on a known agent's connection for every port stream the
+  hub opens toward it (R-17). A device stream whose response the device stops reading ends after the keep-alive limit
+  (R-8). `p2pc_blob_put` stages its copy in a private directory and file (R-10). A node that waits for approval is told
+  so in its `Welcome` (R-16). A test pins that relayed service bytes and their counts are never logged (R-18).
+- The web app checks the SHA-384 of its WebAssembly module itself before it runs it, and `apps/web/check.sh` fails on a
+  high or critical npm advisory against the web app's run-time packages (H2 security pass, S-6 and S-10).
+- The desktop app's web app verification, template bundle check and node image download now have an overall deadline
+  (10 min, 5 min, 4 h). The verification no longer blocks the automatic update checks, and it checks the configured
+  self-hosted web app origin. CI now runs the desktop app's gates (H2 security pass, S-7, S-8 and S-9).
 
 ## [0.1.0] - preview
 
