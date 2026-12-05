@@ -59,6 +59,13 @@ export class FakeCamera implements CameraEnv {
   }
 }
 
+/** A browser that paired with the hub on an earlier visit: its storage, and its device's name on that hub. */
+export interface PairedBrowser {
+  idb: IDBFactory;
+  /** The hex of the device's key. */
+  phone: string;
+}
+
 export interface MountOptions {
   hub: FakeHub;
   /** The page modules, as `import.meta.glob` gives them. */
@@ -67,6 +74,8 @@ export interface MountOptions {
   route: string;
   /** False: this browser never paired. */
   paired?: boolean;
+  /** The browser that comes back (`pairedBrowser`). Absent: one that paired just before. */
+  browser?: PairedBrowser;
   userAgent?: string;
   /** Whether the app runs from the Home Screen. */
   standalone?: boolean;
@@ -87,6 +96,10 @@ export interface Mounted {
   has(label: string): boolean;
   /** Puts `value` into the field with this label, as typing or pasting does. */
   type(label: string, value: string): void;
+  /** Picks `file` in the page's file field, as the browser's file picker does. */
+  pick(file: unknown): void;
+  /** Chooses `value` in the list with this label. */
+  choose(label: string, value: string): void;
   /** Yields to the event loop until `check` holds; fails after a bounded number of turns, never on a clock. */
   until(check: () => boolean, what: string): Promise<void>;
   unmount(): void;
@@ -96,8 +109,9 @@ function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Pairs a device with the hub directly, as an earlier visit would have, and returns its name on that hub. */
-async function pairedBefore(hub: FakeHub, idb: IDBFactory): Promise<string> {
+/** Pairs a device with the hub directly, as an earlier visit would have. */
+export async function pairedBrowser(hub: FakeHub): Promise<PairedBrowser> {
+  const idb = new IDBFactory();
   const store = await DeviceStore.open({ indexedDB: idb, crypto, now: () => 1 });
   const key = crypto.getRandomValues(new Uint8Array(32));
   const phone = hex(key);
@@ -105,13 +119,14 @@ async function pairedBefore(hub: FakeHub, idb: IDBFactory): Promise<string> {
   const paired = await hub.pair({ deviceKey: key, ticket: hub.ticket(), label: "Phone", platform: "Test" });
   await store.markPaired(paired);
   store.close();
-  return phone;
+  return { idb, phone };
 }
 
 /** Renders the app on `route`. The caller unmounts it. */
 export async function mountApp(options: MountOptions): Promise<Mounted> {
-  const idb = new IDBFactory();
-  const phone = options.paired === false ? "" : await pairedBefore(options.hub, idb);
+  const browser = options.paired === false ? null : (options.browser ?? (await pairedBrowser(options.hub)));
+  const idb = browser?.idb ?? new IDBFactory();
+  const phone = browser?.phone ?? "";
   window.history.replaceState(null, "", `/#${options.route}`);
   const root = document.createElement("div");
   document.body.append(root);
@@ -170,6 +185,20 @@ export async function mountApp(options: MountOptions): Promise<Mounted> {
       if (!(field instanceof HTMLInputElement)) throw new Error(`no field "${label}" in: ${text()}`);
       field.value = value;
       field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    pick(file) {
+      const field = root.querySelector<HTMLInputElement>('input[type="file"]');
+      if (field === null) throw new Error(`no file field in: ${text()}`);
+      // The browser sets `files`, and the page reads the first of them.
+      Object.defineProperty(field, "files", { configurable: true, value: [file] });
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    },
+    choose(label, value) {
+      const found = [...root.querySelectorAll("label")].find((l) => l.textContent?.includes(label));
+      const field = found?.htmlFor ? root.querySelector(`#${found.htmlFor}`) : null;
+      if (!(field instanceof HTMLSelectElement)) throw new Error(`no list "${label}" in: ${text()}`);
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
     },
     async until(check, what) {
       for (let turn = 0; turn < 500; turn++) {

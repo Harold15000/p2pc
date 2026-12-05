@@ -287,6 +287,74 @@ input {
   background: var(--surface-2);
 }
 
+/* /transcribe: the form, the upload's progress, the transcript, and the list of transcriptions. */
+.field {
+  margin: 0.75rem 0;
+}
+
+.field label {
+  display: block;
+  margin-bottom: 0.35rem;
+}
+
+select {
+  font: inherit;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 1rem;
+  margin: 0.5rem 0;
+  accent-color: var(--accent);
+}
+
+.transcript {
+  max-height: 60vh;
+  margin: 1rem 0;
+  padding: 0.75rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.jobs {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jobs li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.jobs li[aria-current="true"] .job-state {
+  font-weight: 700;
+}
+
+.jobs time {
+  color: var(--muted);
+}
+
+.job-state {
+  flex: 1;
+}
+
 dl {
   display: grid;
   grid-template-columns: max-content 1fr;
