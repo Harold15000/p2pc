@@ -164,6 +164,10 @@ export interface WebAccessView {
 
 // --- Updates (§14, §9.6) ---
 
+/**
+ * The web app's last verdict (update/glue.rs `WebShown`). The window shows its messages; the app also sends `verdict`
+ * and `offers`, which the window does not show (a residual of docs/security/residual-risks.md).
+ */
 export interface WebShown {
   origin: string;
   messages: string[];
