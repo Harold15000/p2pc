@@ -15,7 +15,6 @@ use p2pc_proto::api::{
 };
 use p2pc_proto::auth::{DEFAULT_JOIN_TOKEN_TTL, JoinToken, MAX_JOIN_TOKEN_TTL};
 use p2pc_proto::ids::{AccountId, JoinTokenId, NodeId};
-use p2pc_proto::pair::PairResponse;
 use p2pc_proto::protocol::{NodeApproved, ServerMsg, capability};
 use p2pc_proto::validate::ErrorCode;
 use p2pc_proto::validate::keys::MAX_RESTRICTED_JOIN_TOKEN_TTL_S;
@@ -65,22 +64,6 @@ pub async fn server_info(state: &AppState) -> Result<ServerInfo, StoreError> {
     Ok(info)
 }
 
-/// Whether `name` is a hub name that `Paired` (H2 §5.3) and `Invite` (§5.4) can carry: the devices check those
-/// messages with the same rule (at most 128 bytes, no control, invisible or bidirectional character), so a name
-/// outside it would make every pairing fail on the device. The check is `Paired`'s own validation.
-fn fits_pairing_messages(name: &str) -> bool {
-    PairResponse::Paired {
-        device_id: "dev_check".to_string(),
-        hub_name: name.to_string(),
-        account_id: AccountId::generate(),
-        scopes: Vec::new(),
-        server_version: env!("CARGO_PKG_VERSION").to_string(),
-        api_version: API_VERSION_H2,
-    }
-    .validate()
-    .is_ok()
-}
-
 /// The server's iroh NodeId, relays, address (`p2pc_srv_…`) and version; the API generation (2), the hub's name and
 /// the largest blob upload (H2 §7.3).
 #[utoipa::path(
@@ -96,8 +79,8 @@ pub async fn get_server(State(state): State<AppState>, _key: AnyKey) -> Result<J
     Ok(Json(server_info(&state).await?))
 }
 
-/// Names the hub (H2 §7.3): `hub_name` is 1-64 printable characters, shown by the apps and sent to devices in
-/// `Paired`. `admin` only. Returns what `GET /v1/server` returns now.
+/// Names the hub (H2 §7.3): `hub_name` is 1-64 printable characters, at most 128 bytes in UTF-8, shown by the apps and
+/// sent to devices in `Paired`. `admin` only. Returns what `GET /v1/server` returns now.
 #[utoipa::path(
     patch,
     path = "/v1/server",
@@ -107,7 +90,7 @@ pub async fn get_server(State(state): State<AppState>, _key: AnyKey) -> Result<J
         (status = 200, description = "The hub's name is set.", body = ServerInfo),
         (status = 401, description = "Missing or invalid key (also when the caller was revoked or expired during the request).", content_type = "application/problem+json", body = Problem),
         (status = 403, description = "The caller lacks the admin scope.", content_type = "application/problem+json", body = Problem),
-        (status = 422, description = "`hub_name` is not 1-64 printable characters.", content_type = "application/problem+json", body = Problem),
+        (status = 422, description = "`hub_name` is not 1-64 printable characters, or is over 128 bytes in UTF-8.", content_type = "application/problem+json", body = Problem),
     )
 )]
 pub async fn patch_server(
@@ -115,14 +98,8 @@ pub async fn patch_server(
     Authorized { principal: p, .. }: AdminKey,
     ApiJson(body): ApiJson<UpdateServer>,
 ) -> Result<Json<ServerInfo>, ApiError> {
+    // The rule of `Paired` and `Invite` (H2 §5.3, §5.4), so the name never makes a pairing fail on the device.
     body.validate().map_err(|e| ApiError::validation(&e))?;
-    if !fits_pairing_messages(&body.hub_name) {
-        return Err(ApiError::field(
-            "hub_name",
-            ErrorCode::InvalidFormat,
-            "must be printable: no invisible or bidirectional characters, and at most 128 bytes in UTF-8",
-        ));
-    }
     let mut tx = store::begin_immediate(&state.db).await?;
     let now = state.clock.now();
     // Naming the hub is the owner's decision: the caller must still be live (§5 "Re-checked at the point of use").

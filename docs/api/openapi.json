@@ -3045,7 +3045,7 @@
         "tags": [
           "server"
         ],
-        "summary": "Names the hub (H2 §7.3): `hub_name` is 1-64 printable characters, shown by the apps and sent to devices in\n`Paired`. `admin` only. Returns what `GET /v1/server` returns now.",
+        "summary": "Names the hub (H2 §7.3): `hub_name` is 1-64 printable characters, at most 128 bytes in UTF-8, shown by the apps and\nsent to devices in `Paired`. `admin` only. Returns what `GET /v1/server` returns now.",
         "operationId": "patch_server",
         "requestBody": {
           "content": {
@@ -3089,7 +3089,7 @@
             }
           },
           "422": {
-            "description": "`hub_name` is not 1-64 printable characters.",
+            "description": "`hub_name` is not 1-64 printable characters, or is over 128 bytes in UTF-8.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7879,7 +7879,7 @@
         "properties": {
           "hub_name": {
             "type": "string",
-            "description": "The hub's display name: 1-64 printable characters."
+            "description": "The hub's display name: 1-64 printable characters, at most 128 bytes in UTF-8 (what `Paired` carries)."
           }
         },
         "additionalProperties": false

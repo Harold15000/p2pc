@@ -2300,7 +2300,7 @@ impl ServerInfo {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateServer {
-    /// The hub's display name: 1-64 printable characters.
+    /// The hub's display name: 1-64 printable characters, at most 128 bytes in UTF-8 (what `Paired` carries).
     pub hub_name: String,
 }
 
