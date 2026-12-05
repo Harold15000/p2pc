@@ -20,12 +20,24 @@ function scratch(): string {
   return dir;
 }
 
-/** Runs the script as `npm run deploy-configs` does, with only the variables given. */
-function run(args: string[], env: Record<string, string> = {}) {
-  return spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
+/** How node stops before the script runs when it does not strip TypeScript types: a build of Node.js without
+ * TypeScript support (some Linux distributions ship one), or type stripping turned off. */
+const NO_TYPE_STRIPPING = /ERR_NO_TYPESCRIPT|ERR_UNKNOWN_FILE_EXTENSION/;
+
+/** Runs the script as `npm run deploy-configs` does, with only the variables given, and `flags` after node's own.
+ * On a Node.js that cannot run it, every test fails with what it needs instead of an exit code. */
+function run(args: string[], env: Record<string, string> = {}, flags: string[] = []) {
+  const result = spawnSync(process.execPath, ["--experimental-strip-types", ...flags, SCRIPT, ...args], {
     encoding: "utf8",
     env: { PATH: process.env.PATH ?? "", ...env },
   });
+  if (NO_TYPE_STRIPPING.test(result.stderr)) {
+    throw new Error(
+      `node ${process.version} does not strip TypeScript types, which deploy-configs needs: use the Node.js of ` +
+        `apps/web/.node-version (a build without TypeScript support stops with ERR_NO_TYPESCRIPT)`,
+    );
+  }
+  return result;
 }
 
 afterEach(() => {
@@ -62,5 +74,13 @@ describe("scripts/deploy-configs.ts", () => {
     const result = run([]);
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("usage: npm --prefix apps/web run deploy-configs -- <dir>");
+  });
+
+  it("says which Node.js it needs on one that does not strip TypeScript types", () => {
+    // Type stripping turned off fails as a Node.js built without TypeScript support does (ERR_NO_TYPESCRIPT): the
+    // script never starts.
+    expect(() => run([], {}, ["--no-experimental-strip-types"])).toThrow(
+      "does not strip TypeScript types, which deploy-configs needs: use the Node.js of apps/web/.node-version",
+    );
   });
 });
