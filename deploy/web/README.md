@@ -78,9 +78,9 @@ script to the page), Email Address Obfuscation, Rocket Loader, and any other HTM
 breaks the page's Subresource Integrity, makes the service worker's install fail, and makes the desktop app report the
 web app as tampered with.
 
-Pages answers `/index.html` with a redirect to `/`, and `/pair/index.html` with one to `/pair/`. That is fine: the
-desktop app follows redirects when it checks those two files, and a browser keeps the `#` part of a pairing link
-across a redirect.
+Pages answers `/index.html` with a redirect to `/`, `/pair/index.html` with one to `/pair/`, and
+`/invite/index.html` with one to `/invite/`. That is fine: the desktop app follows redirects when it checks those
+files, and a browser keeps the `#` part of a pairing or invite link across a redirect.
 
 ## Vercel
 

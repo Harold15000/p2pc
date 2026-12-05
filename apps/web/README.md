@@ -47,6 +47,8 @@ byte for byte; `build/build.test.ts` checks the same of the build without the mo
 
 - `index.html`, with the CSP in a `<meta>` right after the charset, and SRI on its script and stylesheet;
 - `pair/index.html`, the same page, which the pairing QR code opens (`https://<origin>/pair#p2pc_pair_…`, §5.2);
+- `invite/index.html`, the same page, which a new PC's QR code opens (`https://<origin>/invite#p2pc_inv_…`, §5.4
+  step 2). `build/pages.ts` lists these pages, and the service worker answers each of their paths with the page;
 - `assets/`: one script (the build fails if there would be more, since SRI would not cover them), one stylesheet,
   and the WebAssembly file, which the app fetches with its SHA-384 as the fetch's integrity;
 - `_headers`: the headers of §9.5 in Cloudflare Pages' format (`build/hosts.ts`, from `build/csp.ts`; `deploy/web/`

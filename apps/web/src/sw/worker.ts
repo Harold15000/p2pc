@@ -8,7 +8,7 @@
 // - install: fetches every file of the shell with its SRI digest, past the HTTP cache, into the cache of this build.
 //   A file the host does not serve as the build made it fails the install, and the browser keeps the worker it had.
 // - activate: deletes the caches of other builds, and takes the open pages.
-// - a page (/ and /pair): from the network, so that a new release reaches the browser at once; from the cache only
+// - a page (/, /pair and /invite): from the network, so that a new release reaches the browser at once; from the cache only
 //   when the network fails, so that the app opens offline.
 // - a file of the shell: from the cache, as its name changes with its content; from the network if the cache lost it.
 // Its updates come from the same host as the app, with the same risk (§9.6): the browser fetches this script again on
@@ -30,7 +30,7 @@ export interface ShellFile {
 export interface ShellConfig {
   /** The cache of this build: CACHE_PREFIX, the web version, and a digest of the shell and of this code. */
   readonly cache: string;
-  /** The page, cached by the path every app page shares: `/` (pair/index.html is the same file). */
+  /** The page, cached by the path every app page shares: `/` (pair/index.html and invite/index.html are the same file). */
   readonly page: ShellFile;
   /** The paths a navigation asks for the page by. */
   readonly navigations: readonly string[];

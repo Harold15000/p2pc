@@ -2,7 +2,7 @@
 //
 // dist/sw.js, the service worker of H2 §9.6 item 5: src/sw/worker.ts compiled on its own into a classic script that
 // starts the worker with the shell of its build. The shell is what the page needs to start offline: the page
-// (index.html, which /pair also serves), the files of assets/, and the web app manifest with its icons, each with its
+// (index.html, which /pair and /invite also serve: pages.ts), the files of assets/, and the web app manifest with its icons, each with its
 // SRI digest, so that the worker caches only the bytes this build made. Nothing else is in it: not sw.js, not the
 // notices, not web-manifest.json and its signature, not the host's config files.
 
@@ -14,13 +14,14 @@ import ts from "typescript";
 
 import { CACHE_PREFIX, type ShellConfig, type ShellFile } from "../src/sw/worker.ts";
 import { integrityOf } from "./html.ts";
+import { NAVIGATIONS } from "./pages.ts";
 
 export class ServiceWorkerError extends Error {
   override name = "ServiceWorkerError";
 }
 
-/** The paths a browser opens the app by: its root, and /pair, where the pairing QR code points (§5.2). */
-export const NAVIGATIONS: readonly string[] = ["/", "/index.html", "/pair", "/pair/", "/pair/index.html"];
+// The paths a browser opens the app by: its root, /pair (§5.2) and /invite (§5.4 step 2), where QR codes point.
+export { NAVIGATIONS };
 
 const WORKER_SOURCE = fileURLToPath(new URL("../src/sw/worker.ts", import.meta.url));
 
