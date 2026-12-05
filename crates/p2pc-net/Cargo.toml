@@ -12,7 +12,7 @@ publish.workspace = true
 [dependencies]
 iroh.workspace = true
 netwatch.workspace = true
-p2pc-proto = { version = "0.1.0", path = "../p2pc-proto" }
+p2pc-proto = { version = "0.2.0-beta.1", path = "../p2pc-proto" }
 # The relay probe of `p2pc-agent doctor` (H2 §10.3): `GET <relay>/ping`. Already in the tree through iroh, same pin,
 # with iroh's TLS (no provider of its own).
 reqwest.workspace = true

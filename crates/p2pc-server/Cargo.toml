@@ -25,13 +25,13 @@ iroh.workspace = true
 # already in the lock file through `templates-bundle`.
 minisign.workspace = true
 # The §10 endpoint plumbing shared with the agent (bind, interface snapshot, network watcher), Apache-2.0.
-p2pc-net = { path = "../p2pc-net", version = "0.1.0" }
+p2pc-net = { path = "../p2pc-net", version = "0.2.0-beta.1" }
 semver.workspace = true
 # `O_NOFOLLOW` and `renameat2(RENAME_NOREPLACE)` for `server.key`, without `unsafe`.
 rustix = { workspace = true, features = ["fs"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["server-graceful", "tokio", "service"] }
 # `version` too: `cargo deny` refuses wildcard (path-only) dependencies.
-p2pc-proto = { path = "../p2pc-proto", version = "0.1.0", features = ["openapi"] }
+p2pc-proto = { path = "../p2pc-proto", version = "0.2.0-beta.1", features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true
 # SHA-256 of the canonical job spec (`spec_hash`); the workspace already uses it in p2pc-proto.
@@ -41,7 +41,7 @@ sha2.workspace = true
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 # The template bundle (H2 §7.6), Apache-2.0: its type, `verify_bundle`, the rule check that also runs on load, and
 # `build_spec`, the one implementation of the parameter targets (SI-H2-13).
-templates-bundle = { path = "../../scripts/templates-bundle", version = "0.1.0" }
+templates-bundle = { path = "../../scripts/templates-bundle", version = "0.2.0-beta.1" }
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time", "io-util"] }
@@ -59,7 +59,7 @@ utoipa.workspace = true
 # `build.rs` compiles `templates/` into the bundle the hub embeds (H2 §7.6 "The hub embeds the bundle of its own
 # release"), and checks the release public key given at build time.
 minisign.workspace = true
-templates-bundle = { path = "../../scripts/templates-bundle", version = "0.1.0" }
+templates-bundle = { path = "../../scripts/templates-bundle", version = "0.2.0-beta.1" }
 
 [dev-dependencies]
 assert_cmd.workspace = true
@@ -67,9 +67,9 @@ assert_cmd.workspace = true
 http-body-util.workspace = true
 # `p2pc run` and `p2pc logs --follow` (the CLI's `StreamFollower`) run against the real server, across its idle cuts
 # of a follow (T10d). Apache-2.0, a dev-dependency only; the CLI does not depend on the server.
-p2pc-cli = { path = "../p2pc-cli", version = "0.1.0" }
+p2pc-cli = { path = "../p2pc-cli", version = "0.2.0-beta.1" }
 # The client's log and output calls run against the real server (T10b acceptance), not only its mock.
-p2pc-client = { path = "../p2pc-client", version = "0.1.0" }
+p2pc-client = { path = "../p2pc-client", version = "0.2.0-beta.1" }
 predicates.workspace = true
 # The scheduler's property tests (T06): random event sequences against its invariants. Already a dev-dependency of
 # p2pc-proto.

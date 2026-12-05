@@ -43,6 +43,12 @@ import {
 } from "../upload/transcribe";
 import { JobWatch, type WatchState } from "../upload/watch";
 
+/**
+ * What transcription does, in one plain sentence: the home page's card and the top of this page. The template's own
+ * description (the model, its timings, the time limit) is for those who want it, under "Details" on this page.
+ */
+export const TRANSCRIBE_IN_A_SENTENCE = "Turn a recording into text, on your own computers.";
+
 /** What the page needs of the browser. Tests give their own. */
 export interface TranscribeServices {
   /** WebCrypto: the file's SHA-256 (§9.4) and the launch's idempotency key. */
@@ -312,7 +318,13 @@ function Form(props: {
   };
   return (
     <div>
-      {template.description !== "" && <p>{template.description}</p>}
+      <p>{TRANSCRIBE_IN_A_SENTENCE}</p>
+      {template.description !== "" && (
+        <details>
+          <summary>Details</summary>
+          <p>{template.description}</p>
+        </details>
+      )}
       <div class="field">
         <label for="transcribe-file">Audio file</label>
         <input

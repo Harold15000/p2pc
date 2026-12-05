@@ -147,7 +147,15 @@ async function transcribe(file: unknown): Promise<void> {
 describe("/transcribe: the template", () => {
   it("shows the template's description, licenses and first download before a launch (§7.6)", async () => {
     await openForm();
-    expect(app.text()).toContain("Turn a recording into text with Whisper, on your own computers.");
+    // One plain sentence first; the hub's description (timings, threads, models) under a closed "Details".
+    expect(app.root.querySelector("main h1 + div > p:first-child")?.textContent).toBe(
+      "Turn a recording into text, on your own computers.",
+    );
+    const details = app.root.querySelectorAll("main details");
+    expect(details).toHaveLength(1);
+    expect(details[0]?.hasAttribute("open")).toBe(false);
+    expect(details[0]?.querySelector("summary")?.textContent).toBe("Details");
+    expect(details[0]?.textContent).toContain("Turn a recording into text with Whisper, on your own computers.");
     expect(app.text()).toContain("1600 MiB");
     expect(app.text()).toContain("whisper.cpp: MIT");
     expect(app.text()).toContain("Whisper models: MIT");

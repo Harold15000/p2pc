@@ -13,6 +13,25 @@ import type { PageDef, PageProps } from "../shell/pages";
 import { VerifyHelp } from "../ui/help";
 import { FORGET_LOCALLY_WARNING, type ForgetMessage, displayHubName, forgetMessage } from "../ui/messages";
 
+/** What each scope of the hub (`p2pc_proto::api::Scope`) lets this device do, in plain words. */
+const SCOPE_WORDS: ReadonlyMap<string, string> = new Map([
+  ["admin", "Manage your cloud"],
+  ["jobs:write", "Run jobs"],
+  ["jobs:read", "See jobs"],
+  ["nodes:read", "See your PCs"],
+  ["nodes:write", "Manage your PCs"],
+  ["services:connect", "Open running apps"],
+  ["templates:launch", "Start apps"],
+  ["blobs:write", "Upload files"],
+  ["nodes:invite", "Add PCs"],
+  ["nodes:join", "Let PCs join"],
+]);
+
+/** A scope in plain words; a scope from a newer hub, which this build has no words for, as it is. */
+export function scopeWords(scope: string): string {
+  return SCOPE_WORDS.get(scope) ?? scope;
+}
+
 function SettingsPage({ app }: PageProps): JSX.Element {
   const device = app.device;
   const server = serverOf(app.state);
@@ -31,8 +50,8 @@ function SettingsPage({ app }: PageProps): JSX.Element {
           <dd>
             <ul class="plain">
               {(device?.paired?.scopes ?? []).map((scope) => (
-                <li key={scope}>
-                  <code>{scope}</code>
+                <li key={scope} title={scope}>
+                  {scopeWords(scope)}
                 </li>
               ))}
             </ul>
