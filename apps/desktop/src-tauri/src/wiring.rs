@@ -2,7 +2,7 @@
 
 //! How the app's parts get their hub and their node: one client over the app's device connection (`p2pc/device/1`,
 //! §6.3), shared by first run, the controls, the template delivery and the uninstaller, and one node over `p2pc-wsl`
-//! for the controls and the status poll.
+//! for the controls and the status poll. The window's transport ([`crate::bridge`]) runs over the same connection.
 //!
 //! The connection needs the device key (`%LOCALAPPDATA%\P2PC\device.key`, DPAPI-protected, §5) and the hub's
 //! address (`setup.json`). A PC without them, a build for another OS, or a connection whose runtime cannot start
@@ -31,7 +31,25 @@ pub type AppNode = WslNode<SystemRunner, ThreadPause>;
 
 /// The app's client of its hub, for the P2PC folder at `layout` (`None` where there is none).
 pub fn hub_client(layout: Option<&Layout>) -> Arc<AppHub> {
-    Arc::new(HubClient::new(transport(layout), ThreadPause))
+    hub_client_over(device_link(layout))
+}
+
+/// The app's client of its hub over `link`, the connection that the window's transport (`bridge`) shares; without
+/// one, a client that answers `not_available`.
+pub fn hub_client_over(link: Option<Arc<DeviceLink>>) -> Arc<AppHub> {
+    Arc::new(HubClient::new(transport_over(link), ThreadPause))
+}
+
+/// The app's device connection for the P2PC folder at `layout`, with the DPAPI-protected key (§5).
+#[cfg(windows)]
+pub fn device_link(layout: Option<&Layout>) -> Option<Arc<DeviceLink>> {
+    layout.and_then(|layout| protected_link(layout, crate::keystore::Dpapi))
+}
+
+/// No device key store on this OS: no connection.
+#[cfg(not(windows))]
+pub fn device_link(_: Option<&Layout>) -> Option<Arc<DeviceLink>> {
+    None
 }
 
 /// The client as first run takes it.
@@ -46,45 +64,53 @@ pub fn node(layout: Option<Layout>, hub: &Arc<AppHub>) -> Arc<AppNode> {
     Arc::new(WslNode::new(SystemRunner, ThreadPause, layout, hub_side))
 }
 
-/// The device connection with the DPAPI-protected key (§5).
-#[cfg(windows)]
-fn transport(layout: Option<&Layout>) -> Arc<dyn HubTransport> {
-    match layout {
-        Some(layout) => protected_transport(layout, crate::keystore::Dpapi),
+/// The hub requests' side of a device connection; without one, a transport that answers `not_available`.
+fn transport_over(link: Option<Arc<DeviceLink>>) -> Arc<dyn HubTransport> {
+    match link {
+        Some(link) => link,
         None => Arc::new(NoTransport),
     }
 }
 
-/// No device key store on this OS: no connection.
-#[cfg(not(windows))]
-fn transport(_: Option<&Layout>) -> Arc<dyn HubTransport> {
-    Arc::new(NoTransport)
-}
-
 /// The device connection for the P2PC folder at `layout`, with the device key in its `device.key`, protected by
 /// `protector` (DPAPI on Windows).
-pub fn protected_transport<P>(layout: &Layout, protector: P) -> Arc<dyn HubTransport>
+pub fn protected_link<P>(layout: &Layout, protector: P) -> Option<Arc<DeviceLink>>
 where
     P: Protector + Send + Sync + 'static,
 {
-    link_transport(
+    stored_link(
         layout,
         FileKeyStore::new(layout.root().join(DEVICE_KEY_FILE), protector),
     )
 }
 
 /// The device connection for the P2PC folder at `layout`, with the device key in `store`. Nothing is read, bound or
-/// dialled before the first request.
-pub fn link_transport<S>(layout: &Layout, store: S) -> Arc<dyn HubTransport>
+/// dialled before the first request. `None` when the connection's runtime cannot start: the app then works without a
+/// hub connection, and says so.
+pub fn stored_link<S>(layout: &Layout, store: S) -> Option<Arc<DeviceLink>>
 where
     S: DeviceKeyStore + Send + Sync + 'static,
 {
     let source = StoredSource::new(RecordFile::in_dir(layout.root()), store);
-    match DeviceLink::new(Box::new(source), LinkOptions::default()) {
-        Ok(link) => Arc::new(link),
-        // The connection's runtime could not start: the app works without a hub connection, and says so.
-        Err(_) => Arc::new(NoTransport),
-    }
+    DeviceLink::new(Box::new(source), LinkOptions::default())
+        .ok()
+        .map(Arc::new)
+}
+
+/// The hub requests' side of [`protected_link`].
+pub fn protected_transport<P>(layout: &Layout, protector: P) -> Arc<dyn HubTransport>
+where
+    P: Protector + Send + Sync + 'static,
+{
+    transport_over(protected_link(layout, protector))
+}
+
+/// The hub requests' side of [`stored_link`].
+pub fn link_transport<S>(layout: &Layout, store: S) -> Arc<dyn HubTransport>
+where
+    S: DeviceKeyStore + Send + Sync + 'static,
+{
+    transport_over(stored_link(layout, store))
 }
 
 /// What the hub serves, for the template bundle's delivery (§14.1): the version of `GET /v1/templates`, "none
@@ -193,6 +219,24 @@ mod tests {
         // The controls' hub side.
         let side: Arc<dyn HubSide> = hub.clone();
         assert_eq!(side.cancel_jobs_on("node_1"), Err(HubError::NotAvailable));
+    }
+
+    #[test]
+    fn the_window_s_transport_and_the_hub_client_share_one_connection() {
+        // No P2PC folder: no connection, and a client that answers `not_available`.
+        assert!(device_link(None).is_none());
+        assert_eq!(hub_client_over(None).served_bundle(), Err(HubError::NotAvailable));
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let layout = Layout::new(dir.path());
+        std::fs::create_dir_all(layout.root()).expect("the P2PC dir");
+        let link = stored_link(&layout, EmptyStore::default()).expect("the connection's runtime");
+        let hub = hub_client_over(Some(Arc::clone(&link)));
+        // The client holds this connection, not a second one: the window's transport gets the other handle.
+        assert_eq!(Arc::strong_count(&link), 2);
+        let _bridge = crate::bridge::Bridge::new(Some(Arc::clone(&link)));
+        assert_eq!(Arc::strong_count(&link), 3);
+        hub.close();
     }
 
     #[test]

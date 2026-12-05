@@ -60,6 +60,31 @@ pub const COMMANDS: &[&str] = &[
     "set_update_checks",
     // "Update now", "Tonight at 03:00" or "Later" for the distro (§14.2).
     "distro_upgrade",
+    // The web app's device transport over the app's own device connection (T2-48, D3): `apps/web`'s `tauri.ts`. The
+    // window names its session and what it holds by number; the key and the hub stay in Rust (`bridge`).
+    "device_open",
+    "device_close",
+    "device_connect",
+    "device_status_changed",
+    // A request to the hub, and its answer's body.
+    "device_request",
+    "device_body_chunk",
+    "device_body_bytes",
+    // A job's service port (§7.4).
+    "device_port_open",
+    "device_port_read",
+    "device_port_write",
+    "device_port_shutdown",
+    "device_port_close",
+    // A request whose body is sent piece by piece (an upload).
+    "device_upload_start",
+    "device_upload_write",
+    "device_upload_answer",
+    "device_upload_abort",
+    // A phone-assisted join (§5.4, T2-44).
+    "device_join",
+    "device_join_step",
+    "device_join_close",
     // The uninstaller's cleanup (§8.7, T2-45). Registered only in the `--uninstall-cleanup` app, never in the normal
     // one, so the normal window cannot start an uninstall.
     "uninstall_view",
