@@ -135,7 +135,44 @@ export const READY_NOTE = "Your PCs and your phones show in this window.";
 
 // --- The join flow (§5.4, T2-44) ---
 
-export const JOIN_COMING_SOON = "Joining a cloud from another PC comes in a later version of the app.";
+/** What the window says while one of the join's actions runs. */
+export const JOIN_ACTIONS = {
+  making: "Making an invite…",
+  joining: "Joining your cloud…",
+  starting: "Starting P2PC on this PC…",
+} as const;
+
+export const JOIN_QR_LABEL = "QR code to add this PC to your cloud";
+export const JOIN_SCAN =
+  "Scan this code with your paired phone, then tap “Add this PC”. The code is valid for 15 minutes.";
+/** §5.4 step 4: with the approval phrase. */
+export const JOIN_APPROVAL_WORDS = "Your hub PC will show these words";
+export const JOIN_APPROVE_ON_HUB = "Approve this PC in the P2PC app on your hub PC.";
+/** §5.4 step 7: with the hub phrase, before "Join". */
+export const JOIN_COMPARE = "Your phone shows a phrase too: join only if it is the same.";
+export const JOIN_ONLY_IF_APPROVED = "Join only if you approved this PC on your hub PC";
+/** §5.4 step 6: a join token for another hub than the phone's `InviteOpen` named. */
+export const JOIN_HUB_MISMATCH = "This invite is for another cloud: do not join";
+export const JOIN_EXPIRED = "The invite has expired.";
+export const JOIN_STOPPED = "The invite was closed.";
+
+/** The hub's name as the phone sent it (§5.4 step 6): the owner's own words, shown as text. */
+export function joinCloudName(name: string): string {
+  return `Cloud: ${name}`;
+}
+
+/** §5.4 "Fallback: invite text": the new PC's "Paste invite" field. */
+export const PASTE_INVITE_LABEL = "Paste invite";
+export const PASTE_INVITE_HINT = "No phone at hand? Paste an invite copied on your hub PC (“Add a PC”).";
+
+/** A pasted invite joined this PC: its node waits for the owner's confirmation before it takes work (§5.4, §5.5). */
+export const JOINED = "This PC has joined your cloud.";
+export const NODE_PHRASE_WORDS = "Your hub PC shows this PC with these words:";
+export const START_SHARING_ASKS = "This PC takes work from your cloud once you start sharing.";
+export const JOIN_DONE = "This PC has joined your cloud and shares what you chose.";
+
+/** First run is over on a PC that joined, and it waits for "Start sharing" on the join screen. */
+export const JOINED_FINISH = "This PC has joined your cloud: start sharing to finish.";
 
 // --- This PC, after first run (§8.4) ---
 

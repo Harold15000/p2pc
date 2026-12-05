@@ -628,6 +628,20 @@ code {
   resize: vertical;
 }
 
+/* An invite text (§5.4 "Fallback"): "Paste invite" on a PC that joins, and "Copy invite" on the hub PC. */
+.pc-invite-text {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  resize: vertical;
+  overflow-wrap: anywhere;
+}
+
 /* Step 5's pairing QR code: dark on white in both colour schemes, sharp at any size. */
 .pc-qr {
   display: block;

@@ -8,6 +8,7 @@
 import type { Invoke } from "../transport/tauri";
 import type {
   ControlView,
+  JoinView,
   Settings,
   SetupView,
   ShareView,
@@ -78,6 +79,19 @@ export function setupView(overrides: Partial<SetupView> = {}): SetupView {
   };
 }
 
+export function joinView(overrides: Partial<JoinView> = {}): JoinView {
+  return {
+    phase: "idle",
+    qr: null,
+    approval_phrase: null,
+    hub_phrase: null,
+    hub_name: null,
+    node_phrase: null,
+    error: null,
+    ...overrides,
+  };
+}
+
 export function updateView(overrides: Partial<UpdateView> = {}): UpdateView {
   return {
     configured: true,
@@ -102,6 +116,8 @@ export class FakeApp {
   /** `null`: not the hub PC, which the app refuses with `not_allowed`. */
   webAccess: WebAccessView | null = null;
   updates: UpdateView = updateView();
+  /** The "Join my cloud" screen: every `join_*` command answers it, unless `answers` says otherwise. */
+  join: JoinView = joinView();
   uninstall: UninstallView = {
     role: "joined",
     hub_consequence: null,
@@ -165,6 +181,7 @@ export class FakeApp {
         return null;
       default:
         if (command.startsWith("setup_")) return this.setup;
+        if (command.startsWith("join_")) return this.join;
         throw `command ${command} not found`;
     }
   }

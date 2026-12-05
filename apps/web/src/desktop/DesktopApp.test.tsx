@@ -9,7 +9,17 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { HashRouter } from "../shell/router";
 import { buttonIn, buttonsIn, settle, until } from "../testing/dom-wait";
-import { FakeApp, HOSTILE, ManualTicks, control, setupView, shareView, statusView, updateView } from "../testing/fake-app";
+import {
+  FakeApp,
+  HOSTILE,
+  ManualTicks,
+  control,
+  joinView,
+  setupView,
+  shareView,
+  statusView,
+  updateView,
+} from "../testing/fake-app";
 import type { DeviceConnection } from "../transport/types";
 import type { DesktopContext, DesktopPageDef, DesktopServices } from "./context";
 import { DesktopApp, STATUS_POLL_MS } from "./DesktopApp";
@@ -17,7 +27,7 @@ import {
   ATTENTION,
   CLOUD_READY,
   CONFIRMATIONS,
-  JOIN_COMING_SOON,
+  JOIN_SCAN,
   SHARE_APPLIED,
   WEB_ACCESS_ORIGIN_LABEL,
   WEB_ACCESS_RELAYS_LABEL,
@@ -137,16 +147,22 @@ describe("the desktop app's shell", () => {
     await shows("Something went wrong. Restart P2PC.");
   });
 
-  it("opens the join page from first run's step 4, which says the join comes later, and goes back", async () => {
+  it("opens the join screen from first run's step 4, which makes an invite at once, and Cancel goes back", async () => {
     app.status = statusView({ state: "setup", label: "Setting up", controls: [] });
     app.setup = setupView({ step: "create_or_join" });
+    app.answers.set("join_start", () => {
+      app.join = joinView({ phase: "waiting", qr: { size: 1, rows: ["1"] } });
+      return app.join;
+    });
     mount();
     await shows("Create my cloud");
     buttonIn(root, "Join my cloud").click();
-    await shows(JOIN_COMING_SOON);
+    await shows(JOIN_SCAN);
     expect(location.hash).toBe("#/join");
-    buttonIn(root, "Back").click();
+    expect(app.argsOf("join_start")).toHaveLength(1);
+    buttonIn(root, "Cancel").click();
     await shows("Create my cloud");
+    expect(app.argsOf("join_cancel").length).toBeGreaterThan(0);
   });
 
   it("names every page of the desktop app by its route", () => {
