@@ -11,12 +11,12 @@ import { serverOf } from "../hub/session";
 import type { AppContext } from "../shell/context";
 import type { PageDef, PageProps } from "../shell/pages";
 import { VerifyHelp } from "../ui/help";
-import { FORGET_LOCALLY_WARNING, type ForgetMessage, forgetMessage } from "../ui/messages";
+import { FORGET_LOCALLY_WARNING, type ForgetMessage, displayHubName, forgetMessage } from "../ui/messages";
 
 function SettingsPage({ app }: PageProps): JSX.Element {
   const device = app.device;
   const server = serverOf(app.state);
-  const hubName = server?.hubName ?? device?.paired?.hubName ?? "";
+  const hubName = displayHubName(server?.hubName ?? device?.paired?.hubName);
   return (
     <div class="settings">
       <h1>Settings</h1>

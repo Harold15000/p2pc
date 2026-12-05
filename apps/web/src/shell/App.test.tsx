@@ -238,6 +238,23 @@ describe("/pair (§9.2, §9.3)", () => {
     expect(hub.pairs[0]?.platform).toBe("Android Chrome");
   });
 
+  it("shows a hub that nobody named as \"your cloud\" once paired (§5.3 step 3)", async () => {
+    hub.name = "";
+    render(h(App, { services: services({ ticket: hub.ticket() }) }), root);
+    await until(() => text().includes("Paired with your cloud"), "pairing");
+    expect(root.querySelector("main h1")?.textContent).toBe("Paired with your cloud");
+    expect(root.querySelector(".topbar .hub-name")?.textContent).toBe("Your cloud");
+  });
+
+  it("tells a browser that is already paired with a hub that nobody named which cloud it is paired with", async () => {
+    hub.name = "";
+    await pairedBefore();
+    window.history.replaceState(null, "", "/#/pair");
+    render(h(App, { services: services() }), root);
+    await until(() => text().includes("This browser is paired"), "the page");
+    expect(text()).toContain("It is paired with your cloud.");
+  });
+
   it("offers Install after pairing in an Android tab", async () => {
     let installs = 0;
     const offer = { prompt: async () => void installs++ };
@@ -335,6 +352,21 @@ describe("/settings (§9.2)", () => {
     expect(text()).toContain("Phone");
     expect(text()).toContain("templates:launch");
     expect(text()).toContain("How to verify this app");
+  });
+
+  it("shows a hub that nobody named as \"your cloud\", and says it is the cloud it forgets (§5.3 step 3)", async () => {
+    hub.name = "";
+    await pairedBefore();
+    window.history.replaceState(null, "", "/#/settings");
+    render(h(App, { services: services() }), root);
+    await until(() => text().includes("https://relay.example.com/"), "the hub's answer");
+    const terms = [...root.querySelectorAll("main dt")];
+    const pairedWith = terms.find((dt) => dt.textContent === "Paired with")?.nextElementSibling;
+    expect(pairedWith?.textContent).toBe("your cloud");
+    expect(root.querySelector(".topbar .hub-name")?.textContent).toBe("Your cloud");
+    button("Forget this cloud").click();
+    await until(() => text().includes("Yes, forget this cloud"), "the confirmation");
+    expect(text()).toContain("this browser will forget your cloud.");
   });
 
   it("forgets this cloud: the hub revokes the device and the browser forgets it", async () => {

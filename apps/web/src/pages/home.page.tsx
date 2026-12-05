@@ -11,7 +11,16 @@ import { type Poll, usePoll } from "../cloud/poll";
 import { serverOf } from "../hub/session";
 import type { PageDef, PageProps } from "../shell/pages";
 import { hashOf } from "../shell/router";
-import { jobStateWords, pcGpus, pcOnline, pcSharing, queuedReason, readFailed, stateLabel } from "../ui/messages";
+import {
+  displayHubName,
+  jobStateWords,
+  pcGpus,
+  pcOnline,
+  pcSharing,
+  queuedReason,
+  readFailed,
+  stateLabel,
+} from "../ui/messages";
 
 const EVERY_MS = 30_000;
 
@@ -28,7 +37,7 @@ function templatePage(ui: Template["ui"]): string | null {
 }
 
 function HomePage({ app }: PageProps): JSX.Element {
-  const hubName = serverOf(app.state)?.hubName ?? app.device?.paired?.hubName ?? "";
+  const hubName = displayHubName(serverOf(app.state)?.hubName ?? app.device?.paired?.hubName, { capitalized: true });
   const nodes = usePoll(app, (api) => api.nodes(), EVERY_MS);
   const services = usePoll(app, (api) => api.liveJobs("service"), EVERY_MS);
   const templates = usePoll(app, (api) => api.templates(), EVERY_MS);

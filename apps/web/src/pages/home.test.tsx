@@ -35,6 +35,14 @@ describe("home (§9.2)", () => {
     expect(page.root.querySelector("main .hub-state")?.textContent).toBe("Online");
   });
 
+  it("shows a hub that nobody named as \"your cloud\" (§5.3 step 3)", async () => {
+    const page = await home((_cloud, hub) => {
+      hub.name = "";
+    });
+    expect(page.root.querySelector("main h1")?.textContent).toBe("Your cloud");
+    expect(page.root.querySelector(".topbar .hub-name")?.textContent).toBe("Your cloud");
+  });
+
   it("shows each PC: whether it is online, sharing or paused, and its GPU", async () => {
     const page = await home((cloud) => {
       cloud.nodes.push(gpuNode({ name: "gaming-pc" }), cpuNode({ name: "office-pc", state: "offline" }));

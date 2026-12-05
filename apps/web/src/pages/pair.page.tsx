@@ -13,7 +13,7 @@ import { ticketFromScan } from "../pairing/ticket";
 import type { AppContext } from "../shell/context";
 import type { PageDef, PageProps } from "../shell/pages";
 import { OwnCopyHelp } from "../ui/help";
-import { SAFARI_MAY_FORGET, pairMessage } from "../ui/messages";
+import { SAFARI_MAY_FORGET, displayHubName, pairMessage } from "../ui/messages";
 import { QrScanner } from "../ui/QrScanner";
 
 type Refusal = Exclude<PairOutcome, { kind: "paired" }>;
@@ -186,7 +186,7 @@ function Paired(props: { app: AppContext; hubName: string; inSafariTab: boolean 
   const offer = app.installOffer;
   return (
     <section>
-      <h1>Paired with {props.hubName}</h1>
+      <h1>Paired with {displayHubName(props.hubName)}</h1>
       {props.inSafariTab && <p class="warning">{SAFARI_MAY_FORGET}</p>}
       {offer !== null && !app.platform.standalone && (
         <div class="row">
@@ -229,7 +229,7 @@ function AlreadyPaired({ app }: { app: AppContext }): JSX.Element {
     <section>
       <h1>This browser is paired</h1>
       <p>
-        It is paired with {app.device?.paired?.hubName ?? ""}. To pair it with another cloud, use Forget this cloud in
+        It is paired with {displayHubName(app.device?.paired?.hubName)}. To pair it with another cloud, use Forget this cloud in
         Settings first.
       </p>
       <p>
