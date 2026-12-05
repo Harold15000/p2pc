@@ -101,4 +101,28 @@ mod tests {
                 .any(|i| i.stdin_bytes() == Some(&b"{\"bundle_version\":5}"[..]))
         );
     }
+
+    /// R-12 (S-8): CI runs this crate's gates, so the tests of SI-H2-15 (`artifact`) and SI-H2-22 (`web`) run on every
+    /// change. The crate is outside the root workspace, so no other job runs them. A change that drops the job fails
+    /// here, in the gates that are also run by hand.
+    #[test]
+    fn ci_runs_the_desktop_crate_s_gates() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.github/workflows/ci.yml");
+        let ci = std::fs::read_to_string(&path).unwrap();
+        let job = ci.split("\n  desktop:\n").nth(1).expect("a `desktop` job in ci.yml");
+        // The job's lines, up to the blank line before the next job.
+        let job = job.split("\n\n").next().unwrap_or_default();
+        assert!(
+            job.lines().any(|l| l.trim() == "- run: apps/desktop/check.sh"),
+            "the job runs the gates, without `--app`: {job}"
+        );
+        assert!(
+            job.contains("cargo install --locked cargo-deny --version "),
+            "with the cargo-deny the script calls: {job}"
+        );
+        assert!(
+            !job.lines().any(|l| l.trim_start().starts_with("if:")),
+            "never skipped: {job}"
+        );
+    }
 }

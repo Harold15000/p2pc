@@ -3,7 +3,8 @@
 #
 # Gates of the desktop app crate (apps/desktop/src-tauri, crate `p2pc-desktop`). The crate is its own workspace,
 # excluded from the root one, because its Tauri glue (feature `app`) needs a webview toolkit (WebKitGTK on Linux,
-# WebView2 on Windows). Not run by CI (H2 T2-42); run it by hand before a change to apps/desktop is merged.
+# WebView2 on Windows). CI's `desktop` job runs it without `--app` (.github/workflows/ci.yml); run it with `--app` by
+# hand, on a machine with the webview toolkit, before a change to the Tauri glue is merged.
 #
 # Usage:
 #   apps/desktop/check.sh          fmt, clippy, tests and cargo-deny without the Tauri glue (any machine)
