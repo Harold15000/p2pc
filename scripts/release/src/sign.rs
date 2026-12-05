@@ -16,14 +16,14 @@
 //! ([`crate::verify`]).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use minisign::{PublicKey, SecretKey};
 use web_manifest::manifest::{MANIFEST_PATH, SIGNATURE_PATH};
 
 use crate::channel::{ChannelError, latest_json, templates_latest, to_json};
-use crate::plan::{LATEST_JSON, TEMPLATES_JSON, TEMPLATES_LATEST_JSON};
-use crate::staging::{ASSETS, CHANNEL, Release, StageError, WEB, signature_names, write_sums};
+use crate::plan::{LATEST_JSON, Plan, TEMPLATES_JSON, TEMPLATES_LATEST_JSON};
+use crate::staging::{ASSETS, CHANNEL, Release, StageError, WEB, signature_names, tool, write_sums};
 use crate::updater::sign_artifact;
 use crate::verify::{Verified, VerifyError, verify_release};
 
@@ -49,8 +49,70 @@ pub enum SignError {
     Channel(#[from] ChannelError),
     #[error("the signed release does not verify: {0}")]
     Verify(#[from] VerifyError),
+    #[error(
+        "{} has no tag {tag}: sign in a checkout of the repository that has the release's tag (git fetch --tags)",
+        checkout.display()
+    )]
+    NoTag { tag: String, checkout: PathBuf },
+    #[error(
+        "the release was built from commit {built}, but its tag {tag} is commit {tagged} in {}: the release is \
+         another run's, or the tag moved after the build. Download the release of the run that built {tagged}",
+        checkout.display()
+    )]
+    OtherCommit {
+        tag: String,
+        built: String,
+        tagged: String,
+        checkout: PathBuf,
+    },
+    #[error("cannot read the tag {tag} in {}: {reason}", checkout.display())]
+    Git {
+        tag: String,
+        checkout: PathBuf,
+        reason: String,
+    },
     #[error("{0}")]
     Io(String),
+}
+
+/// Checks that the release was built from the commit its tag names in the release manager's checkout at `checkout`
+/// (`git rev-parse <tag>^{commit}`): a release downloaded from another run, or built before the tag moved, is refused.
+/// Git runs without the caller's environment, so the key's password never reaches it.
+pub fn check_source(plan: &Plan, checkout: &Path) -> Result<(), SignError> {
+    let tag = &plan.tag;
+    let git_error = |reason: String| SignError::Git {
+        tag: tag.clone(),
+        checkout: checkout.to_owned(),
+        reason,
+    };
+    let out = tool("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/tags/{tag}^{{commit}}"))
+        .output()
+        .map_err(|e| git_error(format!("cannot run git: {e}")))?;
+    match out.status.code() {
+        Some(0) => {}
+        // `--verify --quiet`: no such tag.
+        Some(1) => {
+            return Err(SignError::NoTag {
+                tag: tag.clone(),
+                checkout: checkout.to_owned(),
+            });
+        }
+        _ => return Err(git_error(String::from_utf8_lossy(&out.stderr).trim().to_owned())),
+    }
+    let tagged = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if tagged != plan.commit {
+        return Err(SignError::OtherCommit {
+            tag: tag.clone(),
+            built: plan.commit.clone(),
+            tagged,
+            checkout: checkout.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, SignError> {
@@ -118,8 +180,76 @@ mod tests {
 
     use super::*;
     use crate::channel::{LatestJson, TemplatesLatest, from_json};
-    use crate::staging::SHA256SUMS;
     use crate::staging::tests::Fixture;
+    use crate::staging::{SHA256SUMS, tool};
+
+    /// Git in `dir`, without the caller's configuration.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = tool("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=release-test",
+                "-c",
+                "user.email=release-test@example.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn a_release_is_signed_only_where_its_tag_is_the_commit_it_was_built_from() {
+        let f = Fixture::new();
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        fs::write(repo.path().join("README"), "a release\n").unwrap();
+        git(repo.path(), &["add", "README"]);
+        git(repo.path(), &["commit", "-q", "-m", "a release"]);
+        let built = git(repo.path(), &["rev-parse", "HEAD"]);
+        let mut plan = f.plan.clone();
+        plan.commit = built.clone();
+
+        // The release manager's checkout does not have the tag.
+        let err = check_source(&plan, repo.path()).unwrap_err();
+        assert!(
+            matches!(&err, SignError::NoTag { tag, .. } if *tag == plan.tag),
+            "{err}"
+        );
+
+        git(repo.path(), &["tag", &plan.tag]);
+        check_source(&plan, repo.path()).unwrap();
+
+        // The tag moved after the build, or the release is another run's: refused.
+        fs::write(repo.path().join("README"), "the tag moved\n").unwrap();
+        git(repo.path(), &["commit", "-q", "-am", "the tag moved"]);
+        git(repo.path(), &["tag", "-f", &plan.tag]);
+        let moved = git(repo.path(), &["rev-parse", "HEAD"]);
+        let err = check_source(&plan, repo.path()).unwrap_err();
+        assert!(
+            matches!(&err, SignError::OtherCommit { built: b, tagged, .. } if *b == built && *tagged == moved),
+            "{err}"
+        );
+
+        // An annotated tag names its commit too.
+        git(
+            repo.path(),
+            &["tag", "-f", "-a", "-m", "the release", &plan.tag, &built],
+        );
+        check_source(&plan, repo.path()).unwrap();
+
+        let err = check_source(&plan, &repo.path().join("missing")).unwrap_err();
+        assert!(matches!(err, SignError::Git { .. }), "{err}");
+    }
 
     #[test]
     fn signing_writes_the_signatures_and_the_channel_files() {

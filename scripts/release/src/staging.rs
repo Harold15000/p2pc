@@ -647,7 +647,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::authenticode::tests::pe;
-    use crate::plan::tests::{BASE, ORIGIN, repo};
+    use crate::plan::tests::{BASE, COMMIT, ORIGIN, repo};
     use crate::plan::{PlanInputs, make_plan};
     use crate::standins::tests::{templates_dir, versions};
     use crate::standins::{StandIns, write_stand_ins};
@@ -687,6 +687,8 @@ pub(crate) mod tests {
                     image_sha256: &image_sha,
                     source_date_epoch: 1_764_900_000,
                     authenticode: false,
+                    commit: COMMIT,
+                    ci_run_id: Some(4_242),
                 },
                 root.path(),
             )

@@ -217,11 +217,12 @@ jobs:
           if [ "$AUTHENTICODE" = enabled ]; then authenticode=(--authenticode); fi
           mkdir -p out/plan
           printf '%s\n' "$RELEASE_PUBLIC_KEY" >"$RUNNER_TEMP/release.pub"
+          # The commit and the run go into the plan: `sign` refuses a release whose tag is another commit.
           target/release/release-pipeline plan --tag "$GITHUB_REF_NAME" \
             --download-base "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download" \
             --public-key "$RUNNER_TEMP/release.pub" --web-origin "$WEB_ORIGIN" --web-manifest in/web/web-manifest.json \
             --image "${images[0]}" --source-date-epoch "$(git log -1 --format=%ct)" "${authenticode[@]}" \
-            --out out/plan/plan.json
+            --commit "$(git rev-parse HEAD)" --ci-run-id "$GITHUB_RUN_ID" --out out/plan/plan.json
           target/release/release-pipeline app-env --plan out/plan/plan.json >out/plan/app.env
           cat out/plan/app.env
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

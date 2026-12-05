@@ -137,6 +137,12 @@ pub struct Plan {
     pub version: Version,
     pub tag: String,
     pub channel: Channel,
+    /// The commit the release is built from, in lowercase hex: `sign` refuses the release unless its tag is this
+    /// commit in the release manager's checkout.
+    pub commit: String,
+    /// The CI run that built the release (`GITHUB_RUN_ID`), which the release manager downloads it from; none for a
+    /// dry run.
+    pub ci_run_id: Option<u64>,
     /// The time of the release's commit: the builds' `SOURCE_DATE_EPOCH`, the signatures' timestamp and
     /// `latest.json`'s `pub_date`, so that signing twice gives the same files.
     pub source_date_epoch: i64,
@@ -184,6 +190,8 @@ pub enum PlanError {
          --version {tracked}, as the release workflow does"
     )]
     ImageNotTracked { image: String, tracked: Version },
+    #[error("{0:?} is not a commit as `git rev-parse HEAD` prints it: 40 (or 64) hex digits")]
+    BadCommit(String),
     #[error("plan.json: {0}")]
     Json(String),
 }
@@ -202,11 +210,17 @@ pub struct PlanInputs<'a> {
     pub image_sha256: &'a str,
     pub source_date_epoch: i64,
     pub authenticode: bool,
+    /// The commit the release is built from (`git rev-parse HEAD` in CI's checkout of the tag).
+    pub commit: &'a str,
+    /// The CI run that builds the release, if any.
+    pub ci_run_id: Option<u64>,
 }
 
 /// The values a plan is derived from, once checked.
 struct Primary {
     version: Version,
+    commit: String,
+    ci_run_id: Option<u64>,
     authenticode: bool,
     source_date_epoch: i64,
     download_base: String,
@@ -230,6 +244,9 @@ fn plan_of(p: Primary) -> Result<Plan, PlanError> {
             min_hub_version: p.web_min_hub_version,
             hub: p.version,
         });
+    }
+    if !matches!(p.commit.len(), 40 | 64) || !p.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PlanError::BadCommit(p.commit));
     }
     let image_version = image_version(&p.image_file).ok_or_else(|| PlanError::BadImageName(p.image_file.clone()))?;
     if !is_hex_sha256(&p.image_sha256) {
@@ -266,6 +283,8 @@ fn plan_of(p: Primary) -> Result<Plan, PlanError> {
         version: p.version,
         tag,
         channel,
+        commit: p.commit.to_ascii_lowercase(),
+        ci_run_id: p.ci_run_id,
         source_date_epoch: p.source_date_epoch,
         authenticode: p.authenticode,
         download_base: p.download_base,
@@ -282,6 +301,8 @@ pub fn make_plan(inputs: &PlanInputs<'_>, root: &Path) -> Result<Plan, PlanError
         WebManifest::from_canonical_json(inputs.web_manifest).map_err(|e| PlanError::WebManifest(e.to_string()))?;
     let semantic = |text: &str| Version::parse(text).map_err(|e| PlanError::WebManifest(format!("{text:?}: {e}")));
     let plan = plan_of(Primary {
+        commit: inputs.commit.to_owned(),
+        ci_run_id: inputs.ci_run_id,
         authenticode: inputs.authenticode,
         source_date_epoch: inputs.source_date_epoch,
         download_base: download_base(inputs.download_base)?,
@@ -375,6 +396,8 @@ impl Plan {
     pub fn check(&self) -> Result<(), PlanError> {
         let remade = plan_of(Primary {
             version: self.version.clone(),
+            commit: self.commit.clone(),
+            ci_run_id: self.ci_run_id,
             authenticode: self.authenticode,
             source_date_epoch: self.source_date_epoch,
             download_base: download_base(&self.download_base)?,
@@ -416,6 +439,8 @@ pub(crate) mod tests {
     pub(crate) const BASE: &str = "https://releases.example.invalid/p2pc/releases/download";
     pub(crate) const ORIGIN: &str = "https://web.example.invalid";
     pub(crate) const IMAGE_SHA: &str = "4f1c0e7e9a4b7d1f0c2e3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d";
+    /// A release's commit, as `git rev-parse HEAD` prints it.
+    pub(crate) const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     pub(crate) fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
@@ -471,6 +496,53 @@ pub(crate) mod tests {
             image_sha256: IMAGE_SHA,
             source_date_epoch: 1_764_900_000,
             authenticode: false,
+            commit: COMMIT,
+            ci_run_id: Some(4_242),
+        }
+    }
+
+    #[test]
+    fn the_plan_records_the_commit_and_the_ci_run_it_is_built_from() {
+        let pair = KeyPair::generate_unencrypted_keypair().unwrap();
+        let web = manifest("0.1.0", "0.1.0");
+        let root = repo("0.2.0-beta.1");
+        let base = inputs("v0.2.0-beta.1", &pair.pk, &web);
+        let plan = make_plan(&base, root.path()).unwrap();
+        assert_eq!(plan.commit, COMMIT);
+        assert_eq!(plan.ci_run_id, Some(4_242));
+        assert_eq!(Plan::from_json(&plan.to_json().unwrap()).unwrap(), plan);
+
+        // A dry run has no CI run; a SHA-256 repository's commits are 64 digits; the digits are kept in lowercase.
+        let upper = COMMIT.to_ascii_uppercase();
+        let long = "ab".repeat(32);
+        for (commit, ci_run_id, recorded) in [
+            (COMMIT, None, COMMIT),
+            (upper.as_str(), Some(1), COMMIT),
+            (long.as_str(), Some(1), long.as_str()),
+        ] {
+            let plan = make_plan(
+                &PlanInputs {
+                    commit,
+                    ci_run_id,
+                    ..base
+                },
+                root.path(),
+            )
+            .unwrap();
+            assert_eq!((plan.commit.as_str(), plan.ci_run_id), (recorded, ci_run_id));
+        }
+
+        let short = &COMMIT[..39];
+        for bad in [
+            "",
+            "HEAD",
+            "v0.2.0-beta.1",
+            short,
+            &"g".repeat(40),
+            &format!("{COMMIT} "),
+        ] {
+            let err = make_plan(&PlanInputs { commit: bad, ..base }, root.path()).unwrap_err();
+            assert!(matches!(err, PlanError::BadCommit(_)), "{bad:?}: {err}");
         }
     }
 

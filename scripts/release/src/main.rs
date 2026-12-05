@@ -6,12 +6,12 @@
 //! ```text
 //! release-pipeline preflight --tag v<version> --download-base <url> [--repo-root <dir>] [--world <dir>]
 //! release-pipeline plan     --tag v<version> --download-base <url> --public-key <file> --web-origin <url>
-//!                           --web-manifest <file> --image <file> --source-date-epoch <n> [--authenticode]
-//!                           [--repo-root <dir>] --out <plan.json>
+//!                           --web-manifest <file> --image <file> --source-date-epoch <n> --commit <sha>
+//!                           [--ci-run-id <id>] [--authenticode] [--repo-root <dir>] --out <plan.json>
 //! release-pipeline app-env  --plan <plan.json>
 //! release-pipeline stage    --plan <plan.json> --app-env <file> --installer <file> --image <file>
 //!                           --linux-dist <dir> --web-dist <dir> --templates <file> --out <dir>
-//! release-pipeline sign     --release <dir> --secret-key <file> [--password-env <VAR>]
+//! release-pipeline sign     --release <dir> --secret-key <file> [--password-env <VAR>] [--repo-root <dir>]
 //! release-pipeline verify   --release <dir> --public-key <file>
 //! release-pipeline deploy-web --release <dir> --public-key <file> --to <dir>
 //! release-pipeline check-web  --release <dir> --public-key <file> [--world <dir>]
@@ -37,7 +37,7 @@ use release_pipeline::deployed::check_deployed_web;
 use release_pipeline::plan::{Plan, PlanInputs, make_plan};
 use release_pipeline::preflight::preflight;
 use release_pipeline::publish::{DirReleases, GhReleases, Releases, check_published, publish};
-use release_pipeline::sign::sign_release;
+use release_pipeline::sign::{check_source, sign_release};
 use release_pipeline::staging::{Release, StageInputs, WEB, render_env, sha256_file, stage, walk_files};
 use release_pipeline::standins::{StandInVersions, write_stand_ins};
 use release_pipeline::verify::verify_release;
@@ -108,6 +108,12 @@ enum Command {
         /// The release commit's time (`git log -1 --format=%ct <tag>`).
         #[arg(long)]
         source_date_epoch: i64,
+        /// The commit the release is built from (`git rev-parse HEAD` in a checkout of the tag); `sign` checks it.
+        #[arg(long)]
+        commit: String,
+        /// The CI run that builds the release (`GITHUB_RUN_ID`).
+        #[arg(long)]
+        ci_run_id: Option<u64>,
         /// The installer will be Authenticode-signed (§14.4): required for a stable release.
         #[arg(long)]
         authenticode: bool,
@@ -146,7 +152,7 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Sign a staged release with the release key, then verify it.
+    /// Sign a staged release with the release key, then verify it; only if its tag is the commit it was built from.
     Sign {
         #[arg(long)]
         release: PathBuf,
@@ -156,6 +162,9 @@ enum Command {
         /// The environment variable that holds the key's password, for an encrypted key.
         #[arg(long)]
         password_env: Option<String>,
+        /// The release manager's checkout of the repository, where the release's tag must be the plan's commit.
+        #[arg(long, default_value = ".")]
+        repo_root: PathBuf,
     },
     /// Verify a signed release as the app and the hub will.
     Verify {
@@ -278,6 +287,11 @@ fn create_new(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// `, CI run <id>`, or nothing for a release CI did not build.
+fn ci_run(id: Option<u64>) -> String {
+    id.map(|id| format!(", CI run {id}")).unwrap_or_default()
+}
+
 /// The world a step reads: the dry run's directory, or HTTPS.
 fn world(arg: &WorldArg, release: &Release) -> Result<Box<dyn RangeFetch>> {
     Ok(match &arg.world {
@@ -338,6 +352,8 @@ fn run(command: Command) -> Result<()> {
             web_manifest,
             image,
             source_date_epoch,
+            commit,
+            ci_run_id,
             authenticode,
             out,
         } => {
@@ -368,14 +384,18 @@ fn run(command: Command) -> Result<()> {
                     image_sha256: &image_sha256,
                     source_date_epoch,
                     authenticode,
+                    commit: &commit,
+                    ci_run_id,
                 },
                 &repo_root,
             )?;
             create_new(&out, &plan.to_json()?, false)?;
             eprintln!(
-                "release-pipeline: planned {} ({} channel): web {} at {}, node image {} ({}), into {}",
+                "release-pipeline: planned {} ({} channel) from commit {}{}: web {} at {}, node image {} ({}), into {}",
                 plan.tag,
                 plan.channel,
+                plan.commit,
+                ci_run(plan.ci_run_id),
                 plan.web.version,
                 plan.web.origin,
                 plan.image.version,
@@ -422,12 +442,20 @@ fn run(command: Command) -> Result<()> {
             release,
             secret_key: key_file,
             password_env,
+            repo_root,
         } => {
+            let plan = Release::load(&release)?.plan;
+            check_source(&plan, &repo_root)?;
             let key = secret_key(&key_file, password_env.as_deref())?;
             let verified = sign_release(&release, &key)?;
             eprintln!(
-                "release-pipeline: signed and verified {} (web {}, bundle {}, node image {})",
-                verified.version, verified.web_version, verified.bundle_version, verified.image_sha256
+                "release-pipeline: signed and verified {} of commit {}{} (web {}, bundle {}, node image {})",
+                verified.version,
+                plan.commit,
+                ci_run(plan.ci_run_id),
+                verified.web_version,
+                verified.bundle_version,
+                verified.image_sha256
             );
         }
         Command::Verify {

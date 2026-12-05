@@ -105,20 +105,30 @@ mkdir -p "$out"
 key="$out/key"
 pub="$key/release.pub"
 
-# The dry run's copy of the repository: the files a release's versions are read from.
+# The dry run's repository: the files a release's versions are read from, in a git repository of their own whose
+# tags are the releases' (`sign` checks that a release's tag is the commit it was built from).
 mkdir -p "$out/repo/apps/desktop/src-tauri" "$out/repo/deploy/wsl"
 cp "$repo/apps/desktop/src-tauri/tauri.conf.json" "$out/repo/apps/desktop/src-tauri/"
+repo_git() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$out/repo" -c init.defaultBranch=main \
+    -c user.name=dry-run -c user.email=dry-run@example.invalid "$@"
+}
+repo_git init -q
 set_version() {
   sed -E "s/^version = \"[^\"]*\"\$/version = \"$2\"/" "$1"
 }
 
-# The repository at a release: the version files at <version>, the node image at <image version> (a real release
-# tags the commit that carries them).
+# The repository at a release: the version files at <version> and the node image at <image version>, committed and
+# tagged v<version>. Tagging the same version again moves its tag, as a maintainer does when the gate refuses a tag.
 #   repo_at <version> <image version>
 repo_at() {
   set_version "$repo/Cargo.toml" "$1" > "$out/repo/Cargo.toml"
   set_version "$repo/apps/desktop/src-tauri/Cargo.toml" "$1" > "$out/repo/apps/desktop/src-tauri/Cargo.toml"
   printf '%s\n' "$2" > "$out/repo/deploy/wsl/image-version"
+  repo_git add Cargo.toml apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/tauri.conf.json \
+    deploy/wsl/image-version
+  repo_git commit -q -m "v$1, node image $2"
+  repo_git tag -f "v$1" > /dev/null
 }
 
 # The release workflow's gate: the release and its node image are above the channels' releases.
@@ -143,10 +153,10 @@ stand_in() {
 make_release() {
   local tag=$1 dir=$2 installer=$3 image=$4 linux_dist=$5
   shift 5
-  step "$tag: the plan: what the app compiles in"
+  step "$tag: the plan: what the app compiles in, and the commit it is built from"
   "$bin" plan --tag "$tag" --repo-root "$out/repo" --download-base "$download_base" --public-key "$pub" \
     --web-origin "$web_origin" --web-manifest "$web_dist/web-manifest.json" --image "$image" \
-    --source-date-epoch "$epoch" "$@" --out "$dir/plan.json"
+    --source-date-epoch "$epoch" --commit "$(repo_git rev-parse HEAD)" "$@" --out "$dir/plan.json"
 
   step "$tag: the app's build environment (a real release builds the installer with it, on Windows)"
   "$bin" app-env --plan "$dir/plan.json" > "$dir/app.env"
@@ -155,9 +165,9 @@ make_release() {
   "$bin" stage --plan "$dir/plan.json" --app-env "$dir/app.env" --installer "$installer" --image "$image" \
     --linux-dist "$linux_dist" --web-dist "$web_dist" --templates "$templates" --out "$dir/release"
 
-  step "$tag: signing with the (throwaway) release key, offline; it verifies the signed release too"
+  step "$tag: signing with the (throwaway) release key, offline, where $tag is the plan's commit; it verifies too"
   RELEASE_KEY_PASSWORD=$password "$bin" sign --release "$dir/release" --secret-key "$key/release.key" \
-    --password-env RELEASE_KEY_PASSWORD
+    --password-env RELEASE_KEY_PASSWORD --repo-root "$out/repo"
 
   step "$tag: verifying with the public key alone"
   "$bin" verify --release "$dir/release" --public-key "$pub"

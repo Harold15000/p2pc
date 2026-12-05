@@ -87,8 +87,19 @@ fn the_dry_run_publishes_two_releases_into_one_channel_with_a_throwaway_key() {
     for plan in [&first, &second] {
         assert_eq!(plan.channel.as_str(), "beta");
         assert!(plan.version.pre.as_str().starts_with("dryrun"), "{}", plan.version);
+        // The commit its tag names in the dry run's repository, which `sign` checked; no CI run built it.
+        let tagged = Command::new("git")
+            .arg("-C")
+            .arg(out.join("repo"))
+            .args(["rev-parse", "--verify", &format!("refs/tags/{}^{{commit}}", plan.tag)])
+            .output()
+            .unwrap();
+        assert!(tagged.status.success(), "{}", plan.tag);
+        assert_eq!(String::from_utf8(tagged.stdout).unwrap().trim(), plan.commit);
+        assert_eq!(plan.ci_run_id, None);
     }
     assert!(second.version > first.version);
+    assert_ne!(second.commit, first.commit);
     // Each release builds its image, with its own agent and hub, at a higher version: the app keeps a distro whose
     // version is the one it pins (§14.2). The gate refused the second release while it kept the first one's.
     assert!(
