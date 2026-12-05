@@ -191,6 +191,7 @@ pub async fn bind(secret_key: SecretKey, options: &EndpointOptions) -> Result<En
         addrs: options.bind.clone(),
         port: options.port,
         alpns: accepted_alpns(false),
+        limits: None,
     };
     p2pc_net::bind_endpoint(secret_key, &spec).await
 }
