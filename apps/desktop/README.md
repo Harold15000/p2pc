@@ -12,17 +12,23 @@ controls, the install of the `p2pc-node` WSL2 distro (through `crates/p2pc-wsl`)
     (single instance, start in the tray at sign-in), `keystore` (the DPAPI-protected device key, §8.9), `navigation`
     (bundled pages only, links to the system browser), `commands` and `capabilities` (the checks that pin the
     capability, the CSP and the plugin list), `setup/` (first run, §8.2: the flow, `setup.json`, the disk
-    arithmetic, the §8.8 errors, the WSL host over `crates/p2pc-wsl`, the hub API trait), `update/` (§14, §9.6: the
-    update policy, the artifact gate, the web app verification, the template bundle's delivery, the distro's upgrade
-    plan) and `uninstall/` (§8.7: the cleanup the uninstaller runs).
+    arithmetic, the §8.8 errors, the WSL host over `crates/p2pc-wsl`, the hub API trait, the web app's origin and
+    the relays of §10.2, and what the app changes after first run), `device/` (the app's own device connection to
+    its hub, `p2pc/device/1`, and the REST calls it makes), `node/` (§8.4, §8.8: the controls over `crates/p2pc-wsl`
+    and the status poll), `wiring` (the one hub client and the one node that the glue installs), `update/` (§14,
+    §9.6: the update policy, the artifact gate, the web app verification, the template bundle's delivery, the
+    distro's upgrade plan) and `uninstall/` (§8.7: the cleanup the uninstaller runs).
   - The Tauri glue, `src/app.rs` and `src/main.rs`, behind the cargo feature **`app`** (off by default).
   - `tauri.conf.json`, `capabilities/main.json` (the main window gets the app's own commands only), `icons/`
     (placeholders written by `icons/generate.py`), `nsis/hooks.nsh` (the uninstaller runs the cleanup, never during
     an update).
+  - `examples/exe-imports.rs`: the release pipeline's check that a built `.exe` needs no Visual C++ runtime (§14.4).
+    Not part of the app.
 - `ui/`: a placeholder window until the web app build (`apps/web`, T2-31) replaces it (`build.frontendDist`): plain
   HTML and JS modules with no build step. `ui/setup.js` shows first run over the `setup_*` commands; the web app's
   `apps/web/src/desktop/` pages replace it and call the same commands with the same JSON (`SetupView` in
-  `src/setup/flow.rs`).
+  `src/setup/flow.rs`). `ui/node.js` shows what follows first run: the share, the hub PC's web app address and the
+  approval notice.
 - `check.sh`: the crate's gates. CI does not run them (the workspace gates stay green without a webview toolkit).
   `cargo deny` checks licenses, bans and sources on every target, and advisories on Windows only: Tauri's Linux
   stack (GTK, D-Bus through `zbus` 5) brings four "unmaintained" notices with no known vulnerability
@@ -39,6 +45,16 @@ Without the webview toolkit, the `app` glue can still be type-checked and linted
 `pkg-config` that answers every query on `PATH` and run
 `cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --features app -- -D warnings`.
 
+A clean Windows 11 has no Visual C++ runtime, so no built `.exe` may import `VCRUNTIME140.dll` (§14.4). Tauri's
+build script links that runtime statically by default (`build > windows > staticVCRuntime`), and the release
+workflow's app job runs `src-tauri/examples/exe-imports.rs` on the app and the installer: it fails when one of them
+imports a DLL of that runtime. The check reads PE files on any OS, so a cross-built app can be checked on the build
+host:
+
+```sh
+cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml --example exe-imports -- <path to an .exe>…
+```
+
 ## Building the app
 
 Needs the Rust toolchain of `rust-toolchain.toml` and the Tauri 2 prerequisites: on Linux the WebKitGTK 4.1, GTK 3,
@@ -54,7 +70,7 @@ cargo install tauri-cli --version "^2" --locked
 cargo tauri build --features app
 ```
 
-What to expect in this version (T2-42, T2-43):
+What to expect in this version (T2-42, T2-43, T2-45, T2-47):
 
 - The app starts in the state `setup` with a **grey** tray icon and shows first run (§8.2): the welcome and its
   update-check choice (nothing preselected), the checks (with the elevated WSL install and its one reboot), the image
@@ -63,9 +79,22 @@ What to expect in this version (T2-42, T2-43):
 - The node image pin is compiled in from the release's plan (`P2PC_NODE_IMAGE_URL`, `P2PC_NODE_IMAGE_SHA256`, with the
   image's version and `min_server_version`; `scripts/release/README.md`, T2-52). A build without them, as with the
   commands above, says that the image download is not available.
-- Not wired yet: the hub API over the app's device connection (`p2pc-device`, T2-30): "Create my cloud" stops at
-  naming the hub with "not available in this version", and "Add my phone" can only be skipped. "Join my cloud" is
-  T2-44.
+- The app talks to its hub over its own device connection (`p2pc/device/1`), with the DPAPI-protected device key
+  and the hub's address from `setup.json`. On an OS without that key store (Linux) every hub call answers "not
+  available".
+- "Create my cloud" writes the release's web origin (`P2PC_WEB_ORIGIN`) and relay list (n0's public relays in the
+  beta) into the hub's `server.toml` before the hub starts, after checking the list with the hub's relay rules. A
+  build without `P2PC_WEB_ORIGIN`, as with the commands above, creates no cloud and says "not available": no phone
+  could pair with it. "Add my phone" then shows the pairing QR code. "Join my cloud" is T2-44.
+- After first run the controls of §8.4 act on the node: "Pause" and "Resume" run `p2pc-agent share set --paused`,
+  "Stop sharing" and "Turn off my cloud" disable the scheduled task and terminate the distro, "Start sharing" and
+  "Turn on my cloud" start it again, and "Stop sharing this PC" (hub PC) pauses and cancels this node's jobs.
+- Every ten seconds the app reads the node's status. A node removed from its cloud, a hub that cannot be reached
+  (after one minute; after fourteen days the app stops the node for good), a node waiting for approval, and a
+  pause or a stop made outside the app all show in the window and the tray.
+- "What this PC shares" changes the share (`p2pc-agent share set`); the disk share can be kept or lowered. On the
+  hub PC, Settings has the web app's address and the relays (§9.6 item 3): saving them restarts the cloud, and
+  phones pair again after a change of the address. A hub PC whose own node was removed offers "Join again".
 - Started by hand, it opens the window "P2PC" (the placeholder). Started with `--autostart` (the `Run` entry), it
   stays in the tray. Any other argument: it exits with code 2.
 - Closing the window hides it; the tray icon stays. A left click on the tray icon (Windows) or "Open P2PC" in its
@@ -82,10 +111,12 @@ What to expect in this version (T2-42, T2-43):
   (`P2PC_UPDATER_PUBKEY`, `P2PC_UPDATE_ENDPOINT`, `P2PC_RELEASE_PUBKEY`, `P2PC_TEMPLATES_ENDPOINT`,
   `P2PC_WEB_ORIGIN`, `P2PC_WEB_VERSION`, `P2PC_NODE_IMAGE_VERSION`, `P2PC_NODE_IMAGE_MIN_SERVER_VERSION`; see
   `src/update/release.rs`) checks nothing. Without the user's yes the app never contacts the update endpoint by
-  itself.
+  itself. On the hub PC a check asks the hub which template bundle it serves (`GET /v1/templates`) and delivers a
+  newer signed one; "Verify web app" checks the address set in Settings.
 - Uninstall (T2-45): Windows' "Uninstall" runs `P2PC.exe --uninstall-cleanup`, which asks first (on the hub PC with
-  an explicit checkbox), then removes the node and logs each step to `%TEMP%\p2pc-uninstall-<time>.log`. Cancelling
-  stops the uninstall. An app update never runs it.
+  an explicit checkbox), then removes the node and logs each step to `%TEMP%\p2pc-uninstall-<time>.log`. On the hub
+  PC it first deletes the cloud's other nodes through the hub, so that their agents stop. Cancelling stops the
+  uninstall. An app update never runs it.
 
 Filled by:
 
@@ -93,3 +124,4 @@ Filled by:
 - T2-43: first run (`setup/`, §8.2).
 - T2-44: the join flow (`invite/`, §5.4).
 - T2-45: updates and uninstall (`update/`, `uninstall/`, §8.7, §14.1).
+- T2-47: the hub connection and the node after first run (`device/`, `node/`, `wiring`, §8.4, §8.8, §10.2).
