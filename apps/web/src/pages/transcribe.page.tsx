@@ -126,9 +126,8 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
   const run = useRef<TranscribeRun | null>(null);
   /** The names of the files whose jobs were launched in this visit, by job: the hub does not know them. */
   const names = useRef(new Map<string, string>());
-  /** Every job of this visit as the list showed it last: an opened one may leave the list. */
-  const seen = useRef(new Map<string, Transcription>());
-  for (const job of list.jobs) seen.current.set(job.id, job);
+  /** The opened job as the list showed it last: it may leave the list. */
+  const opened = useRef<Transcription | null>(null);
   const loads = useRef(0);
   const shown = useRef(true);
   const known = useRef<Loaded | null>(null);
@@ -193,7 +192,7 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
         if (state.kind === "launched") {
           run.current = null;
           names.current.set(state.job.id, file.name);
-          seen.current.set(state.job.id, state.job);
+          opened.current = state.job;
           watch.follow(state.job);
           setStep({ kind: "job", id: state.job.id });
           return;
@@ -218,12 +217,13 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
       <Running name={step.name} state={step.state} onCancel={toForm} onRetry={() => void run.current?.run()} />
     );
   } else if (step.kind === "job") {
-    const job = seen.current.get(step.id);
-    const listed = list.jobs.some((candidate) => candidate.id === step.id);
+    const listed = list.jobs.find((candidate) => candidate.id === step.id);
+    if (listed !== undefined) opened.current = listed;
+    const job = opened.current?.id === step.id ? opened.current : undefined;
     // A job that has left the list is shown as it ended: its transcript is still its own. One that had not ended
     // is gone from the hub, and what the page knew of it is no longer so.
     top =
-      job === undefined || (!listed && !isOver(job.status)) ? (
+      job === undefined || (listed === undefined && !isOver(job.status)) ? (
         <Gone onAnother={toForm} />
       ) : (
         <JobDetail
@@ -650,6 +650,8 @@ function JobList(props: {
 /** The browser's own services. Made when the page is first shown: importing this module touches no browser API. */
 export function browserServices(): TranscribeServices {
   let lastDownload: string | null = null;
+  // One for the page: every row of the list is formatted with it, at every look.
+  const times = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
   return {
     crypto: globalThis.crypto,
     wait: (ms, signal) =>
@@ -682,7 +684,7 @@ export function browserServices(): TranscribeServices {
     },
     // An async function: a share sheet that throws is one that rejects.
     share: typeof navigator.share === "function" ? async (data) => navigator.share(data) : null,
-    formatTime: (ms) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(ms),
+    formatTime: (ms) => times.format(ms),
   };
 }
 

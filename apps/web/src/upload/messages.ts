@@ -33,6 +33,21 @@ export const STAY_ON_PAGE =
 export const JOB_SURVIVES =
   "You can leave this page or close the app: the transcription goes on, and you find it here when you come back.";
 
+/** The names of languages, made at the first use and kept: every value of the list is named at every render. */
+let languages: Intl.DisplayNames | null | undefined;
+
+function languageNames(): Intl.DisplayNames | null {
+  if (languages === undefined) {
+    try {
+      languages = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" });
+    } catch {
+      // A browser without them shows the codes.
+      languages = null;
+    }
+  }
+  return languages;
+}
+
 /**
  * How a value of a choice reads. A language is named (`es`: Spanish), with `auto` as the template has it for
  * "let the model detect it"; any other value is shown as the template lists it.
@@ -41,7 +56,7 @@ export function choiceLabel(choice: string, value: string): string {
   if (choice !== "language") return value;
   if (value === "auto") return "Detect the language";
   try {
-    return new Intl.DisplayNames(["en"], { type: "language", fallback: "none" }).of(value) ?? value;
+    return languageNames()?.of(value) ?? value;
   } catch {
     // Not a language code.
     return value;
