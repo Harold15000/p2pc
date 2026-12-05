@@ -4,7 +4,9 @@
 // - `P2PC_WEB_RELAYS`: the relay origins this copy may connect to, its CSP's `connect-src` (§9.5); n0's public relays
 //   when unset, as in the beta (§10.2);
 // - `P2PC_WEB_WITHOUT_WASM=1`: build without the WebAssembly module (apps/web/check.sh); that app cannot connect;
-// - `--mode desktop`: the desktop app's build, with the pages under src/desktop/ (H2 §17).
+// - `--mode desktop`: the desktop app's window (H2 D3): desktop.html, whose entry (src/desktop/main.tsx) holds the pages
+//   under src/desktop/ (§17) and the Tauri transport, into dist-desktop/, the app's `frontendDist`. It never has the
+//   WebAssembly module, the service worker or a host's files.
 
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -33,11 +35,13 @@ const CARGO_METADATA = path("./wasm-pkg/cargo-metadata.json");
 export default defineConfig(({ command, mode }) => {
   const pkg = JSON.parse(readFileSync(path("./package.json"), "utf8")) as PackageJson;
   const target = mode === "desktop" ? "desktop" : "web";
+  const desktop = target === "desktop";
   const relays = parseRelayList(process.env.P2PC_WEB_RELAYS);
   const haveWasm = existsSync(GLUE) && existsSync(path(`.${WASM}`));
-  // The tests never load the real module: they run against the in-memory hub.
-  const withoutWasm = mode === "test" || process.env.P2PC_WEB_WITHOUT_WASM === "1" || !haveWasm;
-  if (command === "build" && withoutWasm && process.env.P2PC_WEB_WITHOUT_WASM !== "1") {
+  // The tests never load the real module: they run against the in-memory hub. The desktop app's window reaches the
+  // hub through the app (D3).
+  const withoutWasm = desktop || mode === "test" || process.env.P2PC_WEB_WITHOUT_WASM === "1" || !haveWasm;
+  if (command === "build" && !desktop && withoutWasm && process.env.P2PC_WEB_WITHOUT_WASM !== "1") {
     throw new Error(
       "apps/web/wasm-pkg/ is missing: build with scripts/build-web.sh, or set P2PC_WEB_WITHOUT_WASM=1 for a build " +
         "that cannot connect",
@@ -50,18 +54,16 @@ export default defineConfig(({ command, mode }) => {
     resolve: {
       alias: {
         "p2pc-device-wasm": withoutWasm ? path("./src/transport/wasm-missing.ts") : GLUE,
-        "p2pc-desktop-pages": path(
-          target === "desktop" ? "./src/shell/desktop-pages.ts" : "./src/shell/no-desktop-pages.ts",
-        ),
       },
     },
     plugins: [
       p2pcBuild({
+        target,
         relays,
         wasm: withoutWasm ? null : { path: WASM, bytes: readFileSync(path(`.${WASM}`)) },
         notices: () => thirdPartyNotices(path("."), withoutWasm ? null : CARGO_METADATA),
         // The desktop app's pages are not served to a browser by a host: no service worker (§9.6 item 5).
-        serviceWorker: target === "web" ? { webVersion: pkg.version } : null,
+        serviceWorker: desktop ? null : { webVersion: pkg.version },
       }),
     ],
     oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
@@ -70,6 +72,8 @@ export default defineConfig(({ command, mode }) => {
       // polyfill (the app is one script).
       assetsInlineLimit: 0,
       modulePreload: { polyfill: false },
+      // The desktop app's `frontendDist` (apps/desktop/src-tauri/tauri.conf.json).
+      ...(desktop ? { outDir: "dist-desktop", rolldownOptions: { input: path("./desktop.html") } } : {}),
     },
     test: {
       include: [

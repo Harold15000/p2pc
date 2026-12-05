@@ -564,3 +564,75 @@ code {
 .composer label {
   align-self: flex-start;
 }
+
+/* The desktop app's window (src/desktop/): its classes start with `pc-`. */
+
+/* The state's dot in the top bar, in the tray's colour (§8.4). */
+.pc-dot {
+  display: inline-block;
+  width: 0.65rem;
+  height: 0.65rem;
+  margin-right: 0.4rem;
+  border-radius: 50%;
+  background: #8a8f98;
+}
+
+.pc-dot-green {
+  background: #2ea043;
+}
+
+.pc-dot-yellow {
+  background: #e3b341;
+}
+
+.pc-dot-blue {
+  background: #2f81f7;
+}
+
+.pc-dot-red {
+  background: #d1242f;
+}
+
+/* A checkbox or a radio button before its words. */
+.pc-check input {
+  width: auto;
+  margin: 0 0.4rem 0 0;
+}
+
+.pc-check {
+  display: block;
+  margin: 0.35rem 0;
+}
+
+/* First run's question with its choices (step 1). */
+.pc-choices {
+  margin: 1rem 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.pc-range {
+  padding: 0;
+  border: none;
+  accent-color: var(--accent);
+}
+
+.pc-relays {
+  font: inherit;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  resize: vertical;
+}
+
+/* Step 5's pairing QR code: dark on white in both colour schemes, sharp at any size. */
+.pc-qr {
+  display: block;
+  width: min(18rem, 100%);
+  height: auto;
+  margin: 1rem 0;
+  shape-rendering: crispEdges;
+}

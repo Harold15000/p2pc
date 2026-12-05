@@ -11,6 +11,8 @@
 // - THIRD-PARTY-NOTICES.txt, the notices of the packages the app and its WebAssembly module ship (notices.ts);
 // - sw.js, the service worker of §9.6 item 5 with the shell of this build (service-worker.ts), in the browser's build
 //   only.
+// The desktop app's build (D3) is its window: desktop.html, written as index.html and uninstall.html (pages.ts), with
+// SRI and the notices but none of a host's files, and no CSP <meta>, because the app sets the CSP of §8.9 itself.
 
 import type { Plugin } from "vite";
 
@@ -19,11 +21,13 @@ import { HtmlError, addIntegrity, withCspMeta } from "./html.ts";
 import { iconPng } from "./icons.ts";
 import { APPLE_TOUCH_ICON, ICONS, webManifest } from "./manifest.ts";
 import { NoticeError } from "./notices.ts";
-import { PAGE_FILES } from "./pages.ts";
+import { DESKTOP_PAGE, DESKTOP_PAGE_FILES, PAGE_FILES } from "./pages.ts";
 import { ServiceWorkerError, serviceWorkerFile } from "./service-worker.ts";
 import { WASM_MODULE_ID, wasmAssetModule } from "./wasm-asset.ts";
 
 export interface P2pcBuildOptions {
+  /** The browser's build, which a static host serves (§9.5), or the desktop app's window (D3). */
+  target: "web" | "desktop";
   /** The relay origins of this build (`P2PC_WEB_RELAYS`). */
   relays: readonly string[];
   /** The WebAssembly file, or `null` in a build without it. */
@@ -49,6 +53,8 @@ function contentType(path: string): string {
 export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
   const wasmId = `\0${WASM_MODULE_ID}`;
   const encoder = new TextEncoder();
+  const web = options.target === "web";
+  const source = web ? "index.html" : DESKTOP_PAGE;
   return [
     {
       name: "p2pc:wasm-asset",
@@ -61,8 +67,9 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
     },
     {
       name: "p2pc:csp-meta",
-      // The development server needs inline styles and its own WebSocket, which the CSP would block.
-      apply: "build",
+      // The development server needs inline styles and its own WebSocket, which the CSP would block. The desktop
+      // app's CSP is the app's (§8.9): a <meta> would add the browser's policy to it, which refuses the app's IPC.
+      apply: (_config, env) => env.command === "build" && web,
       transformIndexHtml: { order: "pre", handler: (html) => withCspMeta(html, options.relays) },
     },
     {
@@ -97,8 +104,8 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
                 chunks.map((chunk) => chunk.fileName).join(", "),
             );
           }
-          const page = bundle["index.html"];
-          if (page?.type !== "asset" || typeof page.source !== "string") this.error("the build made no index.html");
+          const page = bundle[source];
+          if (page?.type !== "asset" || typeof page.source !== "string") this.error(`the build made no ${source}`);
           const files = new Map<string, Uint8Array>();
           for (const file of Object.values(bundle)) {
             if (file.type === "chunk") files.set(file.fileName, encoder.encode(file.code));
@@ -111,21 +118,23 @@ export function p2pcBuild(options: P2pcBuildOptions): Plugin[] {
             if (error instanceof HtmlError) this.error(error.message);
             throw error;
           }
-          delete bundle["index.html"];
-          for (const fileName of PAGE_FILES) {
+          delete bundle[source];
+          for (const fileName of web ? PAGE_FILES : DESKTOP_PAGE_FILES) {
             this.emitFile({ type: "asset", fileName, source: html });
           }
-          let headers: string;
-          try {
-            headers = cloudflareHeaders(options.relays);
-          } catch (error) {
-            if (error instanceof HostConfigError) this.error(error.message);
-            throw error;
-          }
-          this.emitFile({ type: "asset", fileName: "_headers", source: headers });
-          for (const [fileName, source] of staticFiles()) {
-            this.emitFile({ type: "asset", fileName, source });
-            files.set(fileName, typeof source === "string" ? encoder.encode(source) : source);
+          if (web) {
+            let headers: string;
+            try {
+              headers = cloudflareHeaders(options.relays);
+            } catch (error) {
+              if (error instanceof HostConfigError) this.error(error.message);
+              throw error;
+            }
+            this.emitFile({ type: "asset", fileName: "_headers", source: headers });
+            for (const [fileName, file] of staticFiles()) {
+              this.emitFile({ type: "asset", fileName, source: file });
+              files.set(fileName, typeof file === "string" ? encoder.encode(file) : file);
+            }
           }
           if (options.serviceWorker !== null) {
             let script: string;
