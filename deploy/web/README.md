@@ -18,6 +18,9 @@ and checks that each of them gives the headers of §9.5.
 npm --prefix apps/web run deploy-configs -- deploy/web
 ```
 
+The script is TypeScript, run by Node.js's own type stripping: use the Node.js of `apps/web/.node-version`. A build of
+Node.js without TypeScript support (some Linux distributions ship one) stops with `ERR_NO_TYPESCRIPT`.
+
 They are for the relays of the official build (during the beta, n0's public relays: §9.5 and §10.2). A copy with its
 own relays builds with `P2PC_WEB_RELAYS` (`apps/web/README.md`) and writes its configs with the same value:
 
@@ -39,19 +42,26 @@ build at the origin, below that mark, and warn that the web app is older than on
    releases included: the desktop app warns about a build below one it has already verified.
 2. **Sign** with the release key (§5.1), whose private half stays offline with the release manager: never in CI,
    never on the host. The password of an encrypted key comes from an environment variable, never from the command
-   line:
+   line. Build the tool first, so that no build script or proc-macro runs while the password is in an environment,
+   then read the password into a shell variable that is not exported, and give it to the one `sign` command:
 
    ```sh
-   read -rs RELEASE_KEY_PASSWORD && export RELEASE_KEY_PASSWORD
-   cargo run -p web-manifest -- sign --dist apps/web/dist --secret-key <release key file> \
-       --password-env RELEASE_KEY_PASSWORD
-   unset RELEASE_KEY_PASSWORD
-   cargo run -p web-manifest -- verify --dist apps/web/dist --public-key <release public key>
+   cargo build --locked --release -p web-manifest
+   read -rs pw
+   RELEASE_KEY_PASSWORD="$pw" target/release/web-manifest sign --dist apps/web/dist \
+       --secret-key <release key file> --password-env RELEASE_KEY_PASSWORD
+   unset pw
+   target/release/web-manifest verify --dist apps/web/dist --public-key <release public key>
    ```
 
    `sign` refuses a manifest that does not list the build directory exactly as it is, and writes
    `web-manifest.json.minisig` next to it. `verify` checks what the desktop app checks: the signature, its versions,
    every file (`scripts/web-manifest/README.md`).
+
+   With a desktop app release, `scripts/release/` takes steps 2, 3 and 5 with the rest of the release: its `sign`
+   signs the web build with the installer and the template bundle, `deploy-web` writes the directory to deploy,
+   `check-web` checks what the origin serves, and its `publish` refuses to publish the app update until the origin
+   serves this web build or a newer signed one (`scripts/release/README.md`).
 3. **Deploy** all of `apps/web/dist/` to the host, as it is (the sections below). `web-manifest.json` and its signature
    are served at the root of the origin, with the rest. Publish the same files with the release on GitHub Releases.
 4. **Check the deployed copy** with the desktop app: Settings → "Verify web app" must find it verified. An app of the

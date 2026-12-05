@@ -8,9 +8,13 @@ crate so that `cargo test --workspace` runs its tests, but nothing ships it.
 cargo run -p web-manifest -- write --dist apps/web/dist --package apps/web/package.json
 
 # Sign it with the release key (a minisign secret key file, or Tauri's base64 of one). An encrypted key's password
-# comes from the environment variable named by --password-env, never from the command line:
-#   read -rs RELEASE_KEY_PASSWORD && export RELEASE_KEY_PASSWORD
-cargo run -p web-manifest -- sign --dist apps/web/dist --secret-key release.key --password-env RELEASE_KEY_PASSWORD
+# comes from the environment variable named by --password-env, never from the command line. Build first, so that no
+# build script runs with the password in its environment, and set it for the one command (deploy/web/README.md):
+cargo build --locked --release -p web-manifest
+read -rs pw
+RELEASE_KEY_PASSWORD="$pw" target/release/web-manifest sign --dist apps/web/dist --secret-key release.key \
+    --password-env RELEASE_KEY_PASSWORD
+unset pw
 
 # Verify a build as the desktop app verifies a deployed one: the signature, then every file.
 cargo run -p web-manifest -- verify --dist apps/web/dist --public-key release.pub
