@@ -166,7 +166,7 @@ describe("the desktop app's shell", () => {
   });
 
   it("names every page of the desktop app by its route", () => {
-    expect(DESKTOP_PAGES.map((page) => page.path)).toEqual(["/", "/join", "/settings"]);
+    expect(DESKTOP_PAGES.map((page) => page.path)).toEqual(["/", "/add-pc", "/join", "/settings"]);
   });
 
   it("does not replace a control's answer with a state the window asked for before it", async () => {

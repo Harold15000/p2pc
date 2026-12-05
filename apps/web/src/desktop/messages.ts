@@ -4,6 +4,9 @@
 // for the web app). The app sends the rest: the states' labels, the controls' names, the §8.6 and §8.8 notices of
 // `status`, and first run's errors.
 
+import { ApiError, HubAnswerError } from "../cloud/api";
+import { DeviceError } from "../transport/types";
+import type { DeviceName, Principal } from "./add-pc/approvals";
 import type { CommandCode } from "./native";
 import type { AttentionCode, ControlId, DistroPlanName, SetupStep } from "./views";
 
@@ -173,6 +176,112 @@ export const JOIN_DONE = "This PC has joined your cloud and shares what you chos
 
 /** First run is over on a PC that joined, and it waits for "Start sharing" on the join screen. */
 export const JOINED_FINISH = "This PC has joined your cloud: start sharing to finish.";
+
+// --- "Add a PC": the hub PC approves new PCs, and makes invite texts (§5.4 step 5, "Fallback", §5.5) ---
+
+/** How a PC joins (§5.4): its own app makes the invite, which the paired phone scans. */
+export const ADD_PC_HOW =
+  "To add a PC, install P2PC on it and choose “Join my cloud”, then scan its code with your paired phone.";
+/** On a PC that is not the hub, which neither approves nor makes invites. */
+export const ADD_PC_ON_HUB = "You approve new PCs in the P2PC app on your hub PC.";
+export const WAITING_TITLE = "Waiting for your approval";
+export const ASKING_HUB = "Asking your hub…";
+export const NOTHING_WAITING = "No PC is waiting.";
+/** §5.4 step 5. */
+export const JOIN_REQUEST_TITLE = "A new PC wants to join your cloud";
+export const APPROVE_ONLY_IF_SAME = "Approve only if your new PC shows the same words";
+/** §5.4 step 5: a request still `awaiting_reveal` shows no phrase and cannot be approved. */
+export const WAITING_FOR_WORDS = "Its words show here once your phone has opened the invite of the new PC.";
+/** §5.5: a node that joined with an invite text. */
+export const NODE_WAITING_TITLE = "New PC waiting";
+export const NO_NODE_PHRASE = "Your hub sent no words for this PC: it cannot be approved here.";
+
+/** What the window says while one of the page's actions runs. */
+export const ADD_PC_ACTIONS = {
+  approving: "Approving…",
+  rejecting: "Rejecting…",
+  removing: "Removing…",
+  inviting: "Making an invite…",
+} as const;
+
+export const REQUEST_APPROVED = "Approved: finish on your new PC.";
+export const REQUEST_REJECTED = "Rejected: that PC does not join.";
+export const NODE_APPROVED = "Approved: that PC now gets work from your cloud.";
+export const NODE_REMOVED = "Removed: that PC is no longer in your cloud.";
+
+/** §5.4 "Fallback: invite text". */
+export const INVITE_TITLE = "Invite text";
+export const INVITE_HINT =
+  "No phone at hand? Copy an invite, then paste it in “Paste invite” on the new PC. It works once, within 15 minutes.";
+/** §5.4 "Pre-approved invites": explicit, unchecked, and offered on the hub PC only. */
+export const PRE_APPROVE = "Pre-approve: this PC gets work as soon as it joins";
+export const INVITE_LABEL = "The invite";
+export const INVITE_COPIED = "Copied. Send it to the new PC by a private channel.";
+export const INVITE_NOT_COPIED = "Select the invite and copy it. Send it to the new PC by a private channel.";
+export const INVITE_WAITS = "The new PC then waits here for your approval, with its words.";
+export const INVITE_PRE_APPROVED = "Whoever uses this invite first gets work from your cloud: keep it private.";
+
+/** Why the hub did not answer, or refused what the page asked. */
+export function hubFailed(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "join_request_closed") return "This request is closed: start again on the new PC.";
+    if (error.status === 404) return "It is no longer waiting.";
+    if (error.status === 403) return "The app on this PC is not allowed to do this.";
+    if (error.status === 429) return "Your hub is busy. Try again in a minute.";
+    return "Your hub refused. Try again.";
+  }
+  if (error instanceof HubAnswerError) return "Your hub sent an answer this app cannot read.";
+  if (error instanceof DeviceError) return "Your hub cannot be reached right now.";
+  return "Something went wrong. Try again.";
+}
+
+/** How long ago the hub says `iso` was, at `now` (milliseconds; §5.4 step 5: "3 minutes ago"). */
+export function timeAgo(iso: string, now: number): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "at a time this app cannot read";
+  const minutes = Math.floor((now - then) / 60_000);
+  if (minutes < 1) return "less than a minute ago";
+  if (minutes < 60) return minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours === 1 ? "1 hour ago" : `${hours} hours ago`;
+  const days = Math.floor(hours / 24);
+  return days === 1 ? "1 day ago" : `${days} days ago`;
+}
+
+/**
+ * Who asked or made an invite, as the owner can check it (§5.4 step 5, §5.5): a device by its label and platform as
+ * the hub recorded them at pairing, never as a request claims.
+ */
+export function principalName(principal: Principal | null, devices: ReadonlyMap<string, DeviceName>): string {
+  if (principal === null) return "unknown";
+  if (principal.kind === "key") return `an API key (${principal.id})`;
+  const device = devices.get(principal.id);
+  if (device === undefined) return "a device your hub does not list";
+  const label = device.label === null || device.label.trim() === "" ? "A device without a name" : device.label;
+  const platform = device.platform.trim();
+  const details = [platform, device.revoked ? "revoked" : ""].filter((part) => part !== "").join(", ");
+  return details === "" ? label : `${label} (${details})`;
+}
+
+export function requestFrom(name: string): string {
+  return `From: ${name}`;
+}
+
+export function askedAgo(ago: string): string {
+  return `Asked ${ago}`;
+}
+
+export function nodeWaiting(name: string): string {
+  return `${NODE_WAITING_TITLE}: ${name}`;
+}
+
+export function inviteMadeBy(name: string): string {
+  return `Invite made by: ${name}`;
+}
+
+export function joinedAgo(ago: string): string {
+  return `Joined ${ago}`;
+}
 
 // --- This PC, after first run (§8.4) ---
 
