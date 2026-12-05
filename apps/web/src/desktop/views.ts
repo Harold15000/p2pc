@@ -153,6 +153,52 @@ export interface SetupView {
   error: SetupError | null;
 }
 
+// --- "Join my cloud" (§5.4, T2-44) ---
+
+/** Where the join screen is (invite/session.rs `Phase`). */
+export type JoinPhase =
+  | "idle"
+  | "starting"
+  | "waiting"
+  | "opened"
+  | "handed"
+  | "hub_mismatch"
+  | "expired"
+  | "stopped"
+  | "joining"
+  | "confirm"
+  | "done"
+  | "failed";
+
+/** Why a join did not go on (invite/failure.rs `JoinFailure`). */
+export type JoinFailureCode =
+  | "rejected"
+  | "already_enrolled"
+  | "join_failed"
+  | "not_started"
+  | "invalid_invite"
+  | "agent_unreadable"
+  | "listener_failed"
+  | "not_available"
+  | "not_allowed";
+
+/** The "Join my cloud" screen (invite/session.rs `JoinView`). The invite, its nonce and the join token stay in Rust. */
+export interface JoinView {
+  phase: JoinPhase;
+  /** The invite's QR code: `waiting` only. */
+  qr: QrView | null;
+  /** `opened` only (§5.4 step 4). */
+  approval_phrase: string | null;
+  /** `handed` only (§5.4 step 7). */
+  hub_phrase: string | null;
+  /** `handed` only: the hub's name as the phone sent it, when it has one. */
+  hub_name: string | null;
+  /** `confirm` only, when the app could read this PC's node phrase (§5.5). */
+  node_phrase: string | null;
+  /** `failed`, or `confirm` after the node did not start: in the app's words. */
+  error: { code: JoinFailureCode; message: string } | null;
+}
+
 /** The web app's address and the hub's relays, on the hub PC (§9.6 item 3). */
 export interface WebAccessView {
   web_app_origin: string | null;

@@ -199,7 +199,9 @@ impl SetupRecord {
             Step::Share
         } else if self.role.is_none() {
             Step::CreateOrJoin
-        } else if self.phone.is_none() {
+        } else if self.phone.is_none() && self.role == Some(Role::Hub) {
+            // Step 5 makes a pairing code with the hub's own device: only the hub PC has one. A PC that joined has
+            // none, and the owner's phone is already paired (it scanned the invite, §5.4).
             Step::AddPhone
         } else {
             Step::Ready

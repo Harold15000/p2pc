@@ -9,7 +9,8 @@
 //! | 2a | Install WSL (elevated), the one reboot and its `RunOnce` entry | [`flow::Setup::install_wsl`] |
 //! | 3 | Share: import, then CPU, RAM, GPU and the disk share | [`flow::Setup::prepare_node`], [`flow::Setup::apply_share`] |
 //! | 4 | "Create my cloud": hub quota, init, `hub.enabled`, the own node's `pre_approved` token | [`flow::Setup::create_cloud`] |
-//! | 5 | "Add my phone": the pairing QR code, "Skip for now" | [`flow::Setup::pair_phone`], [`flow::Setup::finish_phone`] |
+//! | 4 | "Join my cloud": the agent joined with the invite's token, then started | [`flow::Setup::join_cloud`], [`flow::Setup::start_joined_node`] |
+//! | 5 | "Add my phone" (the hub PC only): the pairing QR code, "Skip for now" | [`flow::Setup::pair_phone`], [`flow::Setup::finish_phone`] |
 //!
 //! - [`disk`]: the disk arithmetic (the share, its split, the hub's blob quota);
 //! - [`record`]: `setup.json`, the resume point;
@@ -21,7 +22,7 @@
 //!   (§10.2), and that Settings changes (§9.6);
 //! - [`flow`]: the steps themselves and what the window is shown.
 //!
-//! "Join my cloud" (§5.4) is T2-44 (`invite/`).
+//! "Join my cloud" (§5.4): its invite listener, QR code and check phrases are [`crate::invite`]'s (T2-44).
 
 use crate::state::{Machine, State};
 

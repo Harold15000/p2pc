@@ -16,6 +16,8 @@
 //! - [`device`]: the app's own device connection to its hub (`p2pc/device/1`, §6.3) and the REST calls it makes;
 //! - [`bridge`]: the window's transport into that connection (§9.1, D3): requests, service ports, uploads and joins of
 //!   the web app's pages, over the app's own link;
+//! - [`invite`]: "Join my cloud" on a PC that joins (T2-44, §5.4): the relay-only invite listener under the §6.2
+//!   limits, its QR, the check phrases and the join;
 //! - [`node`]: this PC's node after first run: the controls of §8.4 over `p2pc-wsl`, and the status poll that enters
 //!   `node_removed`, `hub_unreachable`, `hub_gone` and `join_pending` (§8.8);
 //! - [`navigation`]: bundled pages only, web links to the system browser;
@@ -36,6 +38,7 @@ pub mod capabilities;
 pub mod commands;
 pub mod core;
 pub mod device;
+pub mod invite;
 pub mod keep_awake;
 pub mod keystore;
 pub mod launch;

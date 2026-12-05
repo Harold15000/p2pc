@@ -77,6 +77,9 @@ thiserror = "2.0.21"
 # worker threads and their timers. `io-util`: the window's service ports are read and written in halves (`bridge`).
 # Already in the tree through Tauri; the root workspace's version.
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "rt-multi-thread", "sync", "time"] }
+# The invite's expiry and the join token's (H2 §5.4), in `p2pc-proto`'s timestamps. Already in the tree through
+# `p2pc-proto`; the root workspace's version.
+time = "0.3.55"
 # The hub's `server.toml`: "Create my cloud" sets `[blobs] blobs_quota_mb` (H2 §7.5, §8.2) in the file `p2pc-server init`
 # wrote. Already in the tree through Tauri; the root workspace's version.
 toml = { version = "1.2.0", default-features = false, features = ["std", "serde", "parse", "display"] }

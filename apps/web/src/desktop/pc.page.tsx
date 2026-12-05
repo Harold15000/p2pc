@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // "This PC" (H2 §8.4, §8.8): the app's notices, what needs the user, the controls of the state (those that lose work or
-// take the cloud offline are confirmed first), "Join again", and the share of this PC, which can be changed after
-// first run. Every decision is the app's: the page shows what it answers and sends the user's choices.
+// take the cloud offline are confirmed first), "Join again", "Remove" when the cloud is gone, and the share of this PC,
+// which can be changed after first run. Every decision is the app's: the page shows what it answers and sends the
+// user's choices.
 
 import type { JSX } from "preact";
 import { useEffect, useState } from "preact/hooks";
@@ -13,6 +14,7 @@ import {
   ATTENTION,
   CLOUD_READY,
   CONFIRMATIONS,
+  REMOVE_FAILED,
   SHARE_APPLIED,
   SHARE_APPLYING,
   commandMessage,
@@ -53,6 +55,23 @@ function ThisPc({ desktop }: DesktopPageProps): JSX.Element {
     }
   }
 
+  // "Remove" (§8.8 `hub_gone`): the app starts its uninstaller, which asks first, and quits. When the uninstaller did
+  // not start, the page says how to remove P2PC without it.
+  async function remove(): Promise<void> {
+    setError(null);
+    setAsking(null);
+    setRunning(true);
+    try {
+      await desktop.native.startUninstaller();
+    } catch (reason) {
+      const { code } = commandErrorOf(reason);
+      setError(code === "busy" || code === "not_allowed" ? commandMessage(code) : REMOVE_FAILED);
+      await desktop.refresh();
+    } finally {
+      setRunning(false);
+    }
+  }
+
   const attention = status.attention;
   return (
     <section>
@@ -67,7 +86,14 @@ function ThisPc({ desktop }: DesktopPageProps): JSX.Element {
       {attention !== null && (
         <div class="warning" role="alert">
           <p>{ATTENTION[attention]}</p>
-          {attention === "hub_gone" && <a href={hashOf("/join")}>Join another cloud</a>}
+          {attention === "hub_gone" && (
+            <p class="row">
+              <button type="button" disabled={status.busy || running} onClick={() => void remove()}>
+                Remove
+              </button>
+              <a href={hashOf("/join")}>Join another cloud</a>
+            </p>
+          )}
           {attention === "node_removed" && <a href={hashOf("/join")}>Join again</a>}
         </div>
       )}

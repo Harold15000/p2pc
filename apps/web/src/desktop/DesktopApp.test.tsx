@@ -9,7 +9,17 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { HashRouter } from "../shell/router";
 import { buttonIn, buttonsIn, settle, until } from "../testing/dom-wait";
-import { FakeApp, HOSTILE, ManualTicks, control, setupView, shareView, statusView, updateView } from "../testing/fake-app";
+import {
+  FakeApp,
+  HOSTILE,
+  ManualTicks,
+  control,
+  joinView,
+  setupView,
+  shareView,
+  statusView,
+  updateView,
+} from "../testing/fake-app";
 import type { DeviceConnection } from "../transport/types";
 import type { DesktopContext, DesktopPageDef, DesktopServices } from "./context";
 import { DesktopApp, STATUS_POLL_MS } from "./DesktopApp";
@@ -17,7 +27,8 @@ import {
   ATTENTION,
   CLOUD_READY,
   CONFIRMATIONS,
-  JOIN_COMING_SOON,
+  JOIN_SCAN,
+  REMOVE_FAILED,
   SHARE_APPLIED,
   WEB_ACCESS_ORIGIN_LABEL,
   WEB_ACCESS_RELAYS_LABEL,
@@ -137,20 +148,26 @@ describe("the desktop app's shell", () => {
     await shows("Something went wrong. Restart P2PC.");
   });
 
-  it("opens the join page from first run's step 4, which says the join comes later, and goes back", async () => {
+  it("opens the join screen from first run's step 4, which makes an invite at once, and Cancel goes back", async () => {
     app.status = statusView({ state: "setup", label: "Setting up", controls: [] });
     app.setup = setupView({ step: "create_or_join" });
+    app.answers.set("join_start", () => {
+      app.join = joinView({ phase: "waiting", qr: { size: 1, rows: ["1"] } });
+      return app.join;
+    });
     mount();
     await shows("Create my cloud");
     buttonIn(root, "Join my cloud").click();
-    await shows(JOIN_COMING_SOON);
+    await shows(JOIN_SCAN);
     expect(location.hash).toBe("#/join");
-    buttonIn(root, "Back").click();
+    expect(app.argsOf("join_start")).toHaveLength(1);
+    buttonIn(root, "Cancel").click();
     await shows("Create my cloud");
+    expect(app.argsOf("join_cancel").length).toBeGreaterThan(0);
   });
 
   it("names every page of the desktop app by its route", () => {
-    expect(DESKTOP_PAGES.map((page) => page.path)).toEqual(["/", "/join", "/settings"]);
+    expect(DESKTOP_PAGES.map((page) => page.path)).toEqual(["/", "/add-pc", "/join", "/settings"]);
   });
 
   it("does not replace a control's answer with a state the window asked for before it", async () => {
@@ -202,16 +219,18 @@ describe("This PC (§8.4)", () => {
     expect(text()).toContain("this PC no longer takes work.");
   });
 
-  it("says what needs the user in the words of §8.8, and offers another cloud when the hub is gone", async () => {
+  it("says what needs the user in the words of §8.8, and offers another cloud or Remove when the hub is gone", async () => {
     app.status = statusView({ state: "attention", label: "Needs attention", tray: "red", attention: "hub_unreachable" });
     mount();
     await shows(ATTENTION.hub_unreachable);
     expect(root.querySelector('a[href="#/join"]')).toBeNull();
+    expect(buttonsIn(root, "Remove")).toEqual([]);
 
     app.status = statusView({ state: "attention", label: "Needs attention", tray: "red", attention: "hub_gone" });
     ticks.fire(STATUS_POLL_MS);
     await shows(ATTENTION.hub_gone);
     expect(root.querySelector('a[href="#/join"]')?.textContent).toBe("Join another cloud");
+    expect(buttonsIn(root, "Remove")).toHaveLength(1);
 
     // A joined PC that was removed joins again through the join flow (§5.4); the hub PC's own node has a button.
     app.status = statusView({ state: "attention", label: "Needs attention", tray: "red", attention: "node_removed" });
@@ -219,6 +238,50 @@ describe("This PC (§8.4)", () => {
     await shows(ATTENTION.node_removed);
     expect(root.querySelector('a[href="#/join"]')?.textContent).toBe("Join again");
     expect(buttonsIn(root, "Join again")).toEqual([]);
+    expect(buttonsIn(root, "Remove")).toEqual([]);
+  });
+
+  it("starts the app's uninstaller with Remove when the cloud is gone, while no other action runs (§8.8)", async () => {
+    app.status = statusView({
+      state: "attention",
+      label: "Needs attention",
+      tray: "red",
+      attention: "hub_gone",
+      controls: [],
+      busy: true,
+    });
+    mount();
+    await shows(ATTENTION.hub_gone);
+    expect(buttonIn(root, "Remove").disabled).toBe(true);
+    app.status = statusView({ state: "attention", label: "Needs attention", tray: "red", attention: "hub_gone", controls: [] });
+    ticks.fire(STATUS_POLL_MS);
+    await until(() => !buttonIn(root, "Remove").disabled, "Remove enabled", root);
+
+    const release = app.hold("start_uninstaller");
+    buttonIn(root, "Remove").click();
+    await until(() => app.argsOf("start_uninstaller").length === 1, "start_uninstaller", root);
+    // The app quits once its uninstaller started, which asks first (§8.7); until it answers, nothing else starts.
+    expect(buttonIn(root, "Remove").disabled).toBe(true);
+    release();
+    await until(() => !buttonIn(root, "Remove").disabled, "Remove after the answer", root);
+    expect(text()).not.toContain(REMOVE_FAILED);
+  });
+
+  it("says how to remove P2PC by hand when its uninstaller does not start", async () => {
+    app.status = statusView({ state: "attention", label: "Needs attention", tray: "red", attention: "hub_gone", controls: [] });
+    mount();
+    await shows(ATTENTION.hub_gone);
+    app.refuse.set("start_uninstaller", "not_available");
+    buttonIn(root, "Remove").click();
+    await shows(REMOVE_FAILED);
+    await until(() => app.argsOf("status").length === 2, "the state again", root);
+
+    // A refusal for another reason says that reason.
+    await until(() => !buttonIn(root, "Remove").disabled, "Remove again", root);
+    app.refuse.set("start_uninstaller", "busy");
+    buttonIn(root, "Remove").click();
+    await shows("Another action is still running.");
+    expect(text()).not.toContain(REMOVE_FAILED);
   });
 
   it("shows join_pending with this PC's phrase, to compare on the hub PC (§8.8)", async () => {

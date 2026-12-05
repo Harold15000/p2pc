@@ -18,6 +18,7 @@ import {
   CHECKS_PASSED,
   CREATE_HINT,
   INSTALL_WSL,
+  JOINED_FINISH,
   NOT_YOU,
   PAIR_PHONE_HINT,
   QR_LABEL,
@@ -258,12 +259,23 @@ export function FirstRun({ desktop }: { desktop: DesktopContext }): JSX.Element 
       );
       break;
     case "ready":
-      step = (
-        <>
-          {view.hub_notice !== null && <p>{view.hub_notice}</p>}
-          <p>{READY_NOTE}</p>
-        </>
-      );
+      // A PC that joined at step 4 is in `setup` until its node starts: "Start sharing" is on the join screen (§5.4).
+      step =
+        view.role === "joined" ? (
+          <>
+            <p>{JOINED_FINISH}</p>
+            <p class="row">
+              <button type="button" class="primary" onClick={() => desktop.router.navigate("/join")}>
+                Continue
+              </button>
+            </p>
+          </>
+        ) : (
+          <>
+            {view.hub_notice !== null && <p>{view.hub_notice}</p>}
+            <p>{READY_NOTE}</p>
+          </>
+        );
       break;
   }
 

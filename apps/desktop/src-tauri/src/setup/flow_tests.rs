@@ -1761,3 +1761,6 @@ fn a_window_closed_while_a_ticket_is_being_made_leaves_no_ticket_open() {
 
 #[path = "after_tests.rs"]
 mod after;
+
+#[path = "join_tests.rs"]
+mod join;

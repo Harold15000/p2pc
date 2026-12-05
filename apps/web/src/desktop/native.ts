@@ -9,6 +9,7 @@ import type { Invoke } from "../transport/tauri";
 import type {
   CleanupOutcome,
   ControlId,
+  JoinView,
   Settings,
   SetupView,
   ShareRecord,
@@ -79,6 +80,11 @@ export class NativeApp {
     return this.#call("join_again");
   }
 
+  /** "Remove" on a joined PC whose cloud is gone (§8.8 `hub_gone`): the app starts its uninstaller, then quits. */
+  startUninstaller(): Promise<void> {
+    return this.#call("start_uninstaller");
+  }
+
   settings(): Promise<Settings> {
     return this.#call("settings");
   }
@@ -137,6 +143,37 @@ export class NativeApp {
 
   setupFinishPhone(): Promise<SetupView> {
     return this.#call("setup_finish_phone");
+  }
+
+  // --- "Join my cloud" (§5.4): first run's step 4, and "Join another cloud" or "Join again" (§8.8) ---
+
+  joinStatus(): Promise<JoinView> {
+    return this.#call("join_status");
+  }
+
+  /** A new invite: its QR code, served until it is used, expires or is cancelled. */
+  joinStart(): Promise<JoinView> {
+    return this.#call("join_start");
+  }
+
+  /** "Cancel": the invite closes. A join that runs goes on. */
+  joinCancel(): Promise<JoinView> {
+    return this.#call("join_cancel");
+  }
+
+  /** "Join", once the hub phrase is shown (§5.4 step 8). */
+  joinConfirm(): Promise<JoinView> {
+    return this.#call("join_confirm");
+  }
+
+  /** "Paste invite": the app hands the text to the agent through stdin, never on a command line. */
+  joinPaste(invite: string): Promise<JoinView> {
+    return this.#call("join_paste", { invite });
+  }
+
+  /** "Start sharing" once a pasted invite joined this PC. */
+  joinStartSharing(): Promise<JoinView> {
+    return this.#call("join_start_sharing");
   }
 
   // --- After first run ---
