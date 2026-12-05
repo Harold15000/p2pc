@@ -1529,6 +1529,61 @@ class DocsCheck(unittest.TestCase):
         words = ("Private chat", "Skip for now", "Start the chat", "Join my cloud")
         self.assertEqual(self.docs.missing_app_words(self.repo, words), ["Start the chat", "Join my cloud"])
 
+    def test_an_app_label_that_jsx_wraps_over_two_lines_is_found(self):
+        # The formatter wraps JSX text anywhere, and the page shows each run of white space as one space.
+        desktop = self.repo / "apps/web/src/desktop"
+        desktop.mkdir(parents=True)
+        (desktop / "FirstRun.tsx").write_text(
+            '<label>\n  <input type="checkbox" /> Share\n            the GPU\n</label>\n', encoding="utf-8"
+        )
+        self.assertEqual(self.docs.missing_app_words(self.repo, ("Share the GPU", "Share the CPU")), ["Share the CPU"])
+
+    def test_a_label_only_a_rust_cfg_test_item_holds_is_not_in_the_app(self):
+        # The tray adds the "…" at run time: the whole label is written out only in the file's own tests.
+        src = self.repo / "apps/desktop/src-tauri/src"
+        src.mkdir(parents=True)
+        (src / "tray.rs").write_text(
+            "impl Menu {\n"
+            "    #[cfg(test)]\n"
+            "    fn fake() -> Self {\n"
+            '        Self::new("Pause sharing")\n'
+            "    }\n"
+            "\n"
+            "    fn label(&self) -> String {\n"
+            '        let mut label = String::from("Stop sharing");\n'
+            "        label.push('…');\n"
+            "        label\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "#[cfg(test)]\n"
+            "#[allow(clippy::unwrap_used)]\n"
+            "mod tests {\n"
+            "    #[test]\n"
+            "    fn labels() {\n"
+            '        assert_eq!(menu().label(), "Stop sharing…");\n'
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        words = ("Stop sharing", "Stop sharing…", "Pause sharing")
+        self.assertEqual(self.docs.missing_app_words(self.repo, words), ["Stop sharing…", "Pause sharing"])
+
+    def test_the_app_s_test_helpers_are_not_the_app(self):
+        web, tauri = self.repo / "apps/web/src", self.repo / "apps/desktop/src-tauri/src"
+        for rel, text in (
+            ("testing/fake-app.ts", 'label: "Open P2PC"'),
+            ("invite/harness.ts", 'click("Approve")'),
+            ("invite/flow.ts", 'export const JOIN = "Join";'),
+        ):
+            (web / rel).parent.mkdir(parents=True, exist_ok=True)
+            (web / rel).write_text(text + "\n", encoding="utf-8")
+        for rel, text in (("testkit.rs", '"Reject"'), ("invite/testing.rs", '"Pre-approve"')):
+            (tauri / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tauri / rel).write_text(text + "\n", encoding="utf-8")
+        words = ("Open P2PC", "Approve", "Join", "Reject", "Pre-approve")
+        self.assertEqual(self.docs.missing_app_words(self.repo, words), ["Open P2PC", "Approve", "Reject", "Pre-approve"])
+
     def test_the_quoted_words_check_names_what_the_guide_or_the_app_lacks(self):
         (self.repo / "apps/web/src").mkdir(parents=True)
         (self.repo / "apps/web/src/a.tsx").write_text("Private chat\nCopy invite\n", encoding="utf-8")
@@ -1541,6 +1596,22 @@ class DocsCheck(unittest.TestCase):
         self.assertIn("not in the app: docs/guide.md: 'Send now'", chk.reason)
         self.assertIn("not in the guide: docs/guide.md: 'Copy invite'", chk.reason)
         self.assertNotIn("'Private chat'", chk.reason)
+
+    def test_a_quoted_label_is_found_only_as_whole_words(self):
+        # "No" is not in "Node", nor "Pause" in "Paused".
+        (self.repo / "apps/web/src").mkdir(parents=True)
+        (self.repo / "apps/web/src/a.tsx").write_text("<p>Node: Paused</p>\n<b>Yes</b> <b>Pause</b>\n", encoding="utf-8")
+        (self.repo / "docs" / "guide.md").write_text("Click **Yes**. The **Node** list shows **Paused**.\n", encoding="utf-8")
+        r = h2core.Result("AC-H2-14", "Docs")
+        with r.check("words") as c:
+            self.docs._quotes_the_app(c, self.repo, {"docs/guide.md": ("Yes", "No", "Pause")})
+        self.assertEqual(
+            (r.checks[0].status, r.checks[0].reason),
+            (
+                h2core.FAIL,
+                "not in the app: docs/guide.md: 'No'; not in the guide: docs/guide.md: 'No', docs/guide.md: 'Pause'",
+            ),
+        )
 
     def test_only_relative_links_that_resolve_nowhere_in_the_repo_are_broken(self):
         (self.repo / "docs" / "other.md").write_text("x\n", encoding="utf-8")

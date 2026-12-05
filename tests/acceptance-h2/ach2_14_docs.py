@@ -84,8 +84,9 @@ GUIDE_APP_WORDS = {
         "Add P2PC to your Home Screen first",
         "Scan pairing code",
         "Install P2PC to open it like an app.",
-        "Stop sharing this PC…",
-        "Turn off my cloud…",
+        # The tray shows these with a "…" that it adds at run time (tray.rs): the sources hold them without it.
+        "Stop sharing this PC",
+        "Turn off my cloud",
         "Private chat",
         "Start the chat",
         "Waiting for a PC",
@@ -131,7 +132,12 @@ GUIDE_APP_WORDS = {
 }
 APP_SOURCES = ("apps/web/src", "apps/desktop/src-tauri/src")
 _APP_SUFFIXES = (".ts", ".tsx", ".rs")
-_TEST_NAME = re.compile(r"(\.test\.[a-z]+|(^|_)tests?\.rs|^testing\.ts)$")
+# Test code, which does not count as the app: test files, the helpers only tests use (src/testing/, the `testing`,
+# `testkit` and `harness` modules), and in a Rust file, an item marked #[cfg(test)] (rustfmt ends it with a `}` at its
+# own indentation).
+_TEST_NAME = re.compile(r"(\.test\.[a-z]+|(^|_)tests?\.rs|^(testing|testkit|harness)\.(ts|rs))$")
+_TEST_DIRS = {"tests", "__tests__", "testing"}
+_RUST_TEST_ITEM = re.compile(r"^([ \t]*)#\[cfg\(test\)\]\n(?:\1#\[[^\n]*\]\n)*\1[^\n;{]*\{\n.*?^\1\}$", re.M | re.S)
 
 _LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 
@@ -176,6 +182,8 @@ def _covers(c: h2core.CheckScope, repo: Path, rel: str, topics) -> None:
 
 
 def _app_text(repo: Path) -> str:
+    """The app's sources, not their tests, with every run of white space as one space: the formatter wraps JSX text
+    anywhere, and the page shows it with one space (the guides are compared the same way)."""
     parts = []
     for top in APP_SOURCES:
         root = repo / top
@@ -183,16 +191,22 @@ def _app_text(repo: Path) -> str:
             inner = path.relative_to(root).parts[:-1]
             if path.suffix not in _APP_SUFFIXES or not path.is_file():
                 continue
-            if _TEST_NAME.search(path.name) or "tests" in inner or "__tests__" in inner:
+            if _TEST_NAME.search(path.name) or _TEST_DIRS.intersection(inner):
                 continue
-            parts.append(path.read_text(encoding="utf-8", errors="replace"))
-    return "\n".join(parts)
+            text = path.read_text(encoding="utf-8", errors="replace")
+            parts.append(_RUST_TEST_ITEM.sub("", text) if path.suffix == ".rs" else text)
+    return " ".join("\n".join(parts).split())
+
+
+def _holds(text: str, words: str) -> bool:
+    """Whether ``text`` holds ``words`` as whole words: "No" is not in "Node", nor "Pause" in "Paused"."""
+    return re.search(rf"(?<!\w){re.escape(words)}(?!\w)", text) is not None
 
 
 def missing_app_words(repo: Path, words) -> list[str]:
     """The ``words`` that no source file of the desktop app or the web app holds (their tests do not count)."""
     text = _app_text(repo)
-    return [w for w in words if w not in text]
+    return [w for w in words if not _holds(text, w)]
 
 
 def _quotes_the_app(c: h2core.CheckScope, repo: Path, quoted: dict) -> None:
@@ -201,8 +215,8 @@ def _quotes_the_app(c: h2core.CheckScope, repo: Path, quoted: dict) -> None:
     for rel, words in quoted.items():
         path = repo / rel
         guide = " ".join(path.read_text(encoding="utf-8").split()) if path.is_file() else ""
-        not_in_guide += [f"{rel}: {w!r}" for w in words if w not in guide]
-        not_in_app += [f"{rel}: {w!r}" for w in words if w not in app]
+        not_in_guide += [f"{rel}: {w!r}" for w in words if not _holds(guide, w)]
+        not_in_app += [f"{rel}: {w!r}" for w in words if not _holds(app, w)]
     c.evidence["words"] = sum(len(words) for words in quoted.values())
     problems = []
     if not_in_app:
