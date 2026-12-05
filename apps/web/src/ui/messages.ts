@@ -2,7 +2,16 @@
 //
 // What the web app tells the user, in one place. Where the spec gives the words, they are its words.
 
-import { ApiError, type Health, HubAnswerError, type Job, type Node, type SetupFailure } from "../cloud/api";
+import type { ChatError } from "../chat/ollama";
+import {
+  ApiError,
+  type Health,
+  HubAnswerError,
+  type Job,
+  type Node,
+  type Setup,
+  type SetupFailure,
+} from "../cloud/api";
 import { type ForgetOutcome, SessionBlocked, type SessionState } from "../hub/session";
 import type { CameraFailure } from "../pairing/camera";
 import type { PairOutcome } from "../pairing/flow";
@@ -253,6 +262,57 @@ export function setupFailed(reason: SetupFailure | null): string {
     case "unknown":
       return "The model download failed";
   }
+}
+
+/** How far the hub's model download is (§7.6, `service.setup`). */
+export function downloadProgress(setup: Setup): string {
+  if (setup.totalMb !== null) {
+    return `Downloading the model: ${gigabytes(setup.completedMb)} of ${gigabytes(setup.totalMb)}`;
+  }
+  return setup.completedMb > 0 ? `Downloading the model: ${gigabytes(setup.completedMb)} so far` : "Downloading the model";
+}
+
+/** Why an answer, or the list of models, did not come from the chat service. */
+export function chatFailed(error: ChatError): string {
+  switch (error.kind) {
+    case "refused":
+      switch (error.code) {
+        case "service_not_running":
+        case "not_found":
+          return "The chat service is not running";
+        case "service_not_ready":
+          return "The chat service is still starting: try again in a moment";
+        case "too_many_connections":
+          return "The chat service has too many connections: try again in a moment";
+        case "node_unreachable":
+          return "Your GPU PC cannot be reached";
+        case "route_not_allowed":
+          return "Your hub does not allow this request to the chat service";
+        default:
+          return "Your hub refused the request";
+      }
+    case "unreachable":
+      return "Your hub cannot be reached right now";
+    case "service":
+      return error.detail === null || error.detail.trim() === ""
+        ? "The chat service reported an error"
+        : `The chat service reported an error: ${error.detail.trim()}`;
+    case "interrupted":
+      return "The connection was interrupted";
+    case "bad_answer":
+      return "The chat service sent an answer this app cannot read";
+    case "too_long":
+      return "The answer was too long and was cut off";
+    case "question_too_long":
+      return "Your message is too long";
+  }
+}
+
+/** A launch met the running instance of another model (`409 singleton_running`, §9.4); `null`: not known yet. */
+export function otherModelRunning(model: string | null): string {
+  return model === null
+    ? "The chat service is already running with another model: stop it to start another one"
+    : `The chat service is already running with the model ${model}: stop it to start another one`;
 }
 
 /** Why a launch of `title` was refused (§7.6). */

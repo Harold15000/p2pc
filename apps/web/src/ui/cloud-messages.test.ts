@@ -2,12 +2,15 @@
 
 import { describe, expect, it } from "vitest";
 
+import { ChatError } from "../chat/ollama";
 import { ApiError, HubAnswerError, type Job, type Node } from "../cloud/api";
 import { SessionBlocked } from "../hub/session";
 import { DeviceError } from "../transport/types";
 import {
   ago,
   chatEnded,
+  chatFailed,
+  downloadProgress,
   gigabytes,
   jobStateWords,
   launchRefused,
@@ -139,6 +142,27 @@ describe("the chat's words (§9.4)", () => {
     expect(setupFailed("eof")).toBe("The model download stopped before it finished");
     expect(setupFailed("deadline")).toBe("The model download took more than 2 hours");
     expect(setupFailed("unknown")).toBe("The model download failed");
+  });
+
+  it("says why an answer did not come", () => {
+    expect(chatFailed(new ChatError("refused", "service_not_ready"))).toBe(
+      "The chat service is still starting: try again in a moment",
+    );
+    expect(chatFailed(new ChatError("refused", "node_unreachable"))).toBe("Your GPU PC cannot be reached");
+    expect(chatFailed(new ChatError("refused", null))).toBe("Your hub refused the request");
+    expect(chatFailed(new ChatError("service", null, "out of memory"))).toBe(
+      "The chat service reported an error: out of memory",
+    );
+    expect(chatFailed(new ChatError("service"))).toBe("The chat service reported an error");
+    expect(chatFailed(new ChatError("interrupted"))).toBe("The connection was interrupted");
+    expect(chatFailed(new ChatError("unreachable"))).toBe("Your hub cannot be reached right now");
+  });
+
+  it("says how far the model download is", () => {
+    const pulling = { state: "pulling" as const, completedMb: 1024, totalMb: 2290, tries: 1, reason: null };
+    expect(downloadProgress(pulling)).toBe("Downloading the model: 1 GB of 2.2 GB");
+    expect(downloadProgress({ ...pulling, totalMb: null })).toBe("Downloading the model: 1 GB so far");
+    expect(downloadProgress({ ...pulling, completedMb: 0, totalMb: null })).toBe("Downloading the model");
   });
 
   it("says why a launch was refused, in the spec's words for the daily limit", () => {
