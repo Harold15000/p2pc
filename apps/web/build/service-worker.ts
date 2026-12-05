@@ -2,9 +2,9 @@
 //
 // dist/sw.js, the service worker of H2 §9.6 item 5: src/sw/worker.ts compiled on its own into a classic script that
 // starts the worker with the shell of its build. The shell is what the page needs to start offline: the page
-// (index.html, which /pair and /invite also serve: pages.ts), the files of assets/, and the web app manifest with its icons, each with its
-// SRI digest, so that the worker caches only the bytes this build made. Nothing else is in it: not sw.js, not the
-// notices, not web-manifest.json and its signature, not the host's config files.
+// (index.html, which /pair and /invite also serve: pages.ts), the files of assets/, and the web app manifest with its
+// icons, each with its SRI digest, so that the worker caches only the bytes this build made. Nothing else is in it:
+// not sw.js, not the notices, not web-manifest.json and its signature, not the host's config files.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";

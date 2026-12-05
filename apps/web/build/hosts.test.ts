@@ -265,7 +265,7 @@ describe("nginxConfig (the nginx sample)", () => {
     expect(only(manifest, "expires").args).toEqual(["-1"]);
   });
 
-  it("answers every path a link opens with the page, revalidated, and a path the build has no page for with 404", () => {
+  it("answers every path a link opens with the page, revalidated, and a link without its page with 404", () => {
     const tls = named(parseNginx(nginxConfig(RELAYS)), "server").find(
       (server) => named(server.block ?? [], "listen", "443", "ssl").length > 0,
     );

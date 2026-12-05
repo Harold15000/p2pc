@@ -229,8 +229,8 @@ function AlreadyPaired({ app }: { app: AppContext }): JSX.Element {
     <section>
       <h1>This browser is paired</h1>
       <p>
-        It is paired with {displayHubName(app.device?.paired?.hubName)}. To pair it with another cloud, use Forget this cloud in
-        Settings first.
+        It is paired with {displayHubName(app.device?.paired?.hubName)}. To pair it with another cloud, use Forget this
+        cloud in Settings first.
       </p>
       <p>
         <a href="#/">Go to the home page</a>
