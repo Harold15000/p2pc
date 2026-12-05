@@ -20,7 +20,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -470,14 +471,88 @@ fn finish(part: &Path, dest: &Path, pin: &ImagePin) -> Result<VerifiedImage, Ima
     })
 }
 
+/// What a [`Deadline`] reads the time from: [`Instant::now`], or a test's own clock.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// The words of a request or a read refused because its [`Deadline`] has passed.
+pub const DEADLINE_PASSED: &str = "the time limit for the whole transfer has passed";
+
+/// A time limit for a whole series of requests and reads (H2 §9.6, R-12): a per-read timeout alone lets an origin that
+/// sends a byte now and then, or a long list of files, keep a check going for days.
+#[derive(Clone)]
+pub struct Deadline {
+    /// `None`: the limit is too far to be represented, that is, none.
+    at: Option<Instant>,
+    clock: Clock,
+}
+
+impl fmt::Debug for Deadline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Deadline")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Deadline {
+    /// `limit` from now.
+    pub fn after(limit: Duration) -> Self {
+        Self::with_clock(limit, Arc::new(Instant::now))
+    }
+
+    /// `limit` from now on `clock`, which every later check reads too (tests use a clock that moves on by itself).
+    pub fn with_clock(limit: Duration, clock: Clock) -> Self {
+        let at = clock().checked_add(limit);
+        Self { at, clock }
+    }
+
+    /// The time left: zero once it has passed.
+    pub fn remaining(&self) -> Duration {
+        self.at
+            .map_or(Duration::MAX, |at| at.saturating_duration_since((self.clock)()))
+    }
+
+    /// The limit has passed.
+    pub fn passed(&self) -> bool {
+        self.remaining().is_zero()
+    }
+}
+
+/// A body read under a [`Deadline`], checked before every read: once it has passed, each read fails with
+/// [`io::ErrorKind::TimedOut`]. A read already waiting ends at the fetcher's own timeout.
+#[derive(Debug)]
+pub struct DeadlineRead<R> {
+    inner: R,
+    deadline: Deadline,
+}
+
+impl<R> DeadlineRead<R> {
+    /// `inner`, read until `deadline`.
+    pub fn new(inner: R, deadline: Deadline) -> Self {
+        Self { inner, deadline }
+    }
+}
+
+impl<R: Read> Read for DeadlineRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.passed() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, DEADLINE_PASSED));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// The real [`RangeFetch`]: reqwest's blocking client over rustls (`ring`, the OS certificate store), HTTPS only (a
 /// redirect to plain HTTP is refused too), redirects followed (release assets live behind one), a 30 s connect
 /// timeout and a 60 s timeout on the response and on every read of the body.
+///
+/// With [`HttpFetcher::with_deadline`], the whole series of requests and reads also ends at the deadline.
 ///
 /// Blocking: never call it from inside an async task (use `spawn_blocking`).
 #[derive(Debug, Clone)]
 pub struct HttpFetcher {
     client: reqwest::blocking::Client,
+    deadline: Option<Deadline>,
 }
 
 /// The connect timeout of [`HttpFetcher`].
@@ -510,7 +585,14 @@ impl HttpFetcher {
             .user_agent(concat!("p2pc-desktop/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| ImageError::Download(format!("HTTP client setup failed: {e}")))?;
-        Ok(Self { client })
+        Ok(Self { client, deadline: None })
+    }
+
+    /// This fetcher, under an overall `deadline` for all its requests and reads.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Deadline) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     #[cfg(test)]
@@ -525,6 +607,19 @@ impl HttpFetcher {
 impl RangeFetch for HttpFetcher {
     fn fetch(&self, url: &str, offset: u64) -> Result<FetchResponse, String> {
         let mut req = self.client.get(url);
+        if let Some(deadline) = &self.deadline {
+            let left = deadline.remaining();
+            if left.is_zero() {
+                return Err(DEADLINE_PASSED.to_owned());
+            }
+            // With less than one read timeout left, the request's own timeout is the time left. reqwest applies it to
+            // the connection, the response, the whole body and each read, so even a stalled read ends at the deadline.
+            // Further off, the 60 s per read stays (a request timeout would also cap the whole body), and the
+            // deadline is checked before every read.
+            if left < READ_TIMEOUT {
+                req = req.timeout(left);
+            }
+        }
         if offset > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
         }
@@ -539,11 +634,16 @@ impl RangeFetch for HttpFetcher {
             .as_deref()
             .and_then(ContentRange::parse);
         let content_length = header(reqwest::header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
+        let status = resp.status().as_u16();
+        let body: Box<dyn Read + Send> = match &self.deadline {
+            Some(deadline) => Box::new(DeadlineRead::new(resp, deadline.clone())),
+            None => Box::new(resp),
+        };
         Ok(FetchResponse {
-            status: resp.status().as_u16(),
+            status,
             content_range,
             content_length,
-            body: Box::new(resp),
+            body,
         })
     }
 }
@@ -552,6 +652,7 @@ impl RangeFetch for HttpFetcher {
 mod tests {
     use std::cell::RefCell;
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
 
@@ -968,5 +1069,131 @@ mod tests {
         go(&fetcher, &pin, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), data);
         assert_eq!(server.join().unwrap(), vec![None, Some(40_000)]);
+    }
+
+    /// A clock that moves on by `step` each time it is read: a slow origin without waiting for one.
+    fn ticking_clock(step: Duration) -> Clock {
+        let start = Instant::now();
+        let ticks = Arc::new(AtomicU32::new(0));
+        Arc::new(move || start + step * ticks.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Reads the request's head (up to the empty line) from `conn`.
+    fn read_head(conn: &std::net::TcpStream) {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(conn);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim_end().is_empty() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_read_stops_once_the_deadline_has_passed() {
+        let deadline = Deadline::with_clock(Duration::from_secs(10), ticking_clock(Duration::from_secs(1)));
+        assert!(!deadline.passed());
+        let mut body = DeadlineRead::new(io::repeat(b'x'), deadline);
+        let mut buf = [0u8; 4];
+        let mut reads = 0;
+        let err = loop {
+            assert!(reads < 100, "the deadline never stopped the reads");
+            match body.read(&mut buf) {
+                Ok(_) => reads += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(reads <= 10, "{reads} reads after the deadline");
+        // It stays stopped.
+        assert_eq!(body.read(&mut buf).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// R-12: an origin that keeps sending (a trickle, an endless body) is stopped by the overall deadline, checked
+    /// between reads; the part is kept for the next try.
+    #[test]
+    fn the_real_fetcher_stops_a_slow_endless_body_at_its_deadline() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            read_head(&conn);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+            let chunk = [7u8; 4096];
+            // Until the client hangs up.
+            while conn.write_all(&chunk).is_ok() {}
+        });
+        // Each look at the clock is a minute: the 20-minute deadline passes after about 20 reads.
+        let deadline = Deadline::with_clock(Duration::from_secs(20 * 60), ticking_clock(Duration::from_secs(60)));
+        let fetcher = HttpFetcher::plain_http_for_tests().with_deadline(deadline);
+        let pin = ImagePin {
+            url: format!("http://{addr}/p2pc-node.tar.gz"),
+            sha256: digest(b"never"),
+            max_bytes: 8 << 20,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("img.tar.gz");
+        let err = go(&fetcher, &pin, &dest).unwrap_err();
+        assert!(
+            matches!(&err, ImageError::Download(m) if m.contains("time limit")),
+            "{err:?}"
+        );
+        assert!(part_path(&dest).exists(), "the part is kept: the next try resumes");
+        drop(fetcher);
+        server.join().unwrap();
+    }
+
+    /// Near the deadline a stalled read does not take a whole read timeout (60 s): the request's own timeout is the
+    /// time left.
+    #[test]
+    fn the_real_fetcher_does_not_wait_past_its_deadline_on_a_stalled_body() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, stalled) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            read_head(&conn);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789");
+            // Holds the connection open, sending nothing more, until the test is done.
+            let _ = stalled.recv();
+        });
+        let started = Instant::now();
+        let fetcher = HttpFetcher::plain_http_for_tests().with_deadline(Deadline::after(Duration::from_millis(300)));
+        let outcome = fetcher
+            .fetch(&format!("http://{addr}/web-manifest.json"), 0)
+            .and_then(|mut resp| {
+                let mut body = Vec::new();
+                resp.body.read_to_end(&mut body).map_err(|e| e.to_string())
+            });
+        let took = started.elapsed();
+        drop(release);
+        server.join().unwrap();
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(took < READ_TIMEOUT / 4, "it waited {took:?}");
+    }
+
+    #[test]
+    fn the_real_fetcher_makes_no_request_after_its_deadline() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deadline = Deadline::with_clock(Duration::ZERO, ticking_clock(Duration::from_secs(1)));
+        assert!(deadline.passed());
+        let fetcher = HttpFetcher::plain_http_for_tests().with_deadline(deadline);
+        let err = fetcher.fetch(&format!("http://{addr}/a.js"), 0).unwrap_err();
+        assert!(err.contains("time limit"), "{err}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "no connection was made"
+        );
     }
 }
