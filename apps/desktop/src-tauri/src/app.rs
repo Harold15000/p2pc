@@ -20,6 +20,10 @@
 //! - **The node** (§8.4, §8.8): the controls run on [`crate::node::control::WslNode`]; a thread polls the node's
 //!   status every ten seconds ([`crate::node::monitor`]) and redraws the tray when the state changed. A share
 //!   change, the web app's address in Settings and "Join again" hold the same slot as a control while they run.
+//! - **"Join my cloud"** (§5.4, T2-44): [`crate::invite`]'s screen, with one invite at a time served by a relay-only
+//!   listener on Tauri's runtime. The invite closes with the window, on "Cancel" and when the app quits. The join runs
+//!   through the first-run flow: at step 4, or forced on a joined PC whose cloud is gone or that was removed, with the
+//!   app's slot held.
 //! - **Updates** (§14, §9.6, T2-45): the updater plugin (used from Rust only), [`crate::update::glue`]'s checks and its
 //!   background thread (automatic checks only with the user's yes), the web app's verification and the distro's
 //!   upgrade, with the app in `updating` while it runs.
@@ -39,24 +43,29 @@ use tauri::{AppHandle, Manager, RunEvent, State, Url, WebviewWindow, WebviewWind
 
 use p2pc_wsl::Layout;
 use p2pc_wsl::runner::{Pause, ThreadPause};
+use time::OffsetDateTime;
 
 use crate::autostart::{self, AutostartError};
 use crate::bridge::Bridge;
 use crate::bridge::glue as bridge;
 use crate::capabilities::MAIN_WINDOW;
 use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run_reserved};
+use crate::invite::failure::JoinFailure;
+use crate::invite::listener::Listener;
+use crate::invite::place::{self as join_rules, Place, Start};
+use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
 use crate::navigation::{self, Navigation};
 use crate::node::monitor::{Monitor, POLL_INTERVAL, TIMER_FILE};
 use crate::settings::{Settings, SettingsFile, Startup, startup};
 use crate::setup::flow::{Setup, SetupView, ShareRequest, WebAccessView};
-use crate::setup::host::{SetupHost, UnavailableHost};
+use crate::setup::host::{JoinToken, SetupHost, UnavailableHost};
 use crate::setup::hub::{NoDevice, OwnerDevice};
 use crate::setup::record::{RecordFile, ShareRecord};
 use crate::setup::starting_machine;
 use crate::setup::wsl_host::{WslHost, WslHostParts, compiled_image_pin};
-use crate::state::{Event, Machine, Role, State as AppState};
+use crate::state::{Control, Event, Machine, Role, State as AppState};
 use crate::tray::{self as tray_model, Effect, ICON_SIZE, MenuEntry};
 use crate::update::distro::Choice;
 use crate::update::glue::{self as updates, AppFacts, UpdateView, Updates, WebShown};
@@ -85,6 +94,8 @@ struct Shared {
     setup: Arc<Setup>,
     /// "Keep this PC awake while sharing" (§8.6): the thread that holds `SetThreadExecutionState`.
     keep_awake: KeepAwake,
+    /// "Join my cloud" (§5.4): the screen, and the one invite it serves.
+    joining: Arc<Joining>,
 }
 
 impl Shared {
@@ -139,6 +150,12 @@ pub fn run() -> ExitCode {
             web_access,
             set_web_access,
             join_again,
+            join_status,
+            join_start,
+            join_cancel,
+            join_confirm,
+            join_paste,
+            join_start_sharing,
             update_status,
             update_check,
             update_install,
@@ -174,9 +191,10 @@ pub fn run() -> ExitCode {
         // exit code) ends the process.
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         // Quitting closes step 5's QR screen too: its pairing ticket is revoked (§5.2), best effort, before the
-        // process ends.
+        // process ends. An invite shown closes, with its listener (§5.4).
         RunEvent::Exit => {
             if let Some(shared) = app.try_state::<Shared>() {
+                shared.joining.cancel();
                 let _ = shared.setup.close_pairing();
             }
         }
@@ -215,6 +233,7 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
         node: Arc::clone(&node),
         setup: Arc::clone(&first_run),
         keep_awake: KeepAwake::start_for_this_os(),
+        joining: Arc::new(Joining::default()),
     });
     app.manage(Updates::new(app.handle(), hub, first_run));
     app.manage(Bridge::new(link));
@@ -343,8 +362,10 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow, Box<dyn Error>> {
             api.prevent_close();
             let _ = to_hide.hide();
             // The QR screen of first-run step 5 closes with the window: its pairing ticket is revoked (§5.2), off the
-            // UI thread, best effort.
+            // UI thread, best effort. So does an invite of "Join my cloud", with its listener (§5.4); a join that
+            // runs goes on.
             if let Some(shared) = to_hide.app_handle().try_state::<Shared>() {
+                shared.joining.cancel();
                 let setup = Arc::clone(&shared.setup);
                 tauri::async_runtime::spawn_blocking(move || {
                     let _ = setup.close_pairing();
@@ -725,6 +746,181 @@ async fn join_again(app: AppHandle) -> Result<StatusView, CommandError> {
     let shared = app.state::<Shared>();
     let status = shared.core()?.take_status();
     Ok(status)
+}
+
+// --- "Join my cloud" (§5.4, T2-44): the invite, the join and the node's start ---
+
+fn joining(app: &AppHandle) -> Arc<Joining> {
+    Arc::clone(&app.state::<Shared>().joining)
+}
+
+/// Where a join may run now ([`crate::invite::place`]).
+fn join_place(app: &AppHandle) -> Option<Place> {
+    let record = app.state::<Shared>().setup.record().ok()?;
+    join_rules::place(&current_machine(app), &record)
+}
+
+/// How the node of a PC that has just joined starts now ([`crate::invite::place`]).
+fn joined_start(app: &AppHandle) -> Option<Start> {
+    let record = app.state::<Shared>().setup.record().ok()?;
+    join_rules::start(&current_machine(app), &record)
+}
+
+/// A new invite: the agent's NodeId, read in the distro on a blocking thread, and a relay-only listener on Tauri's
+/// runtime.
+async fn make_invite(node: Arc<AppNode>) -> Result<(Invitation, Listener), JoinFailure> {
+    let offer = Offer::of_release(&Release::compiled())?;
+    let agent = tauri::async_runtime::spawn_blocking(move || join_screen::agent_node_id(node.host()))
+        .await
+        .unwrap_or(Err(JoinFailure::AgentUnreadable))?;
+    let runtime = tauri::async_runtime::handle();
+    join_screen::open(agent, &offer, runtime.inner()).await
+}
+
+/// The join itself: first run's at step 4, or a forced one on a joined PC whose cloud is gone or that was removed,
+/// with the app's slot held and the error cleared once it succeeded (the PC is then `stopped`, §8.4).
+async fn join_with(app: &AppHandle, place: Place, token: JoinToken) -> Result<(), JoinFailure> {
+    let setup = first_run(app);
+    match place {
+        Place::FirstRun => tauri::async_runtime::spawn_blocking(move || setup.join_cloud(&token))
+            .await
+            .unwrap_or(Err(JoinFailure::JoinFailed)),
+        Place::Again => {
+            let app2 = app.clone();
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                let shared = app2.state::<Shared>();
+                run_reserved(&shared.core, join_rules::joins_again, || {
+                    let joined = setup.rejoin_cloud(&token);
+                    let event = joined.is_ok().then_some(Event::FaultCleared);
+                    (joined, event)
+                })
+            })
+            .await;
+            refresh_tray(app);
+            match outcome {
+                Ok(Ok(joined)) => joined,
+                Ok(Err(_)) => Err(JoinFailure::NotAllowed),
+                Err(_) => Err(JoinFailure::JoinFailed),
+            }
+        }
+    }
+}
+
+/// Starts the node of a PC that has just joined: first run's last step, after which the app leaves `setup` for
+/// `sharing` (§8.4 "setup done"), or "Start sharing" from `stopped`.
+async fn start_joined(app: &AppHandle, start: Start) -> Result<(), JoinFailure> {
+    match start {
+        Start::FirstRun => {
+            let setup = first_run(app);
+            tauri::async_runtime::spawn_blocking(move || setup.start_joined_node())
+                .await
+                .unwrap_or(Err(JoinFailure::NotStarted))?;
+            {
+                let shared = app.state::<Shared>();
+                if let Ok(mut core) = shared.core() {
+                    let _ = core.apply(Event::SetupDone(Role::Joined));
+                }
+            }
+            refresh_tray(app);
+            Ok(())
+        }
+        Start::Control => run_control(app, Control::Start.as_str())
+            .await
+            .map(|_| ())
+            .map_err(|_| JoinFailure::NotStarted),
+    }
+}
+
+/// The "Join my cloud" screen.
+#[tauri::command]
+fn join_status(shared: State<'_, Shared>) -> JoinView {
+    shared.joining.view()
+}
+
+/// "Join my cloud" (first-run step 4), or "Join another cloud" (§8.8): a new invite, shown as a QR code and served by a
+/// relay-only listener until it is used, expires or is cancelled (§5.4 steps 1-2).
+#[tauri::command]
+async fn join_start(app: AppHandle) -> Result<JoinView, CommandError> {
+    if join_place(&app).is_none() {
+        return Err(CommandError::NotAllowed);
+    }
+    let joining = joining(&app);
+    let ticket = joining.begin().map_err(|_| CommandError::Busy)?;
+    let node = Arc::clone(&app.state::<Shared>().node);
+    match make_invite(node).await {
+        Ok((invitation, listener)) => {
+            joining.show(ticket, invitation, Box::new(listener));
+        }
+        Err(failure) => joining.not_made(ticket, failure),
+    }
+    Ok(joining.view())
+}
+
+/// "Cancel": the invite closes, with its listener.
+#[tauri::command]
+fn join_cancel(shared: State<'_, Shared>) -> JoinView {
+    shared.joining.cancel();
+    shared.joining.view()
+}
+
+/// "Join", once the hub phrase is shown (§5.4 step 8): the agent joins with the phone's join token through stdin, the
+/// listener closes, and the node starts. The owner approved this PC on the hub PC before the phone got the token.
+#[tauri::command]
+async fn join_confirm(app: AppHandle) -> Result<JoinView, CommandError> {
+    let place = join_place(&app).ok_or(CommandError::NotAllowed)?;
+    let joining = joining(&app);
+    let token = joining.take_token().map_err(|_| CommandError::NotAllowed)?;
+    let settled = match join_with(&app, place, token).await {
+        Err(failure) => Settled::Failed(failure),
+        Ok(()) => match joined_start(&app) {
+            Some(start) => match start_joined(&app, start).await {
+                Ok(()) => Settled::Done,
+                Err(_) => Settled::NotStarted,
+            },
+            None => Settled::NotStarted,
+        },
+    };
+    joining.settle(settled);
+    Ok(joining.view())
+}
+
+/// "Paste invite" (§5.4 "Fallback: invite text"): the agent joins with the pasted join token through stdin, never on
+/// a command line. The node waits for "Start sharing", and its node phrase is shown (§5.5).
+#[tauri::command]
+async fn join_paste(app: AppHandle, invite: String) -> Result<JoinView, CommandError> {
+    let place = join_place(&app).ok_or(CommandError::NotAllowed)?;
+    let joining = joining(&app);
+    let Ok(token) = joining.paste(&invite, OffsetDateTime::now_utc()) else {
+        return Ok(joining.view());
+    };
+    let settled = match join_with(&app, place, token).await {
+        Err(failure) => Settled::Failed(failure),
+        Ok(()) => {
+            let node = Arc::clone(&app.state::<Shared>().node);
+            let read = tauri::async_runtime::spawn_blocking(move || join_screen::agent_node_id(node.host()).ok())
+                .await
+                .ok()
+                .flatten();
+            Settled::Joined { node: read }
+        }
+    };
+    joining.settle(settled);
+    Ok(joining.view())
+}
+
+/// "Start sharing" after a pasted invite joined this PC: the owner confirms that its node may take leases (§5.4
+/// "Fallback"), or tries again after the node did not start.
+#[tauri::command]
+async fn join_start_sharing(app: AppHandle) -> Result<JoinView, CommandError> {
+    let start = joined_start(&app).ok_or(CommandError::NotAllowed)?;
+    let joining = joining(&app);
+    joining.start_sharing().map_err(|_| CommandError::NotAllowed)?;
+    let settled = match start_joined(&app, start).await {
+        Ok(()) => Settled::Done,
+        Err(failure) => Settled::Failed(failure),
+    };
+    joining.settle(settled);
+    Ok(joining.view())
 }
 
 // --- Updates (§14, §9.6) ---
