@@ -1,0 +1,42 @@
+[package]
+name = "release-pipeline"
+description = "Plans, stages, signs, verifies and publishes a release of the desktop app (H2 spec §14). A release tool, not shipped."
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "release_pipeline"
+path = "src/lib.rs"
+
+[[bin]]
+name = "release-pipeline"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+# The release key's format (spec §5.1): the Tauri updater signature of the installer is a minisign signature.
+minisign.workspace = true
+# The node image pin, checked by the same code the desktop app checks it with (H2 §8.3, §14.2).
+p2pc-wsl = { version = "0.1.0", path = "../../crates/p2pc-wsl" }
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# `verify` unpacks the release page's web archive into a scratch directory to check it is the signed build.
+tempfile.workspace = true
+# The template bundle (§7.6): compiled, signed and verified by the code of `scripts/templates-bundle`.
+templates-bundle = { version = "0.1.0", path = "../templates-bundle" }
+thiserror.workspace = true
+time.workspace = true
+toml.workspace = true
+url.workspace = true
+# The web manifest (§9.6): written, signed and verified by the code of `scripts/web-manifest`.
+web-manifest = { version = "0.1.0", path = "../web-manifest" }
+
+[lints]
+workspace = true

@@ -11,6 +11,7 @@ members = [
   "crates/p2pc-device",
   "crates/p2pc-device-wasm",
   "crates/p2pc-wsl",
+  "scripts/release",
   "scripts/templates-bundle",
   "scripts/web-manifest",
 ]

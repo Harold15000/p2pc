@@ -75,6 +75,48 @@ assert_true "CC_wasm32_unknown_unknown instead of clang" \
 assert_false "the build stops when a tool is missing" in_path "$no_bindgen" bash "$script"
 assert_contains "$(in_path "$no_bindgen" bash "$script" 2>&1)" "wasm-bindgen is not installed" "and says why"
 
+# --- Node.js at the version of apps/web/.node-version, the one CI builds with -----------------------------------------
+printf '26.7.0\n' >"$SCRATCH/node-version"
+# fake_node <dir> <answer>: a `node` in <dir> whose --version prints <answer>.
+fake_node() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\necho "%s"\n' "$2" >"$1/node"
+  chmod +x "$1/node"
+}
+fake_node "$SCRATCH/node-same" v26.7.0
+fake_node "$SCRATCH/node-other" v22.12.0
+same_node="$(path_without "$SCRATCH/node-same")"
+other_node="$(path_without "$SCRATCH/node-other")"
+no_node="$(path_without "$fake" node)"
+assert_true "the Node.js of .node-version" in_path "$same_node" node_version_is "$SCRATCH/node-version"
+assert_false "another Node.js" in_path "$other_node" node_version_is "$SCRATCH/node-version"
+assert_contains "$(in_path "$other_node" node_version_is "$SCRATCH/node-version" 2>&1)" \
+  "node v22.12.0 is not the v26.7.0 of" "names both versions"
+assert_false "no Node.js" in_path "$no_node" node_version_is "$SCRATCH/node-version"
+# The reproducible build (CI's, and a release's) stops on another Node.js before it builds anything.
+repro_fake="$SCRATCH/repro-fake"
+mkdir -p "$repro_fake"
+printf '#!/usr/bin/env bash\necho "wasm-bindgen %s"\n' "$ours" >"$repro_fake/wasm-bindgen"
+printf '#!/usr/bin/env bash\necho "clang version 99.0.0"\n' >"$repro_fake/clang"
+chmod +x "$repro_fake/wasm-bindgen" "$repro_fake/clang"
+fake_node "$repro_fake" v1.0.0
+old_node="$(path_without "$repro_fake")"
+assert_false "--check-reproducible with another Node.js" in_path "$old_node" bash "$script" --check-reproducible
+assert_contains "$(in_path "$old_node" bash "$script" --check-reproducible 2>&1)" \
+  "node v1.0.0 is not the v$(tr -d '[:space:]' <"$ROOT_DIR/apps/web/.node-version") of apps/web/.node-version" \
+  "says which one CI uses"
+
+# --- the toolchain report names the C compiler's version, not only its name ------------------------------------------
+tc="$SCRATCH/toolchain"
+mkdir -p "$tc"
+for tool in rustc cargo wasm-bindgen node npm; do
+  printf '#!/usr/bin/env bash\necho "%s 1.0.0"\n' "$tool" >"$tc/$tool"
+done
+printf '#!/usr/bin/env bash\necho "Ubuntu clang version 18.1.3"\n' >"$tc/clang-18"
+chmod +x "$tc"/*
+assert_contains "$(in_path "$(path_without "$tc")" env CC_wasm32_unknown_unknown=clang-18 bash -c "source '$script' && toolchain")" \
+  "CC_wasm32_unknown_unknown=clang-18: Ubuntu clang version 18.1.3" "the named compiler's version"
+
 # --- no path of this machine in the module ----------------------------------------------------------------------------
 printf 'wasm\0/home/builder/src/lib.rs\0' >"$SCRATCH/module.wasm"
 assert_true "a path of this machine is found" names_machine_path "$SCRATCH/module.wasm" /nowhere /home/builder
