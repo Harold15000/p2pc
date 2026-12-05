@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_hub_crosses_as_its_node_id_and_relays() {
-        let key = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let key = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"; // gitleaks:allow
         let hub = HubAddr::new(
             EndpointKey::from_str(key).expect("a key"),
             vec![url::Url::parse("https://relay.example.invalid/").expect("a url")],
