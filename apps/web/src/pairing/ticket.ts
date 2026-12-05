@@ -14,11 +14,11 @@ export const MAX_PAIRING_TICKET_LEN = 2048;
 /** p2pc-proto `PAIRING_CODE_LEN`. */
 const PAIRING_CODE_LEN = 16;
 /** p2pc-proto `auth::MAX_RELAYS` and `auth::MAX_RELAY_URL_LEN`. */
-const MAX_RELAYS = 8;
+export const MAX_RELAYS = 8;
 const MAX_RELAY_URL_LEN = 512;
 /** The unix seconds of -9999-01-01T00:00:00Z and 9999-12-31T23:59:59Z, the range of the `time` crate's dates. */
-const MIN_EXPIRY = -377705116800;
-const MAX_EXPIRY = 253402300799;
+export const MIN_EXPIRY = -377705116800;
+export const MAX_EXPIRY = 253402300799;
 
 const HUB = /^[0-9a-f]{64}$/;
 const FIELDS = ["c", "e", "h", "r", "v"];
@@ -66,7 +66,7 @@ function utf8Length(text: string): number {
 }
 
 /** H1's relay check (p2pc-proto `auth::relay_ok`): `http` or `https`, a host, no credentials, at most 512 bytes. */
-function parseRelay(raw: string): string | null {
+export function parseRelay(raw: string): string | null {
   if (utf8Length(raw) > MAX_RELAY_URL_LEN) return null;
   let url: URL;
   try {
@@ -122,7 +122,7 @@ export function decodeTicket(text: string): DecodeResult {
   return { ok: true, ticket: new PairingTicket(text, h as string, relays, expiresAt) };
 }
 
-function isLoopback(hostname: string): boolean {
+export function isLoopback(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
