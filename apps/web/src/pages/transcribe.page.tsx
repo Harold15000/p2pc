@@ -695,7 +695,8 @@ export function transcribePage(services?: TranscribeServices): PageDef {
     used ??= browserServices();
     return <TranscribePage app={props.app} services={used} />;
   };
-  return { path: "/transcribe", title: "Transcribe", nav: 30, component };
+  // Between the chat (10) and the jobs (30), as in the table of H2 §9.2.
+  return { path: "/transcribe", title: "Transcribe", nav: 20, component };
 }
 
 export const page: PageDef = transcribePage();

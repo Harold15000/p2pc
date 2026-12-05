@@ -771,7 +771,9 @@ describe("/transcribe: what the hub and the file say is text (§9.5)", () => {
 
 describe("/transcribe: the page and the browser", () => {
   it("is a page of the navigation bar, for paired devices only", async () => {
-    expect(page).toMatchObject({ path: "/transcribe", title: "Transcribe", nav: 30 });
+    // Its place in the bar is checked where all the pages are known (shell/page-modules.test.ts).
+    expect(page).toMatchObject({ path: "/transcribe", title: "Transcribe" });
+    expect(page.nav).toBeTypeOf("number");
     expect(page.unpaired).toBeUndefined();
     app = await mountApp({
       hub,
