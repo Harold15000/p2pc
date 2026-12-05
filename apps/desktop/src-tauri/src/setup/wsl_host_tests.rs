@@ -554,6 +554,134 @@ fn a_failed_write_leaves_server_toml_alone_and_removes_the_temporary_file() {
     );
 }
 
+fn web_access() -> WebAccess {
+    WebAccess {
+        web_app_origin: "https://app.example.invalid".into(),
+        relays: vec![
+            "https://relay.example.invalid/".into(),
+            "https://relay2.example.invalid/".into(),
+        ],
+    }
+}
+
+#[test]
+fn the_web_access_is_written_like_the_quota_and_every_other_key_is_kept() {
+    let runner = FakeRunner::default();
+    runner.on(
+        runs(&["/bin/cat", SERVER_TOML]),
+        Output::with(
+            0,
+            "bind = \"127.0.0.1:7477\"\n[blobs]\nblobs_quota_mb = 20480\n[iroh]\nsecret_key_file = \"iroh.key\"\n",
+        ),
+    );
+    runner.on(starts(&["/usr/bin/dd"]), Output::with(0, ""));
+    runner.on(starts(&["/bin/chmod"]), Output::with(0, ""));
+    runner.on(starts(&["/bin/mv"]), Output::with(0, ""));
+    let h = host(runner);
+    h.set_web_access(&web_access()).expect("written");
+    let commands = h.runner.distro_commands();
+    assert_eq!(
+        commands,
+        vec![
+            vec!["/bin/cat".to_owned(), SERVER_TOML.into()],
+            vec![
+                "/usr/bin/dd".to_owned(),
+                format!("of={SERVER_TOML_TEMP}"),
+                "status=none".into()
+            ],
+            vec!["/bin/chmod".to_owned(), "0600".into(), SERVER_TOML_TEMP.into()],
+            vec![
+                "/bin/mv".to_owned(),
+                "-f".into(),
+                SERVER_TOML_TEMP.into(),
+                SERVER_TOML.into()
+            ],
+        ]
+    );
+    let dd = &h.runner.calls()[1];
+    let written = String::from_utf8(dd.stdin_bytes().expect("stdin").to_vec()).expect("utf-8");
+    let table: toml::Table = written.parse().expect("TOML");
+    assert_eq!(
+        table["devices"]["web_app_origin"].as_str(),
+        Some("https://app.example.invalid")
+    );
+    let relays: Vec<&str> = table["iroh"]["relays"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(
+        relays,
+        ["https://relay.example.invalid/", "https://relay2.example.invalid/"]
+    );
+    // What was there stays.
+    assert_eq!(table["iroh"]["secret_key_file"].as_str(), Some("iroh.key"));
+    assert_eq!(table["blobs"]["blobs_quota_mb"].as_integer(), Some(20_480));
+    assert_eq!(table["bind"].as_str(), Some("127.0.0.1:7477"));
+}
+
+#[test]
+fn a_web_access_that_cannot_be_written_leaves_server_toml_alone() {
+    // The config cannot be read.
+    let h = host(FakeRunner::default());
+    assert!(h.set_web_access(&web_access()).is_err());
+    assert_eq!(h.runner.distro_commands().len(), 1, "only the read");
+    // It is not what the app can edit.
+    let runner = FakeRunner::default();
+    runner.on(
+        runs(&["/bin/cat", SERVER_TOML]),
+        Output::with(0, "devices = \"not a table\"\n"),
+    );
+    let h = host(runner);
+    assert!(h.set_web_access(&web_access()).is_err());
+    assert_eq!(h.runner.distro_commands().len(), 1, "nothing is written");
+    // The write fails: no rename, and the temporary file is removed.
+    let runner = FakeRunner::default();
+    runner.on(runs(&["/bin/cat", SERVER_TOML]), Output::with(0, "[blobs]\n"));
+    runner.on(starts(&["/usr/bin/dd"]), Output::with(1, ""));
+    runner.on(starts(&["/bin/rm"]), Output::with(0, ""));
+    let h = host(runner);
+    assert!(h.set_web_access(&web_access()).is_err());
+    let commands = h.runner.distro_commands();
+    assert!(!commands.iter().any(|c| c[0] == "/bin/mv"));
+    assert_eq!(
+        commands.last().expect("rm"),
+        &["/bin/rm", "-f", SERVER_TOML_TEMP].map(String::from)
+    );
+}
+
+#[test]
+fn join_again_forces_the_join_with_the_token_on_stdin_only() {
+    let token = "p2pc_join_EXAMPLEONLYNOTAREALTOKEN"; // gitleaks:allow
+    let runner = FakeRunner::default();
+    runner.on(runs(&["/usr/bin/test", "-e", AGENT_CONFIG]), Output::with(0, ""));
+    runner.on(
+        runs(&[AGENT_BIN, "--config", AGENT_CONFIG, "join", "-", "--force"]),
+        Output::with(0, ""),
+    );
+    let h = host(runner);
+    assert_eq!(h.rejoin_agent(&JoinToken::new(token.into())), JoinResult::Joined);
+    let join = h.runner.calls().pop().expect("join");
+    assert_eq!(join.stdin_bytes(), Some(format!("{token}\n").as_bytes()));
+    assert!(!join.arguments().iter().any(|a| a.contains("p2pc_join_")));
+    // The same outcomes as the first join.
+    for (code, expected) in [
+        (4, JoinResult::Rejected),
+        (5, JoinResult::Rejected),
+        (1, JoinResult::Failed { exit_code: Some(1) }),
+    ] {
+        let runner = FakeRunner::default();
+        runner.on(runs(&["/usr/bin/test", "-e", AGENT_CONFIG]), Output::with(0, ""));
+        runner.on(starts(&[AGENT_BIN]), Output::with(code, ""));
+        assert_eq!(
+            host(runner).rejoin_agent(&JoinToken::new("p2pc_join_X".into())), // gitleaks:allow
+            expected,
+            "exit {code}"
+        );
+    }
+}
+
 #[test]
 fn enabling_the_hub_writes_its_flag_then_enables_and_starts_the_task() {
     let runner = FakeRunner::default();

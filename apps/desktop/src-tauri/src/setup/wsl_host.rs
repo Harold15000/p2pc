@@ -32,6 +32,7 @@ use crate::autostart::{RUN_VALUE_NAME, RunKey, open_command_line};
 use super::errors::{SetupError, SetupErrorCode, from_image_error, from_import_error};
 use super::host::{HubInit, JoinResult, JoinToken, NodeFacts, SetupHost, WslInstall};
 use super::record::{NetworkingMode, ShareRecord};
+use super::web_access::{WebAccess, with_web_access};
 
 /// The agent in the image.
 pub const AGENT_BIN: &str = "/usr/local/bin/p2pc-agent";
@@ -348,6 +349,53 @@ impl<R: CommandRunner, P: Pause> WslHost<R, P> {
     fn hub_failed(detail: &str) -> SetupError {
         SetupError::with_detail(SetupErrorCode::HubFailed, detail)
     }
+
+    /// Changes the hub's `server.toml`: read, `change`d, written through stdin to a temporary file (0600) that is
+    /// then renamed over it. A config `change` cannot edit (`None`) is left alone, and so is one whose write failed.
+    fn edit_server_toml(&self, change: impl FnOnce(&str) -> Option<String>) -> Result<(), SetupError> {
+        let current = self
+            .run_in_distro(&["/bin/cat", SERVER_TOML], None)
+            .filter(|o| o.success())
+            .ok_or_else(|| Self::hub_failed("the hub's server.toml could not be read"))?;
+        let updated = change(&current.stdout_text())
+            .ok_or_else(|| Self::hub_failed("the hub's server.toml could not be updated"))?;
+        let written = self
+            .run_in_distro(
+                &["/usr/bin/dd", &format!("of={SERVER_TOML_TEMP}"), "status=none"],
+                Some(updated.into_bytes()),
+            )
+            .is_some_and(|o| o.success())
+            && self.ok_in_distro(&["/bin/chmod", "0600", SERVER_TOML_TEMP])
+            && self.ok_in_distro(&["/bin/mv", "-f", SERVER_TOML_TEMP, SERVER_TOML]);
+        if written {
+            Ok(())
+        } else {
+            let _ = self.run_in_distro(&["/bin/rm", "-f", SERVER_TOML_TEMP], None);
+            Err(Self::hub_failed("the hub's server.toml could not be written"))
+        }
+    }
+
+    /// `p2pc-agent join` with `command`, the token on stdin.
+    fn join(&self, token: &JoinToken, command: &[&str]) -> JoinResult {
+        if !self.ensure_agent_config() {
+            return JoinResult::Failed { exit_code: None };
+        }
+        // The token goes on stdin (H1 §7), never on the command line; the runner refuses one there anyway.
+        // Sized once, so no reallocation leaves an un-wiped copy behind; the runner wipes this buffer when dropped.
+        let secret = token.expose().as_bytes();
+        let mut stdin = Vec::with_capacity(secret.len() + 1);
+        stdin.extend_from_slice(secret);
+        stdin.push(b'\n');
+        match self.run_in_distro(command, Some(stdin)) {
+            None => JoinResult::Failed { exit_code: None },
+            Some(out) => match out.code {
+                Some(0) => JoinResult::Joined,
+                Some(AGENT_ALREADY_ENROLLED) => JoinResult::AlreadyEnrolled,
+                Some(AGENT_INVALID_TOKEN | AGENT_TOKEN_EXPIRED) => JoinResult::Rejected,
+                code => JoinResult::Failed { exit_code: code },
+            },
+        }
+    }
 }
 
 impl<R: CommandRunner + Send + Sync, P: Pause + Send + Sync> SetupHost for WslHost<R, P> {
@@ -502,26 +550,11 @@ impl<R: CommandRunner + Send + Sync, P: Pause + Send + Sync> SetupHost for WslHo
     }
 
     fn set_blobs_quota(&self, quota_mb: u64) -> Result<(), SetupError> {
-        let current = self
-            .run_in_distro(&["/bin/cat", SERVER_TOML], None)
-            .filter(|o| o.success())
-            .ok_or_else(|| Self::hub_failed("the hub's server.toml could not be read"))?;
-        let updated = with_blobs_quota(&current.stdout_text(), quota_mb)
-            .ok_or_else(|| Self::hub_failed("the hub's server.toml could not be updated"))?;
-        let written = self
-            .run_in_distro(
-                &["/usr/bin/dd", &format!("of={SERVER_TOML_TEMP}"), "status=none"],
-                Some(updated.into_bytes()),
-            )
-            .is_some_and(|o| o.success())
-            && self.ok_in_distro(&["/bin/chmod", "0600", SERVER_TOML_TEMP])
-            && self.ok_in_distro(&["/bin/mv", "-f", SERVER_TOML_TEMP, SERVER_TOML]);
-        if written {
-            Ok(())
-        } else {
-            let _ = self.run_in_distro(&["/bin/rm", "-f", SERVER_TOML_TEMP], None);
-            Err(Self::hub_failed("the hub's server.toml could not be written"))
-        }
+        self.edit_server_toml(|current| with_blobs_quota(current, quota_mb))
+    }
+
+    fn set_web_access(&self, access: &WebAccess) -> Result<(), SetupError> {
+        self.edit_server_toml(|current| with_web_access(current, access))
     }
 
     fn enable_hub(&self) -> Result<(), SetupError> {
@@ -532,24 +565,12 @@ impl<R: CommandRunner + Send + Sync, P: Pause + Send + Sync> SetupHost for WslHo
     }
 
     fn join_agent(&self, token: &JoinToken) -> JoinResult {
-        if !self.ensure_agent_config() {
-            return JoinResult::Failed { exit_code: None };
-        }
-        // The token goes on stdin (H1 §7), never on the command line; the runner refuses one there anyway.
-        // Sized once, so no reallocation leaves an un-wiped copy behind; the runner wipes this buffer when dropped.
-        let secret = token.expose().as_bytes();
-        let mut stdin = Vec::with_capacity(secret.len() + 1);
-        stdin.extend_from_slice(secret);
-        stdin.push(b'\n');
-        match self.run_in_distro(&[AGENT_BIN, "--config", AGENT_CONFIG, "join", "-"], Some(stdin)) {
-            None => JoinResult::Failed { exit_code: None },
-            Some(out) => match out.code {
-                Some(0) => JoinResult::Joined,
-                Some(AGENT_ALREADY_ENROLLED) => JoinResult::AlreadyEnrolled,
-                Some(AGENT_INVALID_TOKEN | AGENT_TOKEN_EXPIRED) => JoinResult::Rejected,
-                code => JoinResult::Failed { exit_code: code },
-            },
-        }
+        self.join(token, &[AGENT_BIN, "--config", AGENT_CONFIG, "join", "-"])
+    }
+
+    fn rejoin_agent(&self, token: &JoinToken) -> JoinResult {
+        // The agent's config still names the hub that removed it: the join is forced.
+        self.join(token, &[AGENT_BIN, "--config", AGENT_CONFIG, "join", "-", "--force"])
     }
 
     fn restart_node(&self) -> Result<(), SetupError> {

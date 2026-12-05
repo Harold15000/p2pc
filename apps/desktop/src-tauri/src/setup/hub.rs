@@ -12,9 +12,9 @@
 //! - `DELETE /v1/devices/pairing-tickets/{id}` when the QR screen closes (§5.2);
 //! - `GET /v1/devices`, polled to show "Paired: <platform>" (§5.3 step 5).
 //!
-//! The device connection itself is `p2pc-device` (T2-30), which is not merged yet: this build has no real
-//! [`HubApi`], only [`UnwiredHub`], which answers [`HubError::NotAvailable`]. T2-30 (or the task that wires it) adds
-//! the implementation; the flow and its tests do not change.
+//! The real [`HubApi`] is [`crate::device::HubClient`], over the app's device connection (`p2pc-device`). The flow and
+//! its tests use the trait only. A PC or a build without that connection answers [`HubError::NotAvailable`] for every
+//! call (`crate::device::NoTransport`).
 //!
 //! [`OwnerDevice`] gives the app's device NodeId, the public half of the DPAPI-protected device key (§8.9).
 
@@ -98,11 +98,11 @@ pub struct PairedDevice {
     pub platform: String,
 }
 
-/// Why a hub call failed.
+/// Why a hub call failed. No variant carries text from the hub or from the connection: nothing here can hold a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HubError {
-    /// This build has no device connection yet (T2-30).
-    #[error("the device connection is not available in this build")]
+    /// This PC's app has no device connection: no hub address or no device key yet, or no key store (not Windows).
+    #[error("the device connection is not available on this PC")]
     NotAvailable,
     /// The hub did not answer.
     #[error("the hub did not answer")]
@@ -110,6 +110,13 @@ pub enum HubError {
     /// The hub answered with an error status.
     #[error("the hub refused (HTTP {0})")]
     Refused(u16),
+    /// The hub closed the connection with `not_paired`: this app's device is not, or is no longer, one of the hub's
+    /// devices (§5.5). It is final for the connection.
+    #[error("the hub does not know this app's device")]
+    NotPaired,
+    /// The hub answered, but not with what its API promises (not JSON, a field missing, an id that is not one).
+    #[error("the hub's answer was not understood")]
+    BadAnswer,
 }
 
 /// The hub's REST API over the app's device connection.
@@ -124,28 +131,6 @@ pub trait HubApi: Send + Sync {
     fn revoke_pairing_ticket(&self, id: &str) -> Result<(), HubError>;
     /// `GET /v1/devices`.
     fn devices(&self) -> Result<Vec<PairedDevice>, HubError>;
-}
-
-/// The hub API of a build without the device connection: every call is [`HubError::NotAvailable`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnwiredHub;
-
-impl HubApi for UnwiredHub {
-    fn set_hub_name(&self, _: &str) -> Result<(), HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn mint_join_token(&self, _: &JoinTokenRequest) -> Result<JoinToken, HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn create_pairing_ticket(&self, _: &PairingTicketRequest) -> Result<PairingTicket, HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn revoke_pairing_ticket(&self, _: &str) -> Result<(), HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn devices(&self) -> Result<Vec<PairedDevice>, HubError> {
-        Err(HubError::NotAvailable)
-    }
 }
 
 /// The app's device identity.
@@ -236,21 +221,6 @@ mod tests {
         let shown = format!("{t:?}");
         assert!(!shown.contains("p2pc_pair_"), "{shown}");
         assert!(shown.contains("pt_1"));
-    }
-
-    #[test]
-    fn the_unwired_hub_refuses_everything() {
-        let h = UnwiredHub;
-        assert_eq!(h.set_hub_name(HUB_NAME), Err(HubError::NotAvailable));
-        assert!(matches!(
-            h.mint_join_token(&JoinTokenRequest::OWN_NODE),
-            Err(HubError::NotAvailable)
-        ));
-        assert!(matches!(
-            h.create_pairing_ticket(&PairingTicketRequest::PHONE),
-            Err(HubError::NotAvailable)
-        ));
-        assert_eq!(h.devices(), Err(HubError::NotAvailable));
     }
 
     /// A store in memory.

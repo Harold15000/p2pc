@@ -10,13 +10,17 @@
 //! 3. [`Core::finish`] applies the transition only if the action succeeded, and frees the slot.
 //!
 //! The node actions themselves (`p2pc-agent share set --paused …` and H1 `-Stop` through `p2pc-wsl`) sit behind
-//! [`NodeControl`]. This task ships no real implementation of it: [`Unwired`] refuses every action with
-//! [`CommandError::NotAvailable`], so the app never shows a state the node is not in. First run (T2-43) wires it.
+//! [`NodeControl`]; the real one is [`crate::node::control::WslNode`]. An action that fails or is not available
+//! changes nothing, so the app never shows a state the node is not in.
+//!
+//! An action that is not a control (a share change, "Join again", a Settings change that restarts the node) takes
+//! the same slot through [`run_reserved`], and the status poll ([`crate::node::monitor`]) stays out while the slot is
+//! taken and drops what it saw when [`Core::epoch`] moved meanwhile.
 
 use serde::Serialize;
 
 use crate::state::{AttentionCode, Control, Event, Machine, Role, State, TrayColor};
-use crate::tray::{HUB_NOTICE, NODE_REMOVED_HUB_NOTICE, needs_confirmation, state_label};
+use crate::tray::{HUB_NOTICE, JOIN_PENDING_NOTICE, NODE_REMOVED_HUB_NOTICE, needs_confirmation, state_label};
 
 /// The node actions behind the controls.
 pub trait NodeControl: Send + Sync {
@@ -33,16 +37,6 @@ pub enum ControlError {
     /// The action ran and failed.
     #[error("the action failed")]
     Failed,
-}
-
-/// The node actions of a build that has none yet: every action is refused.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Unwired;
-
-impl NodeControl for Unwired {
-    fn run(&self, _: Control, _: Role) -> Result<(), ControlError> {
-        Err(ControlError::NotAvailable)
-    }
 }
 
 /// The error a window command returns: a fixed code, serialized as its snake-case name.
@@ -110,11 +104,38 @@ pub struct StatusView {
     pub node_removed: bool,
     /// The words for `node_removed`.
     pub node_notice: Option<&'static str>,
+    /// `join_pending` (§8.8): this PC's node waits to be approved on the hub PC.
+    pub join_pending: Option<JoinPending>,
     /// Whether a control is running.
     pub busy: bool,
     /// A control the user picked in the tray that the window must now ask to confirm (§8.4).
     pub ask_confirm: Option<Control>,
 }
+
+/// `join_pending` (§8.8): the node is enrolled and waits to be approved on the hub PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JoinPending {
+    /// The fixed words of §8.8.
+    pub message: &'static str,
+    /// The node phrase to compare on the hub PC (§5.5), when the node says it.
+    pub node_phrase: Option<String>,
+}
+
+impl JoinPending {
+    /// The notice for a node with this phrase.
+    pub fn new(node_phrase: Option<String>) -> Self {
+        Self {
+            message: JOIN_PENDING_NOTICE,
+            node_phrase,
+        }
+    }
+}
+
+/// The slot, taken by [`Core::reserve`] for an action that is not a control. It must be handed back to
+/// [`Core::release`].
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a reservation must be handed back to Core::release, or nothing else can run"]
+pub struct Reserved(());
 
 /// A control that [`Core::begin`] accepted and that must be handed back to [`Core::finish`].
 #[derive(Debug, PartialEq, Eq)]
@@ -143,6 +164,10 @@ pub struct Core {
     busy: bool,
     /// Set by the tray for a control that needs confirmation; shown once by the window ([`Core::take_status`]).
     pending_confirm: Option<Control>,
+    /// Moves with every change of the state or the slot ([`Core::epoch`]).
+    epoch: u64,
+    /// The node waits to be approved on the hub PC, as the status poll found it.
+    join_pending: Option<JoinPending>,
 }
 
 impl Core {
@@ -152,6 +177,8 @@ impl Core {
             machine,
             busy: false,
             pending_confirm: None,
+            epoch: 0,
+            join_pending: None,
         }
     }
 
@@ -202,6 +229,7 @@ impl Core {
             hub_notice: (m.role() == Some(Role::Hub)).then_some(HUB_NOTICE),
             node_removed: m.node_removed(),
             node_notice: m.node_removed().then_some(NODE_REMOVED_HUB_NOTICE),
+            join_pending: self.join_pending.clone(),
             busy: self.busy,
             // Only while the state still offers it (a stale request is dropped).
             ask_confirm: self.pending_confirm.filter(|c| !self.busy && m.allows(*c)),
@@ -219,6 +247,7 @@ impl Core {
             return Err(CommandError::NotAllowed);
         }
         self.busy = true;
+        self.moved();
         // The user acted: a confirmation asked from the tray is no longer pending.
         self.pending_confirm = None;
         Ok(Ticket { control, role })
@@ -227,6 +256,7 @@ impl Core {
     /// Step 3: frees the slot and, if the action succeeded, applies its transition.
     pub fn finish(&mut self, ticket: Ticket, outcome: Result<(), ControlError>) -> Result<StatusView, CommandError> {
         self.busy = false;
+        self.moved();
         outcome?;
         self.machine
             .apply(Event::Control(ticket.control))
@@ -236,8 +266,73 @@ impl Core {
 
     /// Applies an event that does not come from the user (setup done, update, fault).
     pub fn apply(&mut self, event: Event) -> Result<State, crate::state::IllegalTransition> {
+        self.moved();
         self.machine.apply(event)
     }
+
+    /// Whether an action runs now.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// A number that moves whenever the state or the slot may have changed. A watcher that looked at the node
+    /// without the lock compares it, and drops what it saw when something happened meanwhile.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn moved(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Takes the slot for an action that is not a control (a share change, "Join again", a Settings change that
+    /// restarts the node), if `permitted` says the state allows it and nothing else runs.
+    pub fn reserve(&mut self, permitted: impl FnOnce(&Machine) -> bool) -> Result<Reserved, CommandError> {
+        if self.busy {
+            return Err(CommandError::Busy);
+        }
+        if !permitted(&self.machine) {
+            return Err(CommandError::NotAllowed);
+        }
+        self.busy = true;
+        self.moved();
+        self.pending_confirm = None;
+        Ok(Reserved(()))
+    }
+
+    /// Frees the slot, and applies what the action did to the node. An event the state refuses changes nothing.
+    pub fn release(&mut self, reserved: Reserved, event: Option<Event>) -> StatusView {
+        let Reserved(()) = reserved;
+        self.busy = false;
+        self.moved();
+        if let Some(event) = event {
+            let _ = self.machine.apply(event);
+        }
+        self.status()
+    }
+
+    /// Sets or clears `join_pending`, as the status poll found it. Returns whether that changed what is shown.
+    pub fn set_join_pending(&mut self, pending: Option<JoinPending>) -> bool {
+        let changed = self.join_pending != pending;
+        self.join_pending = pending;
+        changed
+    }
+}
+
+/// Runs an action that is not a control with the app's slot held: [`Core::reserve`], `work` without the lock (it is
+/// slow), then [`Core::release`] with the event `work` returns beside its result.
+pub fn run_reserved<T>(
+    core: &std::sync::Mutex<Core>,
+    permitted: impl FnOnce(&Machine) -> bool,
+    work: impl FnOnce() -> (T, Option<Event>),
+) -> Result<T, CommandError> {
+    let reserved = core.lock().map_err(|_| CommandError::Internal)?.reserve(permitted)?;
+    let (result, event) = work();
+    let _ = core
+        .lock()
+        .map_err(|_| CommandError::Internal)?
+        .release(reserved, event);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -304,14 +399,13 @@ mod tests {
     }
 
     #[test]
-    fn the_unwired_build_refuses_every_control_and_keeps_its_state() {
+    fn a_node_whose_actions_are_not_available_refuses_every_control_and_keeps_its_state() {
+        // A PC without the P2PC folder, or an OS without WSL: the real node answers "not available" for every action.
+        let node = FakeNode::answering(Err(ControlError::NotAvailable));
         for role in [Role::Hub, Role::Joined] {
             let mut core = sharing(role);
             for control in core.machine().controls() {
-                assert_eq!(
-                    run(&mut core, &Unwired, control.as_str()),
-                    Err(CommandError::NotAvailable)
-                );
+                assert_eq!(run(&mut core, &node, control.as_str()), Err(CommandError::NotAvailable));
                 assert_eq!(core.machine().state(), State::Sharing);
             }
         }
@@ -396,10 +490,132 @@ mod tests {
                 "hub_notice": null,
                 "node_removed": false,
                 "node_notice": null,
+                "join_pending": null,
                 "busy": false,
                 "ask_confirm": null,
             })
         );
+    }
+
+    #[test]
+    fn an_action_that_is_not_a_control_takes_the_same_slot() {
+        let mut core = sharing(Role::Hub);
+        let reserved = core
+            .reserve(|m| m.state() == State::Sharing)
+            .expect("free and permitted");
+        assert!(core.busy());
+        assert!(core.status().busy && core.status().controls.is_empty());
+        // Nothing else runs meanwhile.
+        assert_eq!(core.begin("pause"), Err(CommandError::Busy));
+        assert_eq!(core.reserve(|_| true), Err(CommandError::Busy));
+        let view = core.release(reserved, None);
+        assert!(!view.busy && !core.busy());
+        assert_eq!(view.state, State::Sharing);
+        // Released with what the action did to the node.
+        let reserved = core.reserve(|_| true).expect("free");
+        assert!(
+            core.release(reserved, Some(Event::Fault(AttentionCode::NodeRemoved)))
+                .node_removed
+        );
+        let reserved = core.reserve(|_| true).expect("free");
+        assert!(!core.release(reserved, Some(Event::NodeRejoined)).node_removed);
+        // An event the state refuses changes nothing, and the slot is free again.
+        let reserved = core.reserve(|_| true).expect("free");
+        let view = core.release(reserved, Some(Event::NodeRejoined));
+        assert_eq!(
+            (view.busy, view.state, view.node_removed),
+            (false, State::Paused, false)
+        );
+    }
+
+    #[test]
+    fn an_action_the_state_does_not_permit_is_refused_and_takes_no_slot() {
+        let mut core = Core::default();
+        assert_eq!(core.reserve(|m| m.role().is_some()), Err(CommandError::NotAllowed));
+        assert!(!core.busy());
+        assert!(core.reserve(|_| true).is_ok());
+    }
+
+    #[test]
+    fn the_epoch_moves_with_every_change_of_the_state_or_the_slot() {
+        let mut core = sharing(Role::Joined);
+        let mut last = core.epoch();
+        let mut moved = |core: &Core| {
+            let now = core.epoch();
+            let moved = now != last;
+            last = now;
+            moved
+        };
+        let ticket = core.begin("pause").expect("offered");
+        assert!(moved(&core), "a control began");
+        core.finish(ticket, Ok(())).expect("applied");
+        assert!(moved(&core), "a control finished");
+        core.apply(Event::Fault(AttentionCode::HubUnreachable)).expect("legal");
+        assert!(moved(&core), "an event");
+        let reserved = core.reserve(|_| true).expect("free");
+        assert!(moved(&core), "a reservation");
+        let _ = core.release(reserved, None);
+        assert!(moved(&core), "a release");
+        // Looking changes nothing, and neither does a refused control.
+        let _ = (core.status(), core.take_status(), core.machine().state());
+        assert_eq!(core.begin("resume"), Err(CommandError::NotAllowed));
+        assert!(!moved(&core));
+    }
+
+    #[test]
+    fn a_reserved_action_runs_without_the_lock_and_its_event_is_applied() {
+        let core = Mutex::new(sharing(Role::Hub));
+        // The work sees the slot taken, and can lock the core itself: the lock is not held while it runs.
+        let result = run_reserved(
+            &core,
+            |m| m.role() == Some(Role::Hub),
+            || {
+                let busy = core.lock().expect("not held").busy();
+                (busy, Some(Event::Fault(AttentionCode::NodeRemoved)))
+            },
+        );
+        assert_eq!(result, Ok(true));
+        let after = core.lock().expect("lock");
+        assert!(!after.busy() && after.machine().node_removed());
+        drop(after);
+        // Refused: the work never runs.
+        let mut ran = false;
+        let refused = run_reserved(
+            &core,
+            |_| false,
+            || {
+                ran = true;
+                ((), None)
+            },
+        );
+        assert_eq!((refused, ran), (Err(CommandError::NotAllowed), false));
+        let ticket = core.lock().expect("lock").begin("turn_off_cloud").expect("offered");
+        assert_eq!(run_reserved(&core, |_| true, || ((), None)), Err(CommandError::Busy));
+        let _ = core.lock().expect("lock").finish(ticket, Err(ControlError::Failed));
+    }
+
+    #[test]
+    fn join_pending_is_shown_with_its_fixed_words_until_it_is_cleared() {
+        let mut core = sharing(Role::Joined);
+        assert_eq!(core.status().join_pending, None);
+        let pending = JoinPending::new(Some("amber otter".to_owned()));
+        assert!(core.set_join_pending(Some(pending.clone())));
+        assert!(
+            !core.set_join_pending(Some(pending.clone())),
+            "the same again is no change"
+        );
+        assert_eq!(core.status().join_pending, Some(pending));
+        let json = serde_json::to_value(core.status()).expect("serialize");
+        assert_eq!(
+            json["join_pending"],
+            serde_json::json!({
+                "message": "Approve this PC in the P2PC app on your hub PC",
+                "node_phrase": "amber otter",
+            })
+        );
+        assert!(core.set_join_pending(None));
+        assert!(!core.set_join_pending(None));
+        assert_eq!(core.status().join_pending, None);
     }
 
     #[test]

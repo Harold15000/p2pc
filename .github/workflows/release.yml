@@ -269,6 +269,15 @@ jobs:
           env | grep '^P2PC_' | LC_ALL=C sort >../../../out/app/app-built.env
           cargo tauri build --features app -- --locked
           cp target/release/bundle/nsis/P2PC_*_x64-setup.exe ../../../out/app/
+      # §14.4: a clean Windows 11 has no Visual C++ runtime (E10 part 1), so no program this job builds may import
+      # `VCRUNTIME140.dll`. The check (examples/exe-imports.rs) uses the standard library only, so plain `rustc` builds
+      # it in a moment; its tests run with the desktop crate's (apps/desktop/check.sh). A pattern that matches no file
+      # fails the step too.
+      - name: The app and the installer need no Visual C++ runtime
+        working-directory: apps/desktop/src-tauri
+        run: |
+          rustc --edition 2024 -o target/exe-imports.exe examples/exe-imports.rs
+          target/exe-imports.exe target/release/*.exe ../../../out/app/P2PC_*_x64-setup.exe
       - name: "Authenticode: check the installer's signature (DISABLED until O-1, §14.4)"
         if: env.AUTHENTICODE == 'enabled'
         shell: pwsh

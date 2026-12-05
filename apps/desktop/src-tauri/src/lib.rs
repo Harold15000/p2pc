@@ -13,10 +13,15 @@
 //! - [`launch`]: start in the window or in the tray, and what a second start does (single instance);
 //! - [`keep_awake`]: "Keep this PC awake while sharing" (§8.6), `SetThreadExecutionState` behind a trait;
 //! - [`keystore`]: the device key, DPAPI-protected in `%LOCALAPPDATA%\P2PC\device.key`;
+//! - [`device`]: the app's own device connection to its hub (`p2pc/device/1`, §6.3) and the REST calls it makes;
+//! - [`node`]: this PC's node after first run: the controls of §8.4 over `p2pc-wsl`, and the status poll that enters
+//!   `node_removed`, `hub_unreachable`, `hub_gone` and `join_pending` (§8.8);
 //! - [`navigation`]: bundled pages only, web links to the system browser;
 //! - [`commands`] and [`capabilities`]: the window's commands and the checks that pin the capability, the CSP and the
 //!   plugin list;
 //! - [`uninstall`]: the uninstaller's cleanup (T2-45, §8.7);
+//! - [`wiring`]: the one client of the hub that first run, the controls, the template delivery and the uninstaller
+//!   share;
 //! - [`update`]: the app's updates, the template bundle's delivery, the web app's verification and the distro's upgrade
 //!   (T2-45, §14, §9.6).
 //!
@@ -27,16 +32,22 @@ pub mod autostart;
 pub mod capabilities;
 pub mod commands;
 pub mod core;
+pub mod device;
 pub mod keep_awake;
 pub mod keystore;
 pub mod launch;
 pub mod navigation;
+pub mod node;
 pub mod settings;
 pub mod setup;
 pub mod state;
 pub mod tray;
 pub mod uninstall;
 pub mod update;
+pub mod wiring;
 
 #[cfg(feature = "app")]
 pub mod app;
+
+#[cfg(test)]
+pub(crate) mod testkit;
