@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Placeholder window of the desktop app (H2 T2-42, T2-43) until the web app build (T2-31) replaces it. -->
+<!-- Placeholder window of the desktop app (H2 T2-42, T2-43, T2-47) until the web app build (T2-31) replaces it. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -23,6 +23,10 @@
         <p class="status"><span id="dot" class="dot grey" aria-hidden="true"></span><span id="state">…</span></p>
         <p id="hub-notice" hidden></p>
         <p id="node-notice" hidden></p>
+        <!-- §8.8 `node_removed` on the hub PC. -->
+        <p id="rejoin" hidden><button type="button" id="join-again">Join again</button></p>
+        <!-- §8.8 `join_pending`. -->
+        <p id="join-pending" hidden></p>
         <p id="attention" hidden></p>
         <div id="controls"></div>
         <div id="confirm" hidden>
@@ -34,9 +38,32 @@
 
       <p id="error" role="alert" hidden></p>
 
+      <!-- A share change after first run (H2 §8.4): filled by node.js. -->
+      <section id="share-section" aria-labelledby="share-heading" hidden>
+        <h2 id="share-heading">What this PC shares</h2>
+        <div id="share-form" class="share"></div>
+        <p id="share-note" aria-live="polite" hidden></p>
+      </section>
+
       <section aria-labelledby="settings-heading">
         <h2 id="settings-heading">Settings</h2>
         <label><input type="checkbox" id="autostart" /> Start P2PC when I sign in</label>
+
+        <!-- The hub PC's web app address and relays (H2 §9.6 item 3): filled by node.js. -->
+        <div id="web-access" class="web-access" hidden>
+          <h3>Web app</h3>
+          <label for="web-origin">The address your phone opens (pairing QR codes point to it)</label>
+          <input type="url" id="web-origin" autocomplete="off" spellcheck="false" />
+          <label for="web-relays">Relays of your cloud, one per line</label>
+          <textarea id="web-relays" rows="4" autocomplete="off" spellcheck="false"></textarea>
+          <p class="note">
+            Saving restarts your cloud. After a change of the address, pair your phones again: their keys belong to the
+            old address.
+          </p>
+          <p id="web-access-note" aria-live="polite" hidden></p>
+          <p id="web-access-error" role="alert" hidden></p>
+          <button type="button" id="web-access-save">Save and restart my cloud</button>
+        </div>
       </section>
 
       <!-- Updates (H2 §14, §9.6; T2-45): filled by updates.js. -->

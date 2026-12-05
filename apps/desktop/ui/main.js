@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Placeholder UI of the desktop app (H2 T2-42, T2-43) until the web app build (T2-31) replaces it. It calls only the
-// app's own commands (H2 §8.9) and writes text with `textContent` only, never HTML. While the app is in the state
-// `setup` it shows first run (setup.js); afterwards, the status and the controls of §8.4.
+// Placeholder UI of the desktop app (H2 T2-42, T2-43, T2-47) until the web app build (T2-31) replaces it. It calls only
+// the app's own commands (H2 §8.9) and writes text with `textContent` only, never HTML. While the app is in the state
+// `setup` it shows first run (setup.js); afterwards, the status and the controls of §8.4, and what node.js adds (the
+// share, the web app's address, the `join_pending` notice).
 
 import { $, invoke, commandMessage } from "./common.js";
 import { refreshSetup, setupView } from "./setup.js";
+import { renderNode } from "./node.js";
 
 // What the window says before a control that loses work or takes the cloud offline (H2 §8.4).
 const CONFIRMATIONS = {
@@ -29,6 +31,7 @@ function render(status) {
   const inSetup = status.state === "setup";
   $("setup").hidden = !inSetup;
   $("status-section").hidden = inSetup;
+  renderNode(status);
   if (inSetup) {
     refreshSetup();
     return;
@@ -105,6 +108,18 @@ async function loadSettings() {
 
 $("confirm-no").addEventListener("click", () => {
   $("confirm").hidden = true;
+});
+
+// §8.8 `node_removed` on the hub PC: this PC's node joins its own cloud again.
+$("join-again").addEventListener("click", async () => {
+  clearError();
+  $("join-again").disabled = true;
+  try {
+    render(await invoke("join_again"));
+  } catch (code) {
+    showError(code);
+    await refresh();
+  }
 });
 
 $("autostart").addEventListener("change", async (event) => {

@@ -95,6 +95,20 @@ fieldset label {
   width: 100%;
 }
 
+/* After first run (H2 T2-47): the share and the hub PC's web app address. */
+.share label,
+.web-access label {
+  display: block;
+  margin: 0.5rem 0 0.25rem;
+}
+
+.web-access input[type="url"],
+.web-access textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
 canvas {
   display: block;
   margin: 1rem 0;
