@@ -470,19 +470,47 @@ describe("/transcribe: the job survives the tab (§9.4)", () => {
     expect([...app.root.querySelectorAll<HTMLButtonElement>(".jobs li button")].some((b) => b.disabled)).toBe(false);
   });
 
-  it("keeps showing an opened job that the hub's list holds no more", async () => {
+  it("keeps showing a finished job that the hub's list holds no more", async () => {
+    const { running } = await earlierJobs();
+    hub.addJob(await phone());
+    await open();
+    await app.until(() => rows().length === 4, "the list");
+    // Opened while it runs; it ends while it is open.
+    openRow(1);
+    await app.until(() => app.text().includes("A PC is transcribing it."), "the job");
+    await ticks.next();
+    hub.succeed(running, "The end.");
+    ticks.tick();
+    await app.until(() => app.root.querySelector(".transcript")?.textContent === "The end.", "the transcript");
+
+    // The hub does not answer about the job that still waits; the list is asked for again, and holds nothing by then.
+    await ticks.next();
+    hub.refusals.set("job", { status: 500, code: "internal" });
+    ticks.tick();
+    await app.until(() => app.root.querySelector(".jobs-problem") !== null, "the problem");
+    hub.refusals.clear();
+    hub.instead.set("jobs", () => bytesResponse(200, new TextEncoder().encode(JSON.stringify({ items: [] }))));
+    app.root.querySelector<HTMLButtonElement>(".jobs-problem button")?.click();
+    await app.until(() => rows().length === 0, "the empty list");
+    expect(app.root.querySelector(".transcript")?.textContent).toBe("The end.");
+    expect(app.text()).toContain("The transcription is done.");
+  });
+
+  it("says when the hub no longer shows a transcription that had not ended", async () => {
     await earlierJobs();
     await open();
     await app.until(() => rows().length === 3, "the list");
-    openRow(2);
-    await app.until(() => app.root.querySelector(".transcript") !== null, "the transcript");
-    // The first page of the list is taken by newer jobs of other kinds.
+    openRow(0);
+    await app.until(() => app.text().includes("A PC is transcribing it."), "the job");
     await ticks.next();
-    hub.instead.set("jobs", () => bytesResponse(200, new TextEncoder().encode(JSON.stringify({ items: [] }))));
+    hub.refusals.set("job", { status: 404, code: "not_found" });
     ticks.tick();
-    await app.until(() => rows().length === 0, "the empty list");
-    expect(app.root.querySelector(".transcript")?.textContent).toBe("Hello, world.");
-    expect(app.text()).toContain("The transcription is done.");
+    await app.until(() => rows().length === 2, "the job to go");
+    expect(app.text()).toContain("Your hub no longer lists this transcription.");
+    expect(app.text()).not.toContain("A PC is transcribing it.");
+    expect(app.text()).not.toContain("You can leave this page");
+    app.button("Transcribe another file").click();
+    await app.until(() => app.root.querySelector('input[type="file"]') !== null, "the form");
   });
 
   it("keeps the list up to date while a job runs, without a click", async () => {

@@ -93,8 +93,8 @@ type Step =
   | { kind: "form" }
   /** A file on its way to its job. */
   | { kind: "running"; name: string; state: RunState }
-  /** One job, opened; `last` is the job as the list showed it last, for when the list holds it no more. */
-  | { kind: "job"; id: string; last: Transcription };
+  /** One job, opened. */
+  | { kind: "job"; id: string };
 
 function newKey(crypto: Pick<Crypto, "getRandomValues">): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -126,6 +126,9 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
   const run = useRef<TranscribeRun | null>(null);
   /** The names of the files whose jobs were launched in this visit, by job: the hub does not know them. */
   const names = useRef(new Map<string, string>());
+  /** Every job of this visit as the list showed it last: an opened one may leave the list. */
+  const seen = useRef(new Map<string, Transcription>());
+  for (const job of list.jobs) seen.current.set(job.id, job);
   const loads = useRef(0);
   const shown = useRef(true);
   const known = useRef<Loaded | null>(null);
@@ -190,8 +193,9 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
         if (state.kind === "launched") {
           run.current = null;
           names.current.set(state.job.id, file.name);
+          seen.current.set(state.job.id, state.job);
           watch.follow(state.job);
-          setStep({ kind: "job", id: state.job.id, last: state.job });
+          setStep({ kind: "job", id: state.job.id });
           return;
         }
         setStep({ kind: "running", name: file.name, state });
@@ -214,17 +218,23 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
       <Running name={step.name} state={step.state} onCancel={toForm} onRetry={() => void run.current?.run()} />
     );
   } else if (step.kind === "job") {
-    const job = list.jobs.find((candidate) => candidate.id === step.id) ?? step.last;
-    top = (
-      <JobDetail
-        key={job.id}
-        job={job}
-        name={names.current.get(job.id) ?? null}
-        hub={hub}
-        services={services}
-        onAnother={toForm}
-      />
-    );
+    const job = seen.current.get(step.id);
+    const listed = list.jobs.some((candidate) => candidate.id === step.id);
+    // A job that has left the list is shown as it ended: its transcript is still its own. One that had not ended
+    // is gone from the hub, and what the page knew of it is no longer so.
+    top =
+      job === undefined || (!listed && !isOver(job.status)) ? (
+        <Gone onAnother={toForm} />
+      ) : (
+        <JobDetail
+          key={job.id}
+          job={job}
+          name={names.current.get(job.id) ?? null}
+          hub={hub}
+          services={services}
+          onAnother={toForm}
+        />
+      );
   } else if (loaded === null) {
     top = (
       <p class="muted" role="status">
@@ -261,7 +271,7 @@ function TranscribePage({ app, services }: PageProps & { services: TranscribeSer
         formatTime={services.formatTime}
         onOpen={(job) => {
           giveUp();
-          setStep({ kind: "job", id: job.id, last: job });
+          setStep({ kind: "job", id: job.id });
         }}
         onRetry={() => watch.refresh()}
       />
@@ -435,6 +445,21 @@ function Running(props: { name: string; state: RunState; onCancel(): void; onRet
       // The page has moved on.
       return null;
   }
+}
+
+function Gone({ onAnother }: { onAnother(): void }): JSX.Element {
+  return (
+    <div>
+      <p class="muted" role="status">
+        Your hub no longer lists this transcription.
+      </p>
+      <div class="row">
+        <button type="button" onClick={onAnother}>
+          Transcribe another file
+        </button>
+      </div>
+    </div>
+  );
 }
 
 type Transcript =
