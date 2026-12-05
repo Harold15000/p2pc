@@ -11,7 +11,7 @@
 // gives the join up and withdraws its request.
 
 import type { JSX } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import { SessionBlocked, serverOf } from "../hub/session";
 import { type JoinEnv, JoinFlow, type JoinProblem, type JoinState, checkInvite } from "../invite/flow";
@@ -72,7 +72,8 @@ function InvitePage({ app, clock }: PageProps & { clock: () => number }): JSX.El
     void current?.cancel();
   };
 
-  useEffect(() => giveUp, []);
+  // As the page goes: a layout effect's cleanup runs then, a passive effect's only after the next page is painted.
+  useLayoutEffect(() => giveUp, []);
 
   const unpaired = app.device === null;
   useEffect(() => {
