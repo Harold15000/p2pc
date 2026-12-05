@@ -17,6 +17,8 @@
 //! The hub verifies again and applies its anti-rollback rule; a stale or hostile endpoint can at most withhold a bundle
 //! or offer an older one, which step 2 or the hub refuses.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 
 use super::fetch::{Fetch, FetchError};
@@ -34,6 +36,9 @@ pub const MAX_LATEST_BYTES: u64 = 64 * 1024;
 pub const MAX_BUNDLE_BYTES: u64 = 4 << 20;
 /// The largest signature read.
 pub const MAX_SIGNATURE_BYTES: u64 = 4096;
+/// The time limit of one whole check: `templates-latest.json`, the bundle and its signature (R-12). The real check runs
+/// under it (`HttpsGet::within`).
+pub const CHECK_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 /// `templates-latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

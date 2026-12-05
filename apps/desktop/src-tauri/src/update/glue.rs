@@ -10,10 +10,15 @@
 //! - **Template bundle** (§14.1, hub PC): [`super::templates::check_templates`], with the bundle the hub serves now
 //!   (`GET /v1/templates`, over the app's device connection). A hub that cannot be asked gets none
 //!   ([`super::templates::HubTemplates::Unknown`]).
-//! - **Web app** (§9.6): [`super::web::verify_web_app`] at the origin this app wrote into its hub (the official one
-//!   unless Settings changed it), its mark kept in `update-state.json`.
+//! - **Web app** (§9.6): [`super::web::verify_web_app`] at the origin this app wrote into its hub as `[devices]
+//!   web_app_origin` (the official one unless Settings changed it), the official origin passed apart
+//!   ([`super::web::origins`]); its mark kept in `update-state.json`. It runs on a task of its own, one at a time,
+//!   under [`super::web::VERIFY_DEADLINE`]: a slow origin never holds the update checks (R-12).
 //! - **Distro** (§14.2): [`super::distro::plan`], then `p2pc-wsl`'s upgrade with the pinned image, now or deferred.
 //! - **Background** (hard rule 6): one thread wakes every hour; it checks only when [`policy::auto_check_due`] says so.
+//!
+//! Every download has an overall deadline besides its per-read timeout: the web app's verification, the template
+//! bundle's check and the node image.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -21,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use p2pc_wsl::Layout;
+use p2pc_wsl::image::Deadline;
 use p2pc_wsl::runner::{Host, Invocation, SystemRunner, ThreadPause, WSL_EXE, in_distro, powershell};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Url};
@@ -34,8 +40,8 @@ use super::pending::PendingFiles;
 use super::policy::{self, InstallMoment, UpdateState, UpdateStateFile};
 use super::release::Release;
 use super::signature::{ReleaseKey, UpdaterKey};
-use super::templates::check_templates;
-use super::web::{Offer, WebCheck, WebVerdict, verify_web_app};
+use super::templates::{self, check_templates};
+use super::web::{Offer, VERIFY_DEADLINE, WebVerdict, origins, raised_mark, verify_web_app};
 use crate::core::CommandError;
 use crate::node::agent;
 use crate::setup::flow::Setup;
@@ -47,6 +53,9 @@ use crate::wiring::{self, AppHub};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often the background thread wakes.
 const LOOP_PERIOD: Duration = Duration::from_secs(3600);
+/// The node image's download, as a whole (§14.2). The image is about 430 MB, capped at 4 GiB; a download that runs
+/// out of time keeps its part, and the next try resumes it.
+const IMAGE_DEADLINE: Duration = Duration::from_secs(4 * 3600);
 /// A command run in the distro by these checks.
 const IN_DISTRO_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reads the local time's offset from UTC, in seconds (for "Tonight at 03:00").
@@ -94,6 +103,8 @@ pub struct Updates {
     deferral: Mutex<Option<Deferral>>,
     distro_error: Mutex<Option<String>>,
     busy: Mutex<bool>,
+    /// One web app verification at a time: the button's, the one at start and the daily one.
+    web_busy: Mutex<bool>,
 }
 
 impl std::fmt::Debug for Updates {
@@ -157,6 +168,7 @@ impl Updates {
             deferral: Mutex::new(deferral),
             distro_error: Mutex::new(None),
             busy: Mutex::new(false),
+            web_busy: Mutex::new(false),
         }
     }
 
@@ -286,32 +298,25 @@ pub async fn install(app: &AppHandle, moment: InstallMoment, in_first_run: bool)
 }
 
 /// Verifies the web app at the configured origin (§9.6 item 2) and keeps the verdict and the mark. The configured
-/// origin is the one this app wrote into its hub, which is the official one unless Settings changed it (item 3); a
-/// PC without a hub of its own checks the official one.
+/// origin is `[devices] web_app_origin` as this app wrote it into its hub, which is the official one unless Settings
+/// changed it (item 3); a PC without a hub of its own checks the official one. One at a time: `Busy` while another
+/// runs. The whole check ends within [`VERIFY_DEADLINE`].
 pub async fn verify_web(app: &AppHandle) -> Result<WebShown, CommandError> {
     let updates = app.state::<Updates>();
+    let _running = Busy::take(&updates.web_busy)?;
     let release = updates.release.clone();
-    let origin = updates
-        .setup
-        .configured_web_origin()
-        .or_else(|| release.web_origin.clone())
-        .ok_or(CommandError::NotAvailable)?;
+    let configured = updates.setup.configured_web_origin();
+    let origins = origins(configured.as_deref(), release.web_origin.as_deref()).ok_or(CommandError::NotAvailable)?;
     let stored = updates.state().web_mark;
-    let checked_origin = origin.clone();
+    let checked = origins.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let key = release
             .release_pubkey
             .as_deref()
             .and_then(|k| ReleaseKey::parse(k).ok());
         let own = release.own_web_version();
-        let check = WebCheck {
-            origin: &checked_origin,
-            official_origin: release.web_origin.as_deref(),
-            own_web_version: &own,
-            stored_mark: stored.as_deref(),
-            local_hub_version: None,
-        };
-        match HttpsGet::new() {
+        let check = checked.check(&own, stored.as_deref(), None);
+        match HttpsGet::within(VERIFY_DEADLINE) {
             Ok(fetch) => verify_web_app(&fetch, key.as_ref(), &check),
             Err(e) => super::web::WebResult {
                 verdict: WebVerdict::Unreachable { reason: e.to_string() },
@@ -322,17 +327,26 @@ pub async fn verify_web(app: &AppHandle) -> Result<WebShown, CommandError> {
     .await
     .map_err(|_| CommandError::Internal)?;
     if let Some(mark) = &result.new_mark {
-        updates.update_state(|s| s.web_mark = Some(mark.clone()));
+        updates.update_state(|s| s.web_mark = Some(raised_mark(s.web_mark.as_deref(), mark)));
     }
     let shown = WebShown {
-        messages: result.verdict.messages(&origin),
+        messages: result.verdict.messages(&origins.checked),
         offers: result.verdict.offers(),
         warning: result.verdict.is_warning(),
         verdict: result.verdict,
-        origin,
+        origin: origins.checked,
     };
     *lock(&updates.web)? = Some(shown.clone());
     Ok(shown)
+}
+
+/// Starts a verification of the web app on a task of its own, so that the caller (the background thread, an update
+/// check) does not wait for the origin. Nothing starts while one runs.
+fn spawn_verify_web(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = verify_web(&app).await;
+    });
 }
 
 /// On the hub PC: the template bundle (§14.1).
@@ -348,7 +362,7 @@ async fn check_bundle(app: &AppHandle) {
             .release_pubkey
             .as_deref()
             .and_then(|k| ReleaseKey::parse(k).ok());
-        let fetch = HttpsGet::new().map_err(|e| e.to_string())?;
+        let fetch = HttpsGet::within(templates::CHECK_DEADLINE).map_err(|e| e.to_string())?;
         // What the hub serves now. A hub that cannot be asked did not say, and gets no bundle.
         let served = wiring::hub_templates(hub.served_bundle());
         let (runner, pause) = (SystemRunner, ThreadPause);
@@ -427,7 +441,8 @@ pub async fn refresh_distro_plan(app: &AppHandle, facts: AppFacts) -> Result<Opt
 }
 
 /// A manual or automatic check: the app, the bundle (hub PC) and the distro's plan. The web app only with `with_web`:
-/// automatic checks (with the user's yes) verify it daily; without that, only its own button does (§9.6 item 2).
+/// automatic checks (with the user's yes) verify it daily; without that, only its own button does (§9.6 item 2). The
+/// verification is started on its own task and not waited for.
 pub async fn check_now(app: &AppHandle, facts: AppFacts, with_web: bool) -> Result<(), CommandError> {
     let updates = app.state::<Updates>();
     let _busy = Busy::take(&updates.busy)?;
@@ -439,7 +454,7 @@ pub async fn check_now(app: &AppHandle, facts: AppFacts, with_web: bool) -> Resu
         check_bundle(app).await;
     }
     if with_web {
-        let _ = verify_web(app).await;
+        spawn_verify_web(app);
     }
     let _ = refresh_distro_plan(app, facts).await;
     if reached {
@@ -489,7 +504,9 @@ pub async fn run_distro_upgrade(app: &AppHandle) -> Result<(), CommandError> {
     let outcome = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let layout = Layout::from_env().ok_or("not on Windows")?;
         let pin = compiled_image_pin().ok_or("this build has no node image pin")?;
-        let fetch = p2pc_wsl::image::HttpFetcher::new().map_err(|e| e.to_string())?;
+        let fetch = p2pc_wsl::image::HttpFetcher::new()
+            .map_err(|e| e.to_string())?
+            .with_deadline(Deadline::after(IMAGE_DEADLINE));
         let dest = layout
             .images_dir()
             .join(format!("p2pc-node-{}.tar.gz", &pin.sha256().to_hex()[..16]));
@@ -553,9 +570,9 @@ where
     std::thread::spawn(move || {
         let start = facts(&app);
         let _ = tauri::async_runtime::block_on(install(&app, InstallMoment::AppStart, start.in_first_run));
-        // §9.6 item 2: "at start and daily" with the user's yes.
+        // §9.6 item 2: "at start and daily" with the user's yes; on its own task, so the loop never waits for it.
         if policy::web_verify_at_start(start.update_checks, start.in_first_run) {
-            let _ = tauri::async_runtime::block_on(verify_web(&app));
+            spawn_verify_web(&app);
         }
         loop {
             let f = facts(&app);

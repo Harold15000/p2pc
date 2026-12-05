@@ -22,6 +22,8 @@
 //! [{"path": "<relative path>", "sha256": "<64 hex>"}, …]}`; unknown fields are ignored. Every listed path is checked
 //! before anything is fetched: relative, `/`-separated, of `[A-Za-z0-9._~-]` segments, none empty, `.` or `..`.
 
+use std::time::Duration;
+
 use p2pc_wsl::image::Sha256Digest;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,10 @@ pub const MAX_SIGNATURE_BYTES: u64 = 4096;
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// The most files a manifest may list.
 pub const MAX_FILES: usize = 10_000;
+/// The time limit of one whole verification: the manifest, its signature and every listed file (R-12). A build is a
+/// few MiB; ten minutes is a slow line's time for it. A check that runs out of time concludes nothing
+/// ([`WebVerdict::Unreachable`]).
+pub const VERIFY_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 /// One listed file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -170,6 +176,52 @@ pub struct WebCheck<'a> {
 pub struct WebResult {
     pub verdict: WebVerdict,
     pub new_mark: Option<String>,
+}
+
+/// The origins of one verification (§9.6 items 2 and 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origins {
+    /// The origin fetched from: `[devices] web_app_origin` as this app wrote it into its hub, else the official one.
+    pub checked: String,
+    /// The official origin compiled into the app, passed apart: any other origin is a self-built copy.
+    pub official: Option<String>,
+}
+
+impl Origins {
+    /// The check of these origins.
+    pub fn check<'a>(
+        &'a self,
+        own_web_version: &'a Version,
+        stored_mark: Option<&'a str>,
+        local_hub_version: Option<&'a Version>,
+    ) -> WebCheck<'a> {
+        WebCheck {
+            origin: &self.checked,
+            official_origin: self.official.as_deref(),
+            own_web_version,
+            stored_mark,
+            local_hub_version,
+        }
+    }
+}
+
+/// What to verify: the configured `web_app_origin` (the owner's self-hosted copy, item 3) when there is one, else the
+/// official origin; `None` when the build has neither.
+pub fn origins(configured: Option<&str>, official: Option<&str>) -> Option<Origins> {
+    let checked = configured.or(official)?.to_owned();
+    Some(Origins {
+        checked,
+        official: official.map(str::to_owned),
+    })
+}
+
+/// The mark to store after a verification that reached `verified`: never below the one stored, so two verifications
+/// that end out of order cannot lower it.
+pub fn raised_mark(stored: Option<&str>, verified: &str) -> String {
+    match (stored.and_then(|s| Version::parse(s).ok()), Version::parse(verified)) {
+        (Some(stored), Ok(new)) if stored > new => stored.to_string(),
+        _ => verified.to_owned(),
+    }
 }
 
 /// The mark in force: the stored one, never below the app's own release's web build.
@@ -302,7 +354,10 @@ pub fn verify_web_app(fetch: &dyn Fetch, key: Option<&ReleaseKey>, check: &WebCh
 
 #[cfg(test)]
 mod tests {
-    use super::super::fetch::fake::FakeFetch;
+    use p2pc_wsl::image::{DEADLINE_PASSED, Deadline};
+
+    use super::super::fetch::HttpsGet;
+    use super::super::fetch::fake::{FakeFetch, SlowOrigin};
     use super::super::policy::{UpdateState, UpdateStateFile};
     use super::super::signature::testkeys::TestKey;
     use super::*;
@@ -621,6 +676,214 @@ mod tests {
             assert_eq!(fetch.requests().len(), 2, "{path}: nothing else fetched");
         }
         assert!(is_safe_manifest_path("assets/app-1a2b.js"));
+    }
+
+    /// A signed build served by a [`SlowOrigin`] at `origin`: the manifest at `manifest_per_byte`, the rest at full
+    /// speed unless `file_per_byte` says otherwise.
+    fn serve_slow(
+        origin: &SlowOrigin,
+        at: &str,
+        b: &Build,
+        sig: &str,
+        manifest_per_byte: Duration,
+        file_per_byte: Duration,
+    ) {
+        origin.serve(&format!("{at}/{MANIFEST_PATH}"), b.manifest.clone(), manifest_per_byte);
+        origin.serve(&format!("{at}/{SIGNATURE_PATH}"), sig, Duration::ZERO);
+        for (p, bytes) in &b.files {
+            origin.serve(&format!("{at}/{p}"), bytes.clone(), file_per_byte);
+        }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// R-12 (S-7): a manifest that arrives a byte a minute is stopped by the verification's deadline. Nothing is
+    /// concluded, the mark stays, and no file is fetched. The same build at full speed verifies.
+    #[test]
+    fn a_slow_manifest_is_stopped_by_the_deadline() {
+        let k = TestKey::new();
+        let key = ReleaseKey::parse(&k.public_base64()).unwrap();
+        let own = v("0.2.0");
+        let b = build("0.2.1", "0.2.0");
+        let sig = k.sign(&b.manifest, "web");
+
+        let fast = SlowOrigin::new();
+        serve_slow(&fast, ORIGIN, &b, &sig, Duration::ZERO, Duration::ZERO);
+        let fetch = HttpsGet::over(fast.clone(), Deadline::with_clock(VERIFY_DEADLINE, fast.clock()));
+        let r = verify_web_app(&fetch, Some(&key), &check(&own, Some("0.2.0"), None));
+        assert!(matches!(r.verdict, WebVerdict::Verified { .. }), "{:?}", r.verdict);
+
+        let slow = SlowOrigin::new();
+        serve_slow(&slow, ORIGIN, &b, &sig, MINUTE, Duration::ZERO);
+        let fetch = HttpsGet::over(slow.clone(), Deadline::with_clock(VERIFY_DEADLINE, slow.clock()));
+        let r = verify_web_app(&fetch, Some(&key), &check(&own, Some("0.2.0"), None));
+        assert!(
+            matches!(&r.verdict, WebVerdict::Unreachable { reason } if reason.contains(DEADLINE_PASSED)),
+            "{:?}",
+            r.verdict
+        );
+        assert_eq!(r.new_mark, None, "the mark is unchanged");
+        assert!(!r.verdict.is_warning());
+        assert_eq!(slow.requests(), [format!("{ORIGIN}/{MANIFEST_PATH}")]);
+    }
+
+    /// R-12 (S-7): the deadline bounds the whole verification, not each file: many files that are each quick still
+    /// stop at it, and no file is asked for after it.
+    #[test]
+    fn the_deadline_bounds_the_whole_verification_not_each_file() {
+        let k = TestKey::new();
+        let key = ReleaseKey::parse(&k.public_base64()).unwrap();
+        let own = v("0.2.0");
+        // Forty files of three bytes, each read in about four minutes: well under the deadline each.
+        let files: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|i| (format!("assets/f{i}.js"), format!("{i:03}").into_bytes()))
+            .collect();
+        let listed: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(p, b)| serde_json::json!({"path": p, "sha256": sha256_hex(b)}))
+            .collect();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "web_version": "0.2.0", "min_hub_version": "0.2.0", "files": listed
+        }))
+        .unwrap();
+        let b = Build { manifest, files };
+        let sig = k.sign(&b.manifest, "web");
+        let origin = SlowOrigin::new();
+        serve_slow(&origin, ORIGIN, &b, &sig, Duration::ZERO, MINUTE);
+        let fetch = HttpsGet::over(origin.clone(), Deadline::with_clock(VERIFY_DEADLINE, origin.clock()));
+        let r = verify_web_app(&fetch, Some(&key), &check(&own, None, None));
+        assert!(
+            matches!(&r.verdict, WebVerdict::Unreachable { reason } if reason.contains(DEADLINE_PASSED)),
+            "{:?}",
+            r.verdict
+        );
+        assert_eq!(r.new_mark, None);
+        let asked = origin.requests().iter().filter(|u| u.contains("/assets/")).count();
+        let per_file = 4 * MINUTE;
+        let most = (VERIFY_DEADLINE.as_secs() / per_file.as_secs() + 1) as usize;
+        assert!(
+            asked <= most,
+            "{asked} files asked for, at most {most} fit in the deadline"
+        );
+    }
+
+    const MINE: &str = "https://mine.example.invalid";
+
+    /// S-9: the origin `[devices] web_app_origin` names is the one verified, with the same checks, and the official
+    /// origin is passed apart: an owner's copy of the signed build verifies there, and a copy the owner built is "Not
+    /// verified: self-built copy".
+    #[test]
+    fn a_configured_self_hosted_origin_is_the_one_verified() {
+        let k = TestKey::new();
+        let key = ReleaseKey::parse(&k.public_base64()).unwrap();
+        let own = v("0.2.0");
+        let o = origins(Some(MINE), Some(ORIGIN)).expect("an origin to check");
+        assert_eq!(o.checked, MINE);
+        assert_eq!(o.official.as_deref(), Some(ORIGIN));
+
+        // The signed build, hosted by the owner. The official origin serves something else, and is not asked.
+        let b = build("0.2.0", "0.2.0");
+        let fetch = FakeFetch::default();
+        serve(&fetch, MINE, &b, Some(&k.sign(&b.manifest, "web")));
+        fetch.fail(&format!("{ORIGIN}/{MANIFEST_PATH}"), FetchError::Status(503));
+        let r = verify_web_app(&fetch, Some(&key), &o.check(&own, None, None));
+        assert!(matches!(r.verdict, WebVerdict::Verified { .. }), "{:?}", r.verdict);
+        assert_eq!(r.new_mark.as_deref(), Some("0.2.0"));
+        assert!(
+            fetch.requests().iter().all(|u| u.starts_with(MINE)),
+            "{:?}",
+            fetch.requests()
+        );
+
+        // A copy the owner built with their own relay list: no release signature.
+        let fetch = FakeFetch::default();
+        serve(&fetch, MINE, &b, None);
+        let r = verify_web_app(&fetch, Some(&key), &o.check(&own, None, None));
+        assert_eq!(r.verdict, WebVerdict::NotSigned { self_built: true });
+        assert_eq!(r.verdict.messages(&o.checked), ["Not verified: self-built copy"]);
+        assert!(!r.verdict.is_warning());
+
+        // Nothing configured (a joined PC, or a cloud made before the app wrote one): the official origin.
+        let o = origins(None, Some(ORIGIN)).expect("the official origin");
+        assert_eq!((o.checked.as_str(), o.official.as_deref()), (ORIGIN, Some(ORIGIN)));
+        // A build without an official origin checks only a configured one.
+        let o = origins(Some(MINE), None).expect("the configured origin");
+        assert_eq!((o.checked.as_str(), o.official), (MINE, None));
+        assert!(origins(None, None).is_none());
+    }
+
+    /// S-9: a self-hosted copy whose files do not match its signed manifest gets the red warning, at that origin; and a
+    /// configured origin written differently from the official one is still the official one.
+    #[test]
+    fn a_configured_origin_that_does_not_match_its_build_is_the_red_warning() {
+        let k = TestKey::new();
+        let key = ReleaseKey::parse(&k.public_base64()).unwrap();
+        let own = v("0.2.0");
+        let b = build("0.2.0", "0.2.0");
+        let o = origins(Some(MINE), Some(ORIGIN)).expect("an origin to check");
+        let fetch = FakeFetch::default();
+        serve(&fetch, MINE, &b, Some(&k.sign(&b.manifest, "web")));
+        fetch.serve(&format!("{MINE}/index.html"), b"<script>steal()</script>".to_vec());
+        let r = verify_web_app(&fetch, Some(&key), &o.check(&own, None, None));
+        assert_eq!(
+            r.verdict,
+            WebVerdict::Tampered {
+                path: "index.html".into()
+            }
+        );
+        assert!(r.verdict.is_warning());
+        assert!(r.verdict.messages(&o.checked)[0].contains(MINE));
+        assert_eq!(r.new_mark, None);
+
+        // The official origin as Settings may have stored it: an unsigned answer there is the warning, not a
+        // self-built copy.
+        let o = origins(Some("https://APP.example.invalid/"), Some(ORIGIN)).expect("an origin to check");
+        let fetch = FakeFetch::default();
+        serve(&fetch, ORIGIN, &b, None);
+        let r = verify_web_app(&fetch, Some(&key), &o.check(&own, None, None));
+        assert_eq!(r.verdict, WebVerdict::NotSigned { self_built: false });
+        assert!(r.verdict.is_warning());
+    }
+
+    /// Two verifications that end out of order never lower the stored mark.
+    #[test]
+    fn the_stored_mark_only_rises() {
+        assert_eq!(raised_mark(None, "0.2.1"), "0.2.1");
+        assert_eq!(raised_mark(Some("0.2.0"), "0.2.1"), "0.2.1");
+        assert_eq!(raised_mark(Some("0.3.0"), "0.2.1"), "0.3.0");
+        assert_eq!(raised_mark(Some("garbage"), "0.2.1"), "0.2.1");
+    }
+
+    /// The caps that bound what one verification reads, with the deadline (R-12).
+    #[test]
+    fn a_manifest_over_its_caps_is_not_used() {
+        let k = TestKey::new();
+        let key = ReleaseKey::parse(&k.public_base64()).unwrap();
+        let own = v("0.2.0");
+        // One entry more than MAX_FILES, validly signed: nothing listed is fetched.
+        let listed: Vec<serde_json::Value> = (0..=MAX_FILES)
+            .map(|i| serde_json::json!({"path": format!("f{i}"), "sha256": "ab".repeat(32)}))
+            .collect();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "web_version": "0.2.0", "min_hub_version": "0.2.0", "files": listed
+        }))
+        .unwrap();
+        assert!(manifest.len() as u64 <= MAX_MANIFEST_BYTES);
+        let fetch = FakeFetch::default();
+        fetch.serve(&format!("{ORIGIN}/{MANIFEST_PATH}"), manifest.clone());
+        fetch.serve(&format!("{ORIGIN}/{SIGNATURE_PATH}"), k.sign(&manifest, "web"));
+        let r = verify_web_app(&fetch, Some(&key), &check(&own, None, None));
+        assert!(matches!(r.verdict, WebVerdict::NotSigned { .. }), "{:?}", r.verdict);
+        assert_eq!(fetch.requests().len(), 2);
+        // A manifest over MAX_MANIFEST_BYTES is not read past the cap.
+        let fetch = FakeFetch::default();
+        fetch.serve(
+            &format!("{ORIGIN}/{MANIFEST_PATH}"),
+            vec![b' '; MAX_MANIFEST_BYTES as usize + 1],
+        );
+        let r = verify_web_app(&fetch, Some(&key), &check(&own, None, None));
+        assert!(matches!(r.verdict, WebVerdict::NotSigned { .. }), "{:?}", r.verdict);
+        assert_eq!(fetch.requests().len(), 1);
     }
 
     #[test]
