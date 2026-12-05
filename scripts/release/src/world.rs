@@ -90,6 +90,14 @@ pub struct LocalWorld {
 }
 
 impl LocalWorld {
+    /// The release pages alone of the world in `dir`, under `download_base` (the gate reads nothing else).
+    #[must_use]
+    pub fn releases(dir: &Path, download_base: &str) -> Self {
+        Self {
+            roots: vec![(download_base.trim_end_matches('/').to_owned(), dir.join(RELEASES_DIR))],
+        }
+    }
+
     /// The world in `dir` for the URLs of `plan`.
     #[must_use]
     pub fn new(dir: &Path, plan: &Plan) -> Self {

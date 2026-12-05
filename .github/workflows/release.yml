@@ -36,7 +36,7 @@ jobs:
     name: Approve the release build
     runs-on: ubuntu-24.04
     environment: release
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
       release-public-key: ${{ steps.values.outputs.release-public-key }}
       web-origin: ${{ steps.values.outputs.web-origin }}
@@ -64,6 +64,12 @@ jobs:
               fi
               ;;
           esac
+      # The channels' releases, from the `release.json` of their pointer releases: this release must be above its
+      # channel's, and the node image version it builds (deploy/wsl/image-version) above every channel's image.
+      - name: The release and its node image are above the channels' releases (§14.2)
+        run: |
+          cargo run --locked --quiet -p release-pipeline -- preflight --tag "$GITHUB_REF_NAME" \
+            --download-base "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download"
       - name: The release environment's values
         id: values
         env:

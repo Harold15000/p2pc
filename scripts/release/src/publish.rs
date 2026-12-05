@@ -419,7 +419,7 @@ impl Releases for GhReleases {
 }
 
 /// The largest channel `release.json` read.
-const MAX_RECORD_BYTES: u64 = 4 << 20;
+pub(crate) const MAX_RECORD_BYTES: u64 = 4 << 20;
 /// The largest minisign signature read (the app's cap).
 const MAX_MINISIG_BYTES: u64 = 4096;
 

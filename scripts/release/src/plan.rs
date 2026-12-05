@@ -53,7 +53,7 @@ fn is_plain_https(url: &url::Url) -> bool {
 }
 
 /// The download base without a trailing `/`.
-fn download_base(text: &str) -> Result<String, PlanError> {
+pub(crate) fn download_base(text: &str) -> Result<String, PlanError> {
     let bad = || PlanError::BadDownloadBase(text.to_owned());
     let trimmed = text.trim_end_matches('/');
     let url = url::Url::parse(trimmed).map_err(|_| bad())?;

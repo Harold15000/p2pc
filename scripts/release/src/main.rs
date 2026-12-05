@@ -4,6 +4,7 @@
 //! tells who runs which step where; `scripts/release/dry-run.sh` runs them all with a throwaway key.
 //!
 //! ```text
+//! release-pipeline preflight --tag v<version> --download-base <url> [--repo-root <dir>] [--world <dir>]
 //! release-pipeline plan     --tag v<version> --download-base <url> --public-key <file> --web-origin <url>
 //!                           --web-manifest <file> --image <file> --source-date-epoch <n> [--authenticode]
 //!                           [--repo-root <dir>] --out <plan.json>
@@ -34,6 +35,7 @@ use clap::{Args, Parser, Subcommand};
 use minisign::{KeyPair, PublicKey, SecretKey};
 use release_pipeline::deployed::check_deployed_web;
 use release_pipeline::plan::{Plan, PlanInputs, make_plan};
+use release_pipeline::preflight::preflight;
 use release_pipeline::publish::{DirReleases, GhReleases, Releases, check_published, publish};
 use release_pipeline::sign::sign_release;
 use release_pipeline::staging::{Release, StageInputs, WEB, render_env, sha256_file, stage, walk_files};
@@ -65,6 +67,21 @@ struct WorldArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// The release workflow's gate, before anything is built: the release is above its channel's release, and the
+    /// node image version the repository tracks (deploy/wsl/image-version) is above every channel's image.
+    Preflight {
+        /// The release tag, `v` and the version (`v0.2.0-beta.1`).
+        #[arg(long)]
+        tag: String,
+        /// The repository, whose versions must be the tag's.
+        #[arg(long, default_value = ".")]
+        repo_root: PathBuf,
+        /// Where the release pages are downloaded from (`https://github.com/<owner>/<name>/releases/download`).
+        #[arg(long)]
+        download_base: String,
+        #[command(flatten)]
+        world: WorldArg,
+    },
     /// Decide what the app compiles in, before it is built: keys, endpoints, web version, node image pin.
     Plan {
         /// The release tag, `v` and the version (`v0.2.0-beta.1`).
@@ -291,6 +308,27 @@ fn copy_tree(from: &Path, to: &Path) -> Result<usize> {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Preflight {
+            tag,
+            repo_root,
+            download_base,
+            world: world_arg,
+        } => {
+            let fetch: Box<dyn RangeFetch> = match &world_arg.world {
+                Some(dir) => Box::new(LocalWorld::releases(dir, &download_base)),
+                None => Box::new(HttpFetcher::new().context("cannot set up HTTPS")?),
+            };
+            let gate = preflight(fetch.as_ref(), &tag, &download_base, &repo_root)?;
+            eprintln!(
+                "release-pipeline: ok: v{} is above the {} channel's release ({}), and node image {} above every \
+                 channel's",
+                gate.version,
+                gate.channel,
+                gate.current
+                    .map_or_else(|| "none yet".to_owned(), |current| format!("v{current}")),
+                gate.image_version
+            );
+        }
         Command::Plan {
             tag,
             repo_root,

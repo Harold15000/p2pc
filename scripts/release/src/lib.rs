@@ -3,6 +3,8 @@
 //! The release pipeline of the desktop app (H2 spec §14, §9.6, §7.6; T2-52).
 //!
 //! - [`version`]: the release's tag, version and channel, and the repository's versions that must match them;
+//! - [`preflight`]: the release workflow's gate, before anything is built: the release and its node image are above
+//!   the channels' releases;
 //! - [`plan`]: what the desktop app compiles in (keys, endpoints, web version, node image pin), decided before it is
 //!   built;
 //! - [`updater`]: the Tauri updater's signature of the installer, with the version in its trusted comment;
@@ -19,6 +21,7 @@ pub mod authenticode;
 pub mod channel;
 pub mod deployed;
 pub mod plan;
+pub mod preflight;
 pub mod publish;
 pub mod sign;
 pub mod staging;

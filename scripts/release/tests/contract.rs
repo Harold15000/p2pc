@@ -46,3 +46,16 @@ fn the_release_workflow_builds_the_node_image_version_the_repository_tracks() {
         "{build}"
     );
 }
+
+/// The gate checks the release and its node image against the channels' releases before anything is built.
+#[test]
+fn the_release_workflows_gate_checks_the_channels_first() {
+    let workflow = fs::read_to_string(repo().join(".github/workflows/release.yml")).unwrap();
+    let jobs = workflow.split("\njobs:\n").nth(1).unwrap();
+    let gate = jobs.split("\n\n").next().unwrap();
+    assert!(gate.starts_with("  gate:\n"), "{gate}");
+    assert!(
+        gate.contains("-p release-pipeline -- preflight --tag \"$GITHUB_REF_NAME\""),
+        "{gate}"
+    );
+}
