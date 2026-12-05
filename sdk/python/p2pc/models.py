@@ -870,6 +870,14 @@ class _JobFields(_Response):
     exit_code: int | None = None
     error: str | None = None
     reason: str | None = None
+    reason_code: str | None = Field(
+        default=None,
+        description=(
+            "why a queued job waits, as a stable code beside the free-text reason "
+            "(for example no_gpu_node_online, gpu_busy, pending_approval); "
+            "absent outside queued; a newer server may send codes this SDK does not list"
+        ),
+    )
     cancel_requested_at: datetime | None = None
     attempts: list[JobAttempt] | None = Field(
         default=None,

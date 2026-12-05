@@ -4835,6 +4835,13 @@
             ],
             "description": "Why the job is in its current state, when there is something to tell the user, for example why a queued job\nis not being placed (§8 \"Offer cap\"). User-visible; never contains secrets."
           },
+          "reason_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or\n`not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a\nclient shows one it does not know as \"waiting\"."
+          },
           "service": {
             "oneOf": [
               {
@@ -6061,6 +6068,13 @@
                     "null"
                   ],
                   "description": "Why the job is in its current state, when there is something to tell the user, for example why a queued job\nis not being placed (§8 \"Offer cap\"). User-visible; never contains secrets."
+                },
+                "reason_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or\n`not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a\nclient shows one it does not know as \"waiting\"."
                 },
                 "service": {
                   "oneOf": [

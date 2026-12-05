@@ -864,6 +864,32 @@ async fn get_returns_the_job_and_never_another_accounts() {
     );
 }
 
+/// T2-19: a queued job says why it waits as a stable code, `reason_code`, beside the free-text `reason`. A job the
+/// scheduler has not looked at yet, or that no longer waits, leaves the field out (it is additive and optional).
+#[tokio::test]
+async fn a_waiting_job_says_why_as_a_code() {
+    let app = TestApp::new().await;
+    let job = create(&app, body()).await;
+    assert!(job.get("reason_code").is_none(), "{job}");
+    let id = job["id"].as_str().unwrap();
+    sqlx::query("UPDATE jobs SET reason_code = 'gpu_busy' WHERE job_id = ?")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let got = app.get(&format!("/v1/jobs/{id}"), &app.admin).await.json();
+    assert_eq!(got["reason_code"], "gpu_busy", "{got}");
+    assert_eq!(got["reason"], Value::Null, "the H1 text is not made up from the code");
+    let listed = app.get("/v1/jobs?status=queued", &app.admin).await.json();
+    assert_eq!(listed["items"][0]["reason_code"], "gpu_busy", "{listed}");
+    // Cancelled: no longer waiting, so no reason to wait.
+    let r = cancel(&app, &app.admin, id).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json().get("reason_code").is_none(), "{:?}", r.body);
+    let got = app.get(&format!("/v1/jobs/{id}"), &app.admin).await.json();
+    assert!(got.get("reason_code").is_none(), "{got}");
+}
+
 /// Spec §7 (c47c0a5): idempotency keys are scoped to the **API key** that sent them. Otherwise a second key could
 /// resubmit a spec it can see, with a guessed `env` value, and learn from `200` versus `409` whether the guess was
 /// right. Here key A's job has a secret env value; keys B and C, in the same project, each try one guess (B the

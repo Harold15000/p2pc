@@ -6,7 +6,7 @@
 //! when a test moves the clock.
 
 use p2pc_proto::api::{
-    ERROR_RESTART_LIMIT, REASON_IDLE_TIMEOUT, REASON_STOPPED, RestartPolicy, ServiceHealth as Health,
+    ERROR_RESTART_LIMIT, REASON_IDLE_TIMEOUT, REASON_STOPPED, RestartPolicy, ServiceHealth as Health, reason_code,
 };
 use p2pc_proto::protocol::{HealthState, ServiceHealth, capability};
 
@@ -117,6 +117,7 @@ mt_test!(a_pending_node_gets_no_lease_until_it_is_approved, async {
     let row = fx.row(job).await;
     assert_eq!(row.status, JobStatus::Queued);
     assert_eq!(row.reason.as_deref(), Some(REASON_WAITING_FOR_APPROVAL));
+    assert_eq!(row.reason_code.as_deref(), Some(reason_code::PENDING_APPROVAL));
     assert_eq!(fx.offer_count(job).await, 0, "waiting is not a failed offer");
     // Approved (what `POST /v1/nodes/{id}/approve` does): the next pass offers it, and the reason is gone.
     let mut conn = fx.db.acquire().await.unwrap();
@@ -124,7 +125,8 @@ mt_test!(a_pending_node_gets_no_lease_until_it_is_approved, async {
     drop(conn);
     assert_eq!(fx.sched.tick().await.clean().offered, 1);
     assert_eq!(fx.sent().leases[0].0, node);
-    assert_eq!(fx.row(job).await.reason, None);
+    let row = fx.row(job).await;
+    assert_eq!((row.reason, row.reason_code), (None, None));
 });
 
 mt_test!(
@@ -142,10 +144,12 @@ mt_test!(
         let sent = fx.sent().leases;
         assert_eq!(sent.len(), 4);
         assert!(sent.iter().all(|(n, _, _)| *n == approved));
-        // A job that only waits for room on the approved node shows no approval reason.
+        // A job that only waits for room on the approved node shows no approval reason: it waits for room.
         let waiting = fx.job(8.0, 1024, 0).await;
         fx.sched.tick().await.clean();
-        assert_eq!(fx.row(waiting).await.reason, None);
+        let row = fx.row(waiting).await;
+        assert_eq!(row.reason, None);
+        assert_eq!(row.reason_code.as_deref(), Some(reason_code::NODE_BUSY));
         assert_eq!(fx.held(pending).await, 0);
     }
 );
@@ -303,8 +307,10 @@ mt_test!(a_service_goes_only_to_an_agent_that_declared_service_jobs, async {
         vec![batch],
         "the H1 agent still gets batch jobs"
     );
-    let reason = fx.row(service).await.reason.unwrap();
+    let row = fx.row(service).await;
+    let reason = row.reason.unwrap();
     assert!(reason.contains("`service_jobs`"), "{reason}");
+    assert_eq!(row.reason_code.as_deref(), Some(reason_code::MISSING_CAPABILITY));
     // An agent that declares it gets the lease, with the service block in the job.
     let h2 = fx.h2_node(4.0, 8192).await;
     fx.sched.tick().await.clean();
@@ -316,7 +322,8 @@ mt_test!(a_service_goes_only_to_an_agent_that_declared_service_jobs, async {
     assert_eq!(*to, h2);
     assert_eq!(lj.as_object()["kind"], "service");
     assert_eq!(lj.as_object()["service"]["ports"][0]["port"], 8080);
-    assert_eq!(fx.row(service).await.reason, None);
+    let row = fx.row(service).await;
+    assert_eq!((row.reason, row.reason_code), (None, None));
     let _ = h1;
 });
 
@@ -342,6 +349,12 @@ mt_test!(volumes_and_blob_inputs_need_their_own_capabilities, async {
     assert!(fx.sent().leases.is_empty());
     assert!(fx.row(with_volume).await.reason.unwrap().contains("`volumes`"));
     assert!(fx.row(with_blob).await.reason.unwrap().contains("`blob_inputs`"));
+    for job in [with_volume, with_blob] {
+        assert_eq!(
+            fx.row(job).await.reason_code.as_deref(),
+            Some(reason_code::MISSING_CAPABILITY)
+        );
+    }
     fx.set_features(node, &H2_AGENT).await;
     fx.sched.tick().await.clean();
     assert_eq!(fx.sent().leases.len(), 2);
@@ -920,18 +933,21 @@ mt_test!(a_requeued_service_waits_for_the_node_that_holds_its_volume, async {
     fx.advance(899);
     let r = fx.sched.tick().await.clean();
     assert_eq!((r.offered, r.placements_tried), (0, 0));
-    let reason = fx.row(job).await.reason.unwrap();
+    let row = fx.row(job).await;
+    let reason = row.reason.unwrap();
     assert!(
         reason.contains(&holder.to_string()) && reason.contains("900 s"),
         "{reason}"
     );
+    assert_eq!(row.reason_code.as_deref(), Some(reason_code::WAITING_FOR_VOLUME_NODE));
     // The holder comes back within the wait: the job goes back to it, not to the idle node.
     fx.hello(holder, &[]).await;
     fx.sched.tick().await.clean();
     let sent = fx.sent().leases;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, holder);
-    assert_eq!(fx.row(job).await.reason, None);
+    let row = fx.row(job).await;
+    assert_eq!((row.reason, row.reason_code), (None, None));
     let _ = (other, requeued_at);
 });
 
@@ -987,6 +1003,10 @@ mt_test!(a_busy_holder_is_waited_for_and_an_ineligible_one_is_not, async {
         "the service waits for its busy holder"
     );
     assert!(fx.row(job).await.reason.is_some());
+    assert_eq!(
+        fx.row(job).await.reason_code.as_deref(),
+        Some(reason_code::WAITING_FOR_VOLUME_NODE)
+    );
     // The holder is deleted: nothing to wait for, so the service goes elsewhere at once.
     let mut conn = fx.db.acquire().await.unwrap();
     nodes::soft_delete(&mut conn, fx.account, holder, fx.now())

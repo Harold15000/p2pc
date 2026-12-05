@@ -333,6 +333,16 @@ def test_job_parses_and_is_terminal() -> None:
     assert not Job.model_validate(job_json("j", "running")).is_terminal
 
 
+def test_a_queued_job_says_why_it_waits_as_a_code() -> None:
+    # T2-19: the stable code beside the free-text reason; a server that does not send it is fine.
+    job = Job.model_validate(job_json(status="queued", reason_code="gpu_busy"))
+    assert job.reason_code == "gpu_busy"
+    assert job.reason is None
+    assert Job.model_validate(job_json(status="queued")).reason_code is None
+    # An unknown code (a newer server) is kept as it is.
+    assert Job.model_validate(job_json(reason_code="some_new_code")).reason_code == "some_new_code"
+
+
 def test_a_disk_limit_failure_has_a_hint_that_names_disk_mb() -> None:
     job = Job.model_validate(job_json(status="failed", error="disk_limit"))
     assert job.hint is not None

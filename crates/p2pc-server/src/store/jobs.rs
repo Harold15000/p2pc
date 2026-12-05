@@ -58,6 +58,8 @@ pub struct JobRow {
     pub error: Option<String>,
     /// User-visible explanation of the current state.
     pub reason: Option<String>,
+    /// Why a queued job waits, as a stable code (`Job.reason_code`, T2-19). `None` outside `queued`.
+    pub reason_code: Option<String>,
     /// When a cancel was requested for an assigned or running job.
     pub cancel_requested_at: Option<OffsetDateTime>,
     /// Creation time.
@@ -87,6 +89,7 @@ impl JobRow {
         );
         job.node_id = self.node_id;
         job.reason.clone_from(&self.reason);
+        job.reason_code.clone_from(&self.reason_code);
         job.cancel_requested_at = self.cancel_requested_at;
         job.exit_code = self.exit_code;
         job.error.clone_from(&self.error);
@@ -137,6 +140,7 @@ struct Raw {
     outcome: Option<String>,
     error: Option<String>,
     reason: Option<String>,
+    reason_code: Option<String>,
     cancel_requested_at: Option<i64>,
     created_at: i64,
     updated_at: i64,
@@ -150,7 +154,7 @@ macro_rules! select_jobs {
     ($tail:literal) => {
         concat!(
             "SELECT job_id, account_id, project_id, key_id, device_id, spec_view, spec_hash, status, attempt, \
-             max_attempts, idempotency_key, units_reserved, node_id, exit_code, outcome, error, reason, \
+             max_attempts, idempotency_key, units_reserved, node_id, exit_code, outcome, error, reason, reason_code, \
              cancel_requested_at, created_at, updated_at, started_at, finished_at FROM jobs ",
             $tail
         )
@@ -192,6 +196,7 @@ fn decode(raw: Raw) -> Result<JobRow, StoreError> {
         outcome: raw.outcome,
         error: raw.error,
         reason: raw.reason,
+        reason_code: raw.reason_code,
         cancel_requested_at: from_ts_opt(raw.cancel_requested_at, "jobs.cancel_requested_at")?,
         created_at: from_ts(raw.created_at, "jobs.created_at")?,
         updated_at: from_ts(raw.updated_at, "jobs.updated_at")?,

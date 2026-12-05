@@ -16,8 +16,9 @@
 //! - `→ running`: `started_at = now` (the start of the current attempt); `→ queued` (a requeue): `started_at` is
 //!   cleared, because no attempt is running;
 //! - `→` a terminal state: `finished_at = now`;
-//! - `jobs.reason`, the user-visible explanation of the *previous* state (for example "10 offers failed"), is cleared.
-//!   The caller sets it again if it has something to say about the new state.
+//! - `jobs.reason`, the user-visible explanation of the *previous* state (for example "10 offers failed"), is cleared,
+//!   and so is `jobs.reason_code`, the code of why a queued job waits (T2-19). The caller sets them again if it has
+//!   something to say about the new state.
 //!
 //! What a transition does **not** do: it does not change `attempt`, `node_id`, `exit_code`, `outcome` or `error`. T06
 //! writes those next to the transition, in the same transaction (a requeue after node loss adds one to `attempt`,
@@ -89,7 +90,7 @@ pub(crate) async fn transition(
     }
     let mut step = sqlx::Connection::begin(&mut *conn).await?;
     let changed = sqlx::query(
-        "UPDATE jobs SET status = ?1, updated_at = ?2, reason = NULL, \
+        "UPDATE jobs SET status = ?1, updated_at = ?2, reason = NULL, reason_code = NULL, \
              started_at = CASE WHEN ?1 = 'running' THEN ?2 WHEN ?1 = 'queued' THEN NULL ELSE started_at END, \
              finished_at = CASE WHEN ?1 IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'lost') \
                                 THEN ?2 ELSE finished_at END \
