@@ -61,9 +61,9 @@ def hub_config(
     direct_addresses: list[str] | str | None,
     web_app_origin: str = WEB_ORIGIN,
 ) -> str:
-    """The ``p2pc-server serve`` config of a harness hub. ``relays``: None for the placeholder (hermetic), ``[]`` for
-    n0's public relays, else the URLs. ``direct_addresses``: None for loopback only, ``"none"`` for no IP transport,
-    else CIDRs."""
+    """The ``p2pc-server serve`` config of a harness hub. ``relays``: None for the placeholder (no relay anyone can
+    reach), ``[]`` for n0's public relays, else the URLs. ``direct_addresses``: None for loopback only, ``"none"`` for
+    no IP transport, else CIDRs."""
     relay_list = [PLACEHOLDER_RELAY] if relays is None else list(relays)
     if direct_addresses is None:
         direct: str = f"[{_toml_str(LOOPBACK)}]"

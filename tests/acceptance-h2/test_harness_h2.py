@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of the H2 acceptance harness itself (stdlib only; no network beyond loopback, no Windows, phone or GPU).
+"""Tests of the H2 acceptance harness itself (stdlib only; no Windows, phone or GPU; by default loopback only).
 
 Run with:  python3 -m unittest discover -s tests/acceptance-h2
 or, from the repository root, as part of:  uv run --project sdk/python --no-sync pytest -q
@@ -1053,7 +1053,7 @@ sys.exit(0)
 
 
 class LocalHubConfig(unittest.TestCase):
-    def test_the_hub_config_is_hermetic_by_default(self):
+    def test_the_hub_config_keeps_to_loopback_and_an_unreachable_relay_by_default(self):
         text = h2local.hub_config(port=7000, data_dir=Path("/tmp/h2 hub"), relays=None, direct_addresses=None)
         self.assertIn('bind = "127.0.0.1:7000"', text)
         self.assertIn('data_dir = "/tmp/h2 hub"', text)
