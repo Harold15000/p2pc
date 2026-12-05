@@ -21,6 +21,13 @@ name = "p2pc-desktop"
 path = "src/main.rs"
 required-features = ["app"]
 
+# The release pipeline's check that a built `.exe` needs no Visual C++ runtime (H2 §14.4): not part of the app. Its
+# unit tests run with the crate's. It uses the standard library only, so the release workflow builds it with `rustc`.
+[[example]]
+name = "exe-imports"
+path = "examples/exe-imports.rs"
+test = true
+
 [features]
 default = []
 # The Tauri glue: builder, tray, window, commands. Off by default, so that everything else builds and is tested on a
