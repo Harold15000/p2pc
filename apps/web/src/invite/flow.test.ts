@@ -191,7 +191,7 @@ describe("JoinFlow with a hostile hub or a hostile PC", () => {
   it("a wrong commitment: the hub ends the request, and nothing is handed over", async () => {
     // The QR commits to another nonce than the one the PC's listener holds.
     pc.commitmentInstead = "ab".repeat(32);
-    expect(await failedAt(pc.invite())).toEqual({ kind: "failed", problem: "mismatch", retry: false, hubPhrase: null });
+    expect(await failedAt(pc.invite())).toEqual({ kind: "failed", problem: "ended_at_reveal", retry: false, hubPhrase: null });
     expect(hub.lastRequest?.state).toBe("rejected");
     expect(hub.tokens).toEqual([]);
     expect(pc.taken).toBeNull();
@@ -205,12 +205,28 @@ describe("JoinFlow with a hostile hub or a hostile PC", () => {
 
   it("a reveal that does not match: the PC reveals another nonce than its invite committed to", async () => {
     pc.revealInstead = "cd".repeat(32);
-    expect(await failedAt(pc.invite())).toEqual({ kind: "failed", problem: "mismatch", retry: false, hubPhrase: null });
+    expect(await failedAt(pc.invite())).toEqual({ kind: "failed", problem: "ended_at_reveal", retry: false, hubPhrase: null });
     expect(hub.lastRequest?.state).toBe("rejected");
     expect(hub.approve()).toBe(false);
     expect(hub.tokens).toEqual([]);
     expect(pc.taken).toBeNull();
     expect(pc.messages).toEqual([`InviteOpen from ${PHONE}`]);
+  });
+
+  it("a request that is rejected before the PC's nonce reaches the hub ends like a reveal that does not match", async () => {
+    // An admin rejects the request (`DELETE /v1/nodes/join-requests/{id}`) while the phone talks with the new PC.
+    // The hub then answers the reveal as it answers one that does not match: the phone cannot tell which it was.
+    const reveal = pc.open.bind(pc);
+    pc.open = (phone, message) => {
+      hub.reject();
+      return reveal(phone, message);
+    };
+    const end = await failedAt(pc.invite());
+    expect(end).toEqual({ kind: "failed", problem: "ended_at_reveal", retry: false, hubPhrase: null });
+    expect(hub.tokens).toEqual([]);
+    expect(pc.taken).toBeNull();
+    // The request is over on the hub: nothing is withdrawn.
+    expect(sent().filter((line) => line.startsWith("DELETE"))).toEqual([]);
   });
 
   it("a hub that says the reveal does not match although it does", async () => {

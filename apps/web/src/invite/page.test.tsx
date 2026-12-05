@@ -278,6 +278,20 @@ describe("/invite with a hostile hub or a hostile PC", () => {
     expect(hub.tokens).toEqual([]);
   });
 
+  it("a request that is rejected on the hub before the PC's answer reaches it: the page claims no mismatch", async () => {
+    // An admin rejects the request while the phone talks with the new PC.
+    const reveal = pc.open.bind(pc);
+    pc.open = (phone, message) => {
+      hub.reject();
+      return reveal(phone, message);
+    };
+    await open();
+    paste(pc.link());
+    // The hub answers the phone as for a reveal that does not match: the page names both.
+    await failure("does not match its QR code, or the request was rejected on your hub");
+    expect(hub.tokens).toEqual([]);
+  });
+
   it("an expired invite is not sent at all", async () => {
     const link = pc.link();
     await open();

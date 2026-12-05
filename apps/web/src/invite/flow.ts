@@ -54,8 +54,11 @@ export type JoinProblem =
   | "pc_refused"
   /** The new PC refused the join token: it names another hub than the one the PC was told (§5.4 step 6). */
   | "other_cloud"
-  /** The hub ended the request at the reveal: the nonce of the new PC does not match the invite's commitment. */
-  | "mismatch"
+  /**
+   * The request was over when the new PC's nonce reached the hub: the nonce does not match the invite's commitment,
+   * or the request was rejected before. The hub answers alike, so the phone cannot tell which.
+   */
+  | "ended_at_reveal"
   /** The request was rejected on the hub PC. */
   | "rejected"
   /** The request expired before it was approved. */
@@ -136,8 +139,8 @@ function joinFailure(error: JoinError, step: Step): Failure {
     case "invalid_input":
       return final(step === "request" ? "not_an_invite" : "failed");
     case "request":
-      // Before any approval could be asked for, only a nonce that does not match ends a request as rejected.
-      if (error.state === "rejected") return final(step === "reveal" ? "mismatch" : "rejected");
+      // Rejected at the reveal: by the hub, for a nonce that does not match, or by an admin just before.
+      if (error.state === "rejected") return final(step === "reveal" ? "ended_at_reveal" : "rejected");
       return final(error.state === "expired" ? "timed_out" : "failed");
     case "refused":
       switch (error.reason) {

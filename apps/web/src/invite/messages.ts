@@ -45,8 +45,8 @@ export function joinMessage(problem: JoinProblem): string {
       return "The new PC refused the invite. Start again on the new PC.";
     case "other_cloud":
       return "The new PC refused to join: what your hub handed over is for another cloud. Nothing was joined.";
-    case "mismatch":
-      return "Your hub ended the request: what the new PC sent does not match its QR code. Nothing was joined. Start again on the new PC, and scan the QR code on its own screen.";
+    case "ended_at_reveal":
+      return "Your hub ended the request before anyone could approve it: what the new PC sent does not match its QR code, or the request was rejected on your hub. Nothing was joined. Start again on the new PC, and scan the QR code on its own screen.";
     case "rejected":
       return "The request was rejected on your hub PC. Nothing was joined.";
     case "timed_out":
