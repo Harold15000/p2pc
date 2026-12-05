@@ -40,3 +40,25 @@ export function takeTicketFromAddress(host: AddressHost): string | null {
   if (!canonical) host.history.replaceState(null, "", `/#${route}`);
   return ticket;
 }
+
+/** The fragment of an invite link starts with this (the invite's own prefix, §5.4 step 2). */
+const INVITE_FRAGMENT = "#p2pc_inv_";
+
+/** The paths a host serves the app at for the invite link. */
+const INVITE_PATHS = new Set(["/invite", "/invite/", "/invite/index.html"]);
+
+/**
+ * Takes an invite out of the address, if there is one, and returns it (unchecked: the invite page decodes it). The QR
+ * code of a PC that wants to join opens `https://<origin>/invite#p2pc_inv_…` (§5.4 step 2), and the invite holds a
+ * code that is a secret until that PC has used it, so it leaves the address bar and the history as a ticket does. It
+ * runs before `takeTicketFromAddress`, and leaves `/#/invite` for an invite or for `/invite` without a route; every
+ * other address is left to that function.
+ */
+export function takeInviteFromAddress(host: AddressHost): string | null {
+  const { pathname, hash } = host.location;
+  const invite = hash.startsWith(INVITE_FRAGMENT) ? hash.slice(1) : null;
+  if (invite !== null || (INVITE_PATHS.has(pathname) && !hash.startsWith("#/") && !hash.startsWith(TICKET_FRAGMENT))) {
+    host.history.replaceState(null, "", "/#/invite");
+  }
+  return invite;
+}

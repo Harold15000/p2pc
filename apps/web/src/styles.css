@@ -268,6 +268,99 @@ input {
   object-fit: cover;
 }
 
+/* A page's name stays on one line in the tab bar ("Add a PC"): the bar scrolls sideways, it does not grow taller. */
+.tabs a {
+  white-space: nowrap;
+}
+
+/* The six words of a check phrase (/invite). */
+.phrase {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.6rem;
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+  font-size: 1.2rem;
+  font-weight: 700;
+}
+
+.phrase li {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+/* /transcribe: the form, the upload's progress, the transcript, and the list of transcriptions. */
+.field {
+  margin: 0.75rem 0;
+}
+
+.field label {
+  display: block;
+  margin-bottom: 0.35rem;
+}
+
+select {
+  font: inherit;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 1rem;
+  margin: 0.5rem 0;
+  accent-color: var(--accent);
+}
+
+.transcript {
+  max-height: 60vh;
+  margin: 1rem 0;
+  padding: 0.75rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The list of transcriptions has a class of its own: the list of /jobs has the class `jobs` beside `cards`. */
+.transcriptions {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.transcriptions li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.transcriptions li[aria-current="true"] .job-state {
+  font-weight: 700;
+}
+
+.transcriptions time {
+  color: var(--muted);
+}
+
+.job-state {
+  flex: 1;
+}
+
 /* Model answers as Markdown (src/markdown/). */
 
 .markdown {
