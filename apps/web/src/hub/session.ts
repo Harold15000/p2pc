@@ -195,7 +195,8 @@ export class HubSession {
     try {
       return await this.#connection.openPort(jobId, port, waitReady);
     } catch (error) {
-      this.#failed(error);
+      // A refusal (the service is not ready, the port is not exposed...) is the hub's answer: the hub is online.
+      if (!(error instanceof DeviceError && error.code === "api")) this.#failed(error);
       throw error;
     }
   }

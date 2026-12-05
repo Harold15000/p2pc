@@ -334,6 +334,78 @@ progress {
 }
 
 .jobs {
+}
+
+/* Model answers as Markdown (src/markdown/). */
+
+.markdown {
+  overflow-wrap: anywhere;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown pre {
+  margin: 0.5rem 0;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.25rem;
+}
+
+.markdown li > p {
+  margin: 0.15rem 0;
+}
+
+.md-code {
+  overflow-x: auto;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.md-code code {
+  overflow-wrap: normal;
+  white-space: pre;
+}
+
+.md-label {
+  text-decoration: underline dotted;
+}
+
+.md-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.4rem 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.md-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+
+/* Lists of PCs, jobs and templates (home, jobs). */
+
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
   margin: 0.5rem 0;
   padding: 0;
   list-style: none;
@@ -360,6 +432,21 @@ progress {
   flex: 1;
 }
 
+.cards > li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.card-title {
+  font-weight: 600;
+}
+
 dl {
   display: grid;
   grid-template-columns: max-content 1fr;
@@ -379,4 +466,97 @@ code {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 0.9em;
   overflow-wrap: anywhere;
+}
+
+/* The private chat (chat). */
+
+.chat .field label {
+  display: block;
+  margin-bottom: 0.35rem;
+}
+
+.chat select,
+.chat textarea {
+  font: inherit;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.chat textarea {
+  resize: vertical;
+}
+
+.chat progress {
+  width: 100%;
+}
+
+.chat-state {
+  font-weight: 600;
+}
+
+.messages {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.message {
+  max-width: 90%;
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.from-user {
+  align-self: flex-end;
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.from-user .message-text {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.from-model {
+  align-self: flex-start;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.from-model p.muted {
+  margin: 0.35rem 0 0;
+}
+
+.interrupted {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.interrupted p {
+  margin: 0;
+}
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+
+.composer label {
+  align-self: flex-start;
 }

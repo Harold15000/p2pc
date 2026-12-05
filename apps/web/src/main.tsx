@@ -13,12 +13,15 @@ import { browserCamera } from "./pairing/camera";
 import { detectPlatform } from "./pairing/platform";
 import { App } from "./shell/App";
 import { installOffers, tabStorageOf } from "./shell/browser";
+import { browserClock } from "./shell/clock";
 import type { Services } from "./shell/context";
 import { pageModules } from "./shell/page-modules";
 import { collectPages } from "./shell/pages";
 import { HashRouter } from "./shell/router";
 import { missingFeatures } from "./shell/support";
 import { DeviceStore } from "./storage/keystore";
+import { Vault } from "./storage/vault";
+import { registerServiceWorker } from "./sw/register";
 import { loadWasmTransport } from "./transport/load";
 import { unsupportedMessage } from "./ui/messages";
 import "./styles.css";
@@ -44,6 +47,8 @@ function start(root: HTMLElement): void {
     pages: collectPages(pageModules),
     ticket: pendingTicket,
     openStore: () => DeviceStore.open({ indexedDB, crypto, now: () => Date.now() }),
+    openVault: () => Vault.open({ indexedDB, crypto }),
+    clock: browserClock,
     transport: loadWasmTransport,
     camera: browserCamera(),
     crypto,
@@ -53,6 +58,7 @@ function start(root: HTMLElement): void {
     onInstallOffer,
   };
   render(<App services={services} />, root);
+  registerServiceWorker(window, { target: BUILD.target, production: import.meta.env.PROD });
 }
 
 const root = document.getElementById("app");

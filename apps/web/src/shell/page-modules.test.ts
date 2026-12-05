@@ -9,7 +9,9 @@ describe("pageModules", () => {
   it("holds every page under src/pages, and in the web build no desktop page", () => {
     expect(collectPages(pageModules).map((page) => page.path)).toEqual([
       "/",
+      "/chat",
       "/invite",
+      "/jobs",
       "/pair",
       "/settings",
       "/transcribe",

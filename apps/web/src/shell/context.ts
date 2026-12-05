@@ -9,7 +9,9 @@ import type { CameraEnv } from "../pairing/camera";
 import type { PairOutcome } from "../pairing/flow";
 import type { PlatformInfo } from "../pairing/platform";
 import type { DeviceRecord, DeviceStore } from "../storage/keystore";
+import type { Vault } from "../storage/vault";
 import type { DeviceTransport } from "../transport/types";
+import type { Clock } from "./clock";
 import type { PageDef } from "./pages";
 import type { HashRouter } from "./router";
 
@@ -28,6 +30,10 @@ export interface AppContext {
   session: HubSession | null;
   /** The session's state; `null` without a session. */
   state: SessionState | null;
+  /** The clock pages follow the hub by. */
+  clock: Clock;
+  /** Opens this browser's vault (§9.3), for what a page keeps encrypted: the chat history (§9.4). Close it after use. */
+  openVault(): Promise<Vault>;
   installOffer: InstallOffer | null;
   /** The ticket taken out of the address at start, for the pairing page: the first call gets it, later ones `null`. */
   takePendingTicket(): string | null;
@@ -50,6 +56,9 @@ export interface Services {
   /** The ticket taken out of the address at start (shell/address.ts). */
   ticket: string | null;
   openStore(): Promise<DeviceStore>;
+  /** The vault the device store seals with, for the pages (`AppContext.openVault`). */
+  openVault(): Promise<Vault>;
+  clock: Clock;
   /** The transport; the browser build loads its WebAssembly module on the first call. */
   transport(): Promise<DeviceTransport>;
   camera: CameraEnv;

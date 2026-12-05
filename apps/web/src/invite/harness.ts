@@ -16,7 +16,9 @@ import type { Services } from "../shell/context";
 import { collectPages } from "../shell/pages";
 import { HashRouter } from "../shell/router";
 import { DeviceStore } from "../storage/keystore";
+import { Vault } from "../storage/vault";
 import type { FakeHub } from "../testing/fake-hub";
+import { ManualClock } from "../testing/manual-clock";
 
 const crypto = webcrypto as unknown as Crypto;
 
@@ -143,6 +145,8 @@ export async function mountApp(options: MountOptions): Promise<Mounted> {
     pages: collectPages(options.pages),
     ticket: null,
     openStore: () => DeviceStore.open({ indexedDB: idb, crypto, now: () => 1_700_000_000_000 }),
+    openVault: () => Vault.open({ indexedDB: idb, crypto }),
+    clock: new ManualClock(),
     transport: async () => options.hub,
     camera,
     crypto,

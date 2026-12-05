@@ -7,8 +7,6 @@ import {
   RelayListError,
   connectSources,
   contentSecurityPolicy,
-  headersFile,
-  parseHeadersFile,
   parseRelayList,
   securityHeaders,
 } from "./csp";
@@ -87,21 +85,15 @@ describe("contentSecurityPolicy (§9.5)", () => {
   });
 });
 
-describe("the headers file", () => {
-  it("sets every header of §9.5 on every path, and parses back to them", () => {
-    const relays = ["https://relay.example.com"];
-    const text = headersFile(relays);
-    expect(text.startsWith("/*\n")).toBe(true);
-    const parsed = parseHeadersFile(text);
-    expect(Object.keys(parsed)).toEqual(["/*"]);
-    expect(parsed["/*"]).toEqual({
-      "Content-Security-Policy": specCsp("https://relay.example.com wss://relay.example.com"),
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
-      "Permissions-Policy": "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()",
-      "Cross-Origin-Opener-Policy": "same-origin",
-      "Strict-Transport-Security": "max-age=31536000",
-    });
-    expect(Object.fromEntries(securityHeaders(relays))).toEqual(parsed["/*"]);
+describe("securityHeaders (§9.5)", () => {
+  it("is every header of §9.5, in its order (hosts.ts writes them into each host's config)", () => {
+    expect(securityHeaders(["https://relay.example.com"])).toEqual([
+      ["Content-Security-Policy", specCsp("https://relay.example.com wss://relay.example.com")],
+      ["X-Content-Type-Options", "nosniff"],
+      ["Referrer-Policy", "no-referrer"],
+      ["Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()"],
+      ["Cross-Origin-Opener-Policy", "same-origin"],
+      ["Strict-Transport-Security", "max-age=31536000"],
+    ]);
   });
 });

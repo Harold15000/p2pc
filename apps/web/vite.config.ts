@@ -60,6 +60,8 @@ export default defineConfig(({ command, mode }) => {
         relays,
         wasm: withoutWasm ? null : { path: WASM, bytes: readFileSync(path(`.${WASM}`)) },
         notices: () => thirdPartyNotices(path("."), withoutWasm ? null : CARGO_METADATA),
+        // The desktop app's pages are not served to a browser by a host: no service worker (§9.6 item 5).
+        serviceWorker: target === "web" ? { webVersion: pkg.version } : null,
       }),
     ],
     oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
