@@ -4,19 +4,22 @@
 // A later task that adds a store raises DB_VERSION and adds a step to `upgrade`.
 
 export const DB_NAME = "p2pc";
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 /** The wrapping key (a non-extractable `CryptoKey`), under VAULT_KEY. */
 export const STORE_VAULT = "vault";
 export const VAULT_KEY = "key";
 /** The device: its encrypted key, its hub and what pairing returned, under RECORD_KEY. */
 export const STORE_DEVICE = "device";
 export const RECORD_KEY = "current";
+/** The chat history (§9.4), sealed by the vault, under RECORD_KEY. Since version 2. */
+export const STORE_CHAT = "chat";
 
 function upgrade(db: IDBDatabase, oldVersion: number): void {
   if (oldVersion < 1) {
     db.createObjectStore(STORE_VAULT);
     db.createObjectStore(STORE_DEVICE);
   }
+  if (oldVersion < 2) db.createObjectStore(STORE_CHAT);
 }
 
 export function requestResult<T>(request: IDBRequest<T>): Promise<T> {
