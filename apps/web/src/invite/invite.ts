@@ -3,10 +3,9 @@
 // Invites (H2 §5.4 step 2). The QR code of a PC that wants to join is `https://<web app origin>/invite#p2pc_inv_…`,
 // and the invite is `p2pc_inv_<base32 of {"v":1,"l":<listener NodeId>,"a":<agent NodeId>,"r":[<relay URLs>],
 // "c":<code>,"m":<listener commitment>,"e":<expiry>}>`. This decoder follows p2pc-proto's `Invite::decode` check for
-// check, so that the web app can tell an invite from other text, check its relays against this build's (§9.5) and
-// see that it has expired, all before it asks the hub. The WASM client decodes the invite again with p2pc-proto
-// itself before it uses it. The invite holds its code, a secret until the new PC has used it: nothing here puts it
-// in a string, a log or an error.
+// check, so that the web app can tell an invite from other text and check its relays against this build's (§9.5)
+// before it asks the hub. The WASM client decodes the invite again with p2pc-proto itself before it uses it. The
+// invite holds its code, a secret until the new PC has used it: nothing here puts it in a string, a log or an error.
 
 import { base32Decode } from "../pairing/base32";
 import { MAX_EXPIRY, MAX_RELAYS, MIN_EXPIRY, isLoopback, parseRelay } from "../pairing/ticket";
