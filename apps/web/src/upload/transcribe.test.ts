@@ -367,6 +367,13 @@ describe("the transcribe jobs of the device (H2 §5.5, §9.4)", () => {
     expect(await readTranscription(session, mine.id)).toEqual({ ok: false, problem: "hub_unreachable" });
   });
 
+  it("does not take the hub's answer about one job for another", async () => {
+    const asked = hub.addJob(phone);
+    const other = hub.addJob(phone);
+    hub.instead.set("job", () => json(200, hub.jobJson(other)));
+    expect(await readTranscription(session, asked.id)).toEqual({ ok: false, problem: "failed" });
+  });
+
   it("asks for no job whose ID is not one: the ID goes into a path", async () => {
     for (const id of ["", "job_1", `${jobId(1)}/outputs/x`, `${jobId(1)}?x=1`, "../devices", jobId(1).toLowerCase()]) {
       expect(await readTranscription(session, id), id).toEqual({ ok: false, problem: "failed" });

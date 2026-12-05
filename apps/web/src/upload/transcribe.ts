@@ -340,7 +340,8 @@ export async function readTranscription(hub: HubApi, id: string): Promise<JobOut
     if (response.status === 404) return fail("gone");
     if (response.status !== 200) return fail("failed");
     const job = jobOf(await readJson(response, JOB_LIMIT));
-    return job === null ? fail("failed") : { ok: true, job };
+    // An answer about another job is no answer.
+    return job === null || job.id !== id ? fail("failed") : { ok: true, job };
   } catch (error) {
     return fail(unanswered(error));
   }
