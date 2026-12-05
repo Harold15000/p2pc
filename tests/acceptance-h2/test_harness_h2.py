@@ -1304,9 +1304,70 @@ class CargoOutput(unittest.TestCase):
         self.assertEqual([r.status for r in h2si.find_results(tests["si13_lease_timer_fires"], self.run)], ["failed"])
         self.assertEqual(h2si.find_results(tests["no_tcp_listener"], self.run), [])
 
+    @staticmethod
+    def _run_of(*results: tuple[str, str]) -> "h2si.CargoRun":
+        """A run of crates/a: its library's unit tests (a-1111) and two integration tests (conn-2222, other-4444)."""
+        return h2si.CargoRun(
+            binaries={
+                "a-1111": h2si.Binary("crates/a", "crates/a/src/lib.rs", "lib"),
+                "conn-2222": h2si.Binary("crates/a", "crates/a/tests/conn.rs", "test"),
+                "other-4444": h2si.Binary("crates/a", "crates/a/tests/other.rs", "test"),
+            },
+            results=[h2si.TestResult(binary, "", name, "ok") for binary, name in results],
+        )
+
+    def test_a_test_of_the_same_name_in_another_module_never_stands_in_for_a_missing_one(self):
+        # conn::tests::revoke_closes_streams is not in the run (left out by a #[cfg], say): its namesakes are no result
+        # of it, whether one or several.
+        cited = _rt("revoke_closes_streams", {"SI-H2-4"}, inline_modules=("tests",))
+        one = self._run_of(("a-1111", "other::revoke_closes_streams"))
+        self.assertEqual(h2si.find_results(cited, one), [])
+        two = self._run_of(("a-1111", "other::revoke_closes_streams"), ("a-1111", "third::tests::revoke_closes_streams"))
+        self.assertEqual(h2si.find_results(cited, two), [])
+        both = self._run_of(("a-1111", "other::revoke_closes_streams"), ("a-1111", "conn::tests::revoke_closes_streams"))
+        self.assertEqual([r.name for r in h2si.find_results(cited, both)], ["conn::tests::revoke_closes_streams"])
+
+    def test_an_integration_test_is_found_only_in_the_binary_of_its_own_file(self):
+        cited = _rt("reconnects", {"SI-H2-4"}, file="crates/a/tests/conn.rs", inline_modules=())
+        self.assertEqual(h2si.find_results(cited, self._run_of(("other-4444", "reconnects"))), [])
+        found = h2si.find_results(cited, self._run_of(("other-4444", "reconnects"), ("conn-2222", "reconnects")))
+        self.assertEqual([r.binary for r in found], ["conn-2222"])
+
+    def test_a_file_mounted_with_a_path_attribute_takes_the_module_path_of_its_mount(self):
+        # src/sandbox/driver.rs mounts driver_tests.rs as its `tests` module, which mounts more_tests.rs as `more`:
+        # their tests run as sandbox::driver::tests::… and sandbox::driver::tests::more::…, not as the file layout says.
+        files = {
+            "src/sandbox/mod.rs": "pub mod driver;\n",
+            "src/sandbox/driver.rs": 'pub fn run() {}\n\n#[cfg(test)]\n#[path = "driver_tests.rs"]\nmod tests;\n',
+            "src/sandbox/driver_tests.rs": (
+                '/// SI-H2-10\n#[test]\nfn golden_argv() {}\n\n#[path = "more_tests.rs"]\nmod more;\n'
+            ),
+            "src/sandbox/more_tests.rs": "/// SI-H2-10\n#[test]\nfn no_network() {}\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates" / "a").mkdir(parents=True)
+            (root / "crates" / "a" / "Cargo.toml").write_text('[package]\nname = "a"\n')
+            for rel, text in files.items():
+                (root / "crates" / "a" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / "crates" / "a" / rel).write_text(text)
+            tests = {t.name: t for t in h2si.inventory(root).rust}
+        run = self._run_of(
+            ("a-1111", "sandbox::driver::tests::golden_argv"), ("a-1111", "sandbox::driver::tests::more::no_network")
+        )
+        self.assertEqual(
+            [r.name for r in h2si.find_results(tests["golden_argv"], run)], ["sandbox::driver::tests::golden_argv"]
+        )
+        self.assertEqual(
+            [r.name for r in h2si.find_results(tests["no_network"], run)], ["sandbox::driver::tests::more::no_network"]
+        )
+
 
 def _rt(name: str, cites: set[str], **over) -> "h2si.RustTest":
-    fields = dict(file="crates/a/src/conn.rs", package="crates/a", name=name, line=1, cites=frozenset(cites))
+    """A test of RUST_FIXTURE's conn.rs, in its `mod tests` unless ``over`` says otherwise."""
+    fields = dict(
+        file="crates/a/src/conn.rs", package="crates/a", name=name, line=1, cites=frozenset(cites), inline_modules=("tests",)
+    )
     fields.update(over)
     return h2si.RustTest(**fields)
 

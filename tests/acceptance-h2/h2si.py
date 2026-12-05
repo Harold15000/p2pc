@@ -12,7 +12,9 @@
 
 **Running them**: one ``cargo test`` of the root workspace, one of the desktop app's own workspace
 (``apps/desktop/src-tauri``, outside the root one) and, when ``apps/web/node_modules`` is installed, the web app's
-vitest run and its lint. The results are matched to the cited tests by package, source file and module path.
+vitest run and its lint. The results are matched to the cited tests by package, test binary (the file's own, for a
+crate root) and exact module path (the file layout's, or the one a ``#[path]`` mount gives the file): a test of the same
+name in another module never counts for a cited one.
 
 A row passes only when it has at least one test and every one of them ran and passed. A failed test, or one that is
 missing from the run with no ``#[cfg]`` to explain it, fails the row. A test left out by a ``#[cfg]`` (Windows, a
@@ -27,7 +29,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -70,6 +72,7 @@ class RustTest:
     ignored: bool = False
     cfg: str | None = None  # the #[cfg(...)] that leaves it out of some builds (on it or its inline modules)
     inline_modules: tuple[str, ...] = ()
+    mounted_at: tuple[str, ...] | None = None  # the file's module path, when a #[path] mount gives it
 
     @property
     def label(self) -> str:
@@ -162,6 +165,51 @@ def file_module(path_in_package: str) -> tuple[str, ...]:
     return tuple(parts)
 
 
+_PATH_ATTR_RE = re.compile(r'^#\[path\s*=\s*"([^"]+)"\]\s*$')
+_MOD_DECL_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+
+
+def path_mounts(text: str) -> list[tuple[str, str]]:
+    """The modules that a Rust file mounts from another file at its top level, ``#[path = "x.rs"] mod name;``, as
+    (the path as written, the module's name). Other attributes may stand between the two."""
+    lines = text.split("\n")
+    out = []
+    for i, line in enumerate(lines):
+        m = _PATH_ATTR_RE.match(line)
+        if not m:
+            continue
+        for nxt in lines[i + 1 :]:
+            if nxt.startswith("#["):
+                continue
+            decl = _MOD_DECL_RE.match(nxt)
+            if decl:
+                out.append((m.group(1), decl.group(1)))
+            break
+    return out
+
+
+def _in_package(file: str, package: str) -> str:
+    return Path(file).relative_to(package).as_posix() if package else file
+
+
+def module_path(test: RustTest) -> tuple[str, ...]:
+    """The module path of ``test`` in its crate: its file's (from a ``#[path]`` mount, or from the file layout), then
+    the inline modules around it."""
+    base = test.mounted_at if test.mounted_at is not None else file_module(_in_package(test.file, test.package))
+    return (*base, *test.inline_modules)
+
+
+def _crate_root(path_in_package: str) -> bool:
+    """Whether a file is the root of a crate of its package, built into a test binary of its own: ``src/lib.rs``,
+    ``src/main.rs``, ``src/bin/x.rs``, ``src/bin/x/main.rs``, ``tests/x.rs`` or ``tests/x/main.rs``."""
+    parts = Path(path_in_package).parts
+    return (
+        parts in (("src", "lib.rs"), ("src", "main.rs"))
+        or (parts[:2] == ("src", "bin") and (len(parts) == 3 or (len(parts) == 4 and parts[3] == "main.rs")))
+        or (parts[:1] == ("tests",) and (len(parts) == 2 or (len(parts) == 3 and parts[2] == "main.rs")))
+    )
+
+
 # -- web sources ------------------------------------------------------------------------------------------------
 
 _WEB_TITLE_RE = re.compile(r"""\b(?:describe|it|test)(?:\.\w+)*(?:\([^()]*\))?\(\s*(["'`])((?:\\.|(?!\1).)*)\1""")
@@ -212,10 +260,26 @@ def _package_of(repo: Path, file: Path, cache: dict[Path, str]) -> str:
     return ""
 
 
+def _mounted_at(file: str, mounts: dict[str, tuple[str, str]], package_of: dict[str, str]) -> tuple[str, ...]:
+    """The module path that ``#[path]`` mounts give ``file``: the mounting file's own (itself perhaps mounted), then
+    the module's name."""
+    names: list[str] = []
+    seen = {file}
+    while file in mounts:
+        file, name = mounts[file]
+        names.append(name)
+        if file in seen:  # a cycle: no module path
+            break
+        seen.add(file)
+    return (*file_module(_in_package(file, package_of.get(file, ""))), *reversed(names))
+
+
 def inventory(repo: Path) -> Inventory:
     repo = Path(repo)
     rust: list[RustTest] = []
     packages: dict[Path, str] = {}
+    package_of: dict[str, str] = {}
+    mounts: dict[str, tuple[str, str]] = {}  # a mounted file -> (the file that mounts it, the module's name)
     for root in RUST_ROOTS:
         base = repo / root
         if not base.is_dir():
@@ -224,7 +288,15 @@ def inventory(repo: Path) -> Inventory:
             if path.suffix != ".rs":
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            rust += scan_rust(text, path.relative_to(repo).as_posix(), _package_of(repo, path, packages))
+            rel = path.relative_to(repo).as_posix()
+            package_of[rel] = _package_of(repo, path, packages)
+            rust += scan_rust(text, rel, package_of[rel])
+            # A build script (build.rs) is a crate of its own: what it mounts says nothing of the package's modules.
+            if _in_package(rel, package_of[rel]).split("/", 1)[0] in ("src", "tests"):
+                for target, name in path_mounts(text):
+                    mounted = os.path.normpath(os.path.join(os.path.dirname(rel), target)).replace(os.sep, "/")
+                    mounts.setdefault(mounted, (rel, name))
+    rust = [replace(t, mounted_at=_mounted_at(t.file, mounts, package_of)) if t.file in mounts else t for t in rust]
     web: dict[str, set[str]] = {}
     base = repo / WEB_ROOT
     if base.is_dir():
@@ -327,32 +399,23 @@ def parse_cargo(text: str, cwd: Path, repo: Path) -> CargoRun:
 
 
 def find_results(test: RustTest, run: CargoRun) -> list[TestResult]:
-    """The results of ``test`` in ``run``: same package, a target built from the same part of it (``src/`` or that
-    file of ``tests/``), and the same function, preferring the module path the file layout gives."""
-    in_package = Path(test.file).relative_to(test.package).as_posix() if test.package else test.file
-    in_tests = in_package.startswith("tests/")
+    """The results of ``test`` in ``run``: from a test binary of its package (the one built from its file, when that
+    file is a crate root; otherwise one built from the same part of the package, ``src/`` or ``tests/``), under exactly
+    its module path (``module_path``). A test of the same name in another module never stands in for it: a test that
+    is not in the run, left out by a ``#[cfg]`` say, has no result."""
+    in_package = _in_package(test.file, test.package)
 
     def binary_fits(b: Binary) -> bool:
         if b.package != test.package:
             return False
-        if in_tests:
-            return b.src_path.startswith(f"{test.package}/tests/")
-        return b.src_path.startswith(f"{test.package}/src/")
+        if _crate_root(in_package):
+            return b.src_path == test.file
+        part = "tests" if in_package.startswith("tests/") else "src"
+        return b.src_path.startswith(f"{test.package}/{part}/")
 
     fitting = {exe for exe, b in run.binaries.items() if binary_fits(b)}
-    same_name = [r for r in run.results if r.binary in fitting and r.name.rsplit("::", 1)[-1] == test.name]
-    if len(same_name) <= 1:
-        return same_name
-    module = "::".join((*file_module(in_package), *test.inline_modules))
-    full = f"{module}::{test.name}" if module else test.name
-    exact = [r for r in same_name if r.name == full]
-    if exact:
-        if in_tests:
-            own = [r for r in exact if run.binaries[r.binary].src_path == test.file]
-            return own or exact
-        return exact
-    prefixed = [r for r in same_name if module and r.name.startswith(module + "::")]
-    return prefixed or same_name
+    full = "::".join((*module_path(test), test.name))
+    return [r for r in run.results if r.binary in fitting and r.name == full]
 
 
 # -- web test output --------------------------------------------------------------------------------------------
@@ -703,9 +766,8 @@ def h1_static_candidates(row: str, inv: Inventory, patterns: tuple) -> list[Rust
     conv = _convention(row)
     out = []
     for t in inv.rust:
-        in_package = Path(t.file).relative_to(t.package).as_posix() if t.package else t.file
-        module = "::".join((*file_module(in_package), *t.inline_modules))
-        full = f"{module}::{t.name}" if module else t.name
+        in_package = _in_package(t.file, t.package)
+        full = "::".join((*module_path(t), t.name))
         target = in_package if in_package.startswith("tests/") else "unittests src/lib.rs"
         if row in t.cites or conv.search(full) or any(p.matches(_h1_listed(full, target)) for p in patterns):
             out.append(t)
