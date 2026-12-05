@@ -1,0 +1,308 @@
+name: release
+
+# The release build of the desktop app (H2 spec §14, T2-52), on a pushed version tag only.
+#
+# It builds every part of a release, plans what the app compiles in, builds the app with it, and stages the release
+# as a workflow artifact (`release-unsigned`). It signs nothing and publishes nothing: the release key stays offline
+# with the release manager (§5.1), who downloads the staged release, signs it, deploys its web build, then publishes
+# it (scripts/release/README.md). `scripts/release/dry-run.sh` runs every step locally with a throwaway key.
+#
+# The `release` environment guards it: its protection rules (required reviewers, tags `v*` only) hold the first job,
+# and every other job waits for that one. It holds two variables, no secret:
+#   P2PC_RELEASE_PUBLIC_KEY  the release key's public half, the base64 line of its minisign `.pub` file
+#   P2PC_WEB_ORIGIN          the web app's origin, `https://<host>`
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # §14.4: Authenticode signing of the installer, the app and the uninstaller. "disabled" until the owner picks the
+  # certificate or signing service (O-1): the beta is unsigned, and a stable tag stops at the gate. What turning it on
+  # needs: scripts/release/README.md, "Authenticode".
+  AUTHENTICODE: disabled
+
+# The Rust toolchain is pinned in rust-toolchain.toml: rustup installs it on first use.
+jobs:
+  gate:
+    name: Approve the release build
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 10
+    outputs:
+      release-public-key: ${{ steps.values.outputs.release-public-key }}
+      web-origin: ${{ steps.values.outputs.web-origin }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # `plan` checks these again, with the rest; here they fail before an hour of builds.
+      - name: The tag is v and the version of the workspace and of the desktop app
+        run: |
+          workspace=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          app=$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' apps/desktop/src-tauri/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$workspace" ] || [ "$GITHUB_REF_NAME" != "v$app" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v<version> of Cargo.toml ($workspace) and of the desktop app ($app)"
+            exit 1
+          fi
+      - name: A stable release needs Authenticode (§14.4)
+        run: |
+          case "$GITHUB_REF_NAME" in
+            v*-*) ;;
+            *)
+              if [ "$AUTHENTICODE" != enabled ]; then
+                echo "::error::$GITHUB_REF_NAME is a stable release: its installer must be Authenticode-signed (§14.4), and AUTHENTICODE is $AUTHENTICODE"
+                exit 1
+              fi
+              ;;
+          esac
+      - name: The release environment's values
+        id: values
+        env:
+          RELEASE_PUBLIC_KEY: ${{ vars.P2PC_RELEASE_PUBLIC_KEY }}
+          WEB_ORIGIN: ${{ vars.P2PC_WEB_ORIGIN }}
+        run: |
+          if ! [[ $RELEASE_PUBLIC_KEY =~ ^[A-Za-z0-9+/]{56}$ ]]; then
+            echo "::error::P2PC_RELEASE_PUBLIC_KEY must be the base64 line of the release key's minisign .pub file"
+            exit 1
+          fi
+          if ! [[ $WEB_ORIGIN =~ ^https://[a-z0-9.-]+$ ]]; then
+            echo "::error::P2PC_WEB_ORIGIN must be the web app's origin, https://<host>"
+            exit 1
+          fi
+          {
+            echo "release-public-key=$RELEASE_PUBLIC_KEY"
+            echo "web-origin=$WEB_ORIGIN"
+          } >>"$GITHUB_OUTPUT"
+
+  # The hub, the agent, the CLI and the shim, static, built twice and compared, with their SBOMs; the hub with the
+  # release key, so it verifies template bundles (§7.6).
+  linux:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      P2PC_TEMPLATES_RELEASE: "1"
+      P2PC_RELEASE_PUBLIC_KEY: ${{ needs.gate.outputs.release-public-key }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - run: scripts/release.sh --out dist/linux --check-reproducible
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: dist/linux
+          if-no-files-found: error
+          retention-days: 30
+
+  # The web app, built twice and compared (§9.6 item 1), with CI's Node.js and a named clang for wasm32.
+  web:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC_wasm32_unknown_unknown: clang-18
+      AR_wasm32_unknown_unknown: llvm-ar-18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/web/.node-version
+          package-manager-cache: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install --locked wasm-bindgen-cli --version "$(scripts/build-web.sh --wasm-bindgen-version)"
+      - run: scripts/build-web.sh --check-reproducible
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web
+          path: apps/web/dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+  # The template bundle, with the release rules (no placeholder digest).
+  templates:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: mkdir -p out/templates
+      - run: cargo run --locked --release -p templates-bundle -- compile --release --out out/templates/templates.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: templates
+          path: out/templates
+          if-no-files-found: error
+          retention-days: 30
+
+  # The node image (§14.2), with the agent and the hub of this release.
+  image:
+    needs: [gate, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+          path: dist/linux
+      # It takes SOURCE_DATE_EPOCH from the release commit, as the plan does.
+      - run: |
+          sudo deploy/wsl/build-rootfs.sh --agent-from dist/linux --out out/image
+          sudo chown -R "$(id -u):$(id -g)" out/image
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: out/image
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  # What the app compiles in: keys, endpoints, the web version, the image pin (scripts/release/README.md).
+  plan:
+    needs: [gate, web, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web
+          path: in/web
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: in/image
+      - run: cargo build --locked --release -p release-pipeline
+      # `plan` refuses a stable tag without `--authenticode` (§14.4).
+      - env:
+          RELEASE_PUBLIC_KEY: ${{ needs.gate.outputs.release-public-key }}
+          WEB_ORIGIN: ${{ needs.gate.outputs.web-origin }}
+        run: |
+          images=(in/image/p2pc-node-*.tar.gz)
+          if [ "${#images[@]}" -ne 1 ] || [ ! -f "${images[0]}" ]; then
+            echo "::error::expected one node image in the image artifact"
+            exit 1
+          fi
+          authenticode=()
+          if [ "$AUTHENTICODE" = enabled ]; then authenticode=(--authenticode); fi
+          mkdir -p out/plan
+          printf '%s\n' "$RELEASE_PUBLIC_KEY" >"$RUNNER_TEMP/release.pub"
+          target/release/release-pipeline plan --tag "$GITHUB_REF_NAME" \
+            --download-base "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download" \
+            --public-key "$RUNNER_TEMP/release.pub" --web-origin "$WEB_ORIGIN" --web-manifest in/web/web-manifest.json \
+            --image "${images[0]}" --source-date-epoch "$(git log -1 --format=%ct)" "${authenticode[@]}" \
+            --out out/plan/plan.json
+          target/release/release-pipeline app-env --plan out/plan/plan.json >out/plan/app.env
+          cat out/plan/app.env
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: out/plan
+          if-no-files-found: error
+          retention-days: 30
+
+  # The Windows installer, built with the plan's values compiled in.
+  app:
+    needs: [gate, plan]
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: in/plan
+      - name: The release values the app compiles in
+        run: cat in/plan/app.env >>"$GITHUB_ENV"
+      # An exact tauri-cli, at the version of the tauri crate in apps/desktop/src-tauri/Cargo.lock.
+      - run: cargo install --locked tauri-cli --version 2.12.5
+      # §14.4: a public release needs the installer, the app and the uninstaller Authenticode-signed. Who signs, with
+      # what certificate or signing service, is an owner decision (O-1) not taken yet, so AUTHENTICODE is "disabled",
+      # this step is skipped and the gate refuses a stable tag. What it needs, and how to turn it on:
+      # scripts/release/README.md, "Authenticode". Until then it fails rather than build an unsigned stable installer.
+      - name: "Authenticode: set up the code-signing service (DISABLED until O-1, §14.4)"
+        if: env.AUTHENTICODE == 'enabled'
+        shell: pwsh
+        run: |
+          throw "Authenticode signing is not set up yet: scripts/release/README.md, Authenticode"
+      - name: Build the installer
+        working-directory: apps/desktop/src-tauri
+        run: |
+          mkdir -p ../../../out/app
+          # What this build compiles in, for `stage` to compare with the plan.
+          env | grep '^P2PC_' | LC_ALL=C sort >../../../out/app/app-built.env
+          cargo tauri build --features app -- --locked
+          cp target/release/bundle/nsis/P2PC_*_x64-setup.exe ../../../out/app/
+      - name: "Authenticode: check the installer's signature (DISABLED until O-1, §14.4)"
+        if: env.AUTHENTICODE == 'enabled'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature (Get-Item out/app/P2PC_*_x64-setup.exe)
+          if ($sig.Status -ne 'Valid') { throw "the installer's Authenticode signature is $($sig.Status)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: out/app
+          if-no-files-found: error
+          retention-days: 30
+
+  # Every part, checked against the plan, into one release directory: what the release manager signs offline.
+  stage:
+    needs: [linux, web, templates, image, plan, app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: in
+      - run: cargo build --locked --release -p release-pipeline
+      - run: |
+          installers=(in/app/P2PC_*_x64-setup.exe)
+          images=(in/image/p2pc-node-*.tar.gz)
+          if [ "${#installers[@]}" -ne 1 ] || [ "${#images[@]}" -ne 1 ] || [ ! -f "${installers[0]}" ] ||
+            [ ! -f "${images[0]}" ]; then
+            echo "::error::expected one installer and one node image"
+            exit 1
+          fi
+          target/release/release-pipeline stage --plan in/plan/plan.json --app-env in/app/app-built.env \
+            --installer "${installers[0]}" --image "${images[0]}" --linux-dist in/linux --web-dist in/web \
+            --templates in/templates/templates.json --out out/release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-unsigned
+          path: out/release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
