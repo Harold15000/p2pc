@@ -60,10 +60,12 @@ What to expect in this version (T2-42, T2-43):
   update-check choice (nothing preselected), the checks (with the elevated WSL install and its one reboot), the image
   download, the import and the share, then "Create my cloud" and "Add my phone". Its progress is in
   `%LOCALAPPDATA%\P2PC\setup.json`: a closed window, a crash or the reboot resumes at the first unfinished step.
-- Not wired yet: the node image pin (set at build time with `P2PC_NODE_IMAGE_URL` and `P2PC_NODE_IMAGE_SHA256`, which
-  the release pipeline, T2-52, provides; without them the download says it is not available), and the hub API over the
-  app's device connection (`p2pc-device`, T2-30): "Create my cloud" stops at naming the hub with "not available in this
-  version", and "Add my phone" can only be skipped. "Join my cloud" is T2-44.
+- The node image pin is compiled in from the release's plan (`P2PC_NODE_IMAGE_URL`, `P2PC_NODE_IMAGE_SHA256`, with the
+  image's version and `min_server_version`; `scripts/release/README.md`, T2-52). A build without them, as with the
+  commands above, says that the image download is not available.
+- Not wired yet: the hub API over the app's device connection (`p2pc-device`, T2-30): "Create my cloud" stops at
+  naming the hub with "not available in this version", and "Add my phone" can only be skipped. "Join my cloud" is
+  T2-44.
 - Started by hand, it opens the window "P2PC" (the placeholder). Started with `--autostart` (the `Run` entry), it
   stays in the tray. Any other argument: it exits with code 2.
 - Closing the window hides it; the tray icon stays. A left click on the tray icon (Windows) or "Open P2PC" in its

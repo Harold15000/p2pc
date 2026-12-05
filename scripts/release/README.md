@@ -20,12 +20,13 @@ secret and publishes nothing. The release manager signs, deploys the web build, 
 
 | Step | Where | What it does |
 | --- | --- | --- |
-| tag | the release manager, with the founder's OK | push `v<version>` (a pre-release, `v0.2.0-beta.1`, goes to the beta channel; a release, `v1.0.0`, to stable) |
-| `plan` | CI, `.github/workflows/release.yml` | decides what the app compiles in: both encodings of the release key, the channel's endpoints, the web origin and the web build's version, the node image's URL, SHA-256, version and `min_server_version` |
+| tag | the release manager, with the founder's OK | push `v<version>` (a pre-release, `v0.2.0-beta.1`, goes to the beta channel; a release, `v1.0.0`, to stable) on a commit that carries the version and a raised `deploy/wsl/image-version` |
+| `preflight` | CI, the workflow's gate, before any build | reads the channels' `release.json`: the release must be above its channel's release, and the node image version it builds above the image of every channel's release |
+| `plan` | CI, `.github/workflows/release.yml` | decides what the app compiles in: both encodings of the release key, the channel's endpoints, the web origin and the web build's version, the node image's URL, SHA-256, version and `min_server_version`; records the commit and the CI run |
 | `app-env` | CI | prints the plan's values as the environment of the app's build |
-| build | CI | the Linux release, the web build (twice, compared), the template bundle (`--release`), the node image, the installer (Windows, with the plan's values) |
+| build | CI | the Linux release, the web build (twice, compared), the template bundle (`--release`), the node image (at `deploy/wsl/image-version`), the installer (Windows, with the plan's values) |
 | `stage` | CI | checks every build against the plan and collects them into a release directory, every file hashed: the artifact `release-unsigned` |
-| `sign` | the release manager's machine | signs the installer (Tauri's format), the web build and the template bundle, writes the channel's files, and verifies the result with the key the app compiles in |
+| `sign` | the release manager's machine | checks that the release's tag is the plan's commit in the release manager's checkout, signs the installer (Tauri's format), the web build and the template bundle, writes the channel's files, and verifies the result with the key the app compiles in |
 | `deploy-web` | the release manager's machine | writes the signed web build to deploy at the origin (`deploy/web/README.md`) |
 | `check-web` | the release manager's machine | reads the origin as the desktop app does: it must serve this web build, or a newer signed one |
 | `publish` | the release manager's machine | refuses until the origin serves the web build; then the release page `v<version>` (a draft until every file is there), then the channel |
@@ -36,11 +37,24 @@ its `templates-latest.json` the template endpoint, and its `release.json` record
 that `publish` never moves a channel back (an older version, or an older node image, web build or template bundle).
 Publishing changes the pointer's files last: until then no app sees the update.
 
+### The node image's version
+
+Every release builds its node image with its own agent and hub, so every release raises the image's version in
+`deploy/wsl/image-version` (one line, `MAJOR.MINOR.PATCH`), in the commit it tags. The app keeps a distro whose version
+is the one it pins and upgrades it only to a higher one (§14.2, `update/distro.rs`): an image that kept its version
+would never reach a PC. The workflow builds the image with `build-rootfs.sh --version` of that file, `plan` refuses an
+image of another version, and the gate refuses a version that is not above the image of every channel's release (one
+image version names one build, whichever channel a PC follows).
+
+If the gate refuses a tag, nothing was built from it: delete the tag (`git push --delete origin v<version>`, then
+`git tag -d v<version>`), raise what it names, commit, and tag again.
+
 ### A release, step by step
 
 From a checkout of the tag, on the release manager's machine (with the `gh` CLI logged in to the repository):
 
 ```sh
+git fetch --tags --force
 cargo build --locked --release -p release-pipeline
 gh run download <run id> --repo <owner>/<name> --name release-unsigned --dir <release dir>
 read -rs pw
@@ -56,7 +70,11 @@ target/release/release-pipeline check-published --release <release dir> --public
 
 - The tool is built before the password is read, so no build script runs with the password in its environment; the
   password is set for the one `sign` command, never on a command line.
-- `sign` first checks the staged release: every file against the SHA-256 that `stage` recorded, and nothing else in
+- `sign` first checks where the release comes from: `plan.json` records the commit CI built (`commit`) and its run
+  (`ci_run_id`), and `sign` refuses the release unless the tag is that commit in this checkout (`--repo-root`, `.` by
+  default). A download of another run's artifact, or of a run from before the tag moved, stops here; `--force` above
+  moves a tag that moved on GitHub here too.
+- `sign` then checks the staged release: every file against the SHA-256 that `stage` recorded, and nothing else in
   the directory. It signs only with the key whose public half the plan names, the one the app compiles in.
 - Before signing, the web build and the Linux release can be compared with a build of your own of the tag: both are
   reproducible (`scripts/build-web.sh --check-reproducible` prints the manifest's SHA-256, `scripts/release.sh` its
@@ -83,18 +101,27 @@ It runs every step above with a throwaway key (encrypted, its password generated
 directory given, which must not exist (and, inside the repository, must be ignored by git, as `target/` is):
 
 - `key/`: the throwaway key; `plan.json`, `app.env`; `release/`: the release directory, staged then signed;
-- `world/`: what would be published: `world/web/` the origin, `world/releases/<tag>/` the release page and
+- `repo/`: the dry run's repository, a git repository of the version files and `deploy/wsl/image-version`, whose
+  tags are the releases' (the gate reads it, and `sign` checks the tags there);
+- `second/`: the next release's `plan.json`, `app.env` and `release/`;
+- `world/`: what would be published: `world/web/` the origin, `world/releases/<tag>/` the release pages and
   `world/releases/channel-beta/` the channel. Its URLs are those of the plan (`https://releases.example.invalid/...`,
   `https://web.example.invalid`), read from these directories by the same code that reads HTTPS.
 
 The builds a development machine cannot make are stand-ins (`release-pipeline stand-ins`): an installer, a node
-image, a Linux release and a web build of a few bytes each, with the names and the shape of the real ones. The
-template bundle is the repository's own, compiled with the release rules. The dry run checks that publishing before
-the web build is deployed is refused, and that publishing again changes nothing. `scripts/release/tests/dry_run.rs`
-runs it in `cargo test` and checks the published world again with the code the app and the hub verify with.
+image, a Linux release and a web build of a few bytes each, with the names and the shape of the real ones (the image's
+bytes are its release's, as the real image carries its release's agent and hub). The template bundle is the
+repository's own, compiled with the release rules. The dry run checks that publishing before the web build is deployed
+is refused, and that publishing again changes nothing. Then it makes the next release into the same channel
+(`-dryrun.2`): its gate must refuse it while `deploy/wsl/image-version` is unchanged; with that version raised, it is
+built (stand-ins, with the first release's web build and template bundle), signed and published, and the channel
+serves it. `scripts/release/tests/dry_run.rs` runs it in `cargo test` and checks the published world again with the
+code the app and the hub verify with.
 
-`--version`, `--installer`, `--image`, `--linux-dist`, `--web-dist` and `--templates` replace the defaults, and a
-stable `--version` needs `--authenticode` with an Authenticode-signed `--installer`, as a real release does (`--help`).
+`--version`, `--installer`, `--image`, `--linux-dist`, `--web-dist` and `--templates` replace the defaults of the
+first release, and a stable `--version` needs `--authenticode` with an Authenticode-signed `--installer`, as a real
+release does (`--help`). The next release is the first one's next pre-release: a version without a numbered
+pre-release (`v1.0.0`, `v1.0.0-beta`) makes one release only.
 A dry-run release cannot be published: its download base is not a GitHub repository's, and its key is not the
 release key.
 
