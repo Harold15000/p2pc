@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The device's transcribe jobs, kept up to date from the hub (H2 §9.4): "The job survives the tab: on return the page
-// shows its state from `GET /v1/jobs`". The watch asks for the list, and asks again every few seconds while a job in
-// it is not over. A job that was launched in this visit is listed at once and followed by its ID too, for the case
-// that the list's first page does not hold it.
+// shows its state from `GET /v1/jobs`". The watch asks for the list once, and then follows each job that is not over
+// by its ID, every few seconds: one small answer for each, where the list would send every job again, on a phone's
+// data. It asks for the list again after a problem, and when it is told to. A job that was launched in this visit is
+// listed at once, and stays listed when the list's first page does not hold it.
 
 import {
   type HubApi,
@@ -28,7 +29,7 @@ export interface WatchState {
   jobs: Transcription[];
   /** The hub has answered at least once. */
   loaded: boolean;
-  /** Why the last asking brought no list; `null` when it brought one. */
+  /** Why the last asking brought no answer; `null` when it brought one. */
   problem: ListProblem | null;
 }
 
@@ -43,6 +44,8 @@ export class JobWatch {
   #state: WatchState = { jobs: [], loaded: false, problem: null };
   /** The asking that runs, if one does. */
   #asking: AbortController | null = null;
+  /** The next asking is for the whole list: the first one, the one after a problem, and one that was asked for. */
+  #listNext = true;
   /** The jobs launched in this visit, by ID, as they were last seen. */
   readonly #followed = new Map<string, Transcription>();
 
@@ -76,9 +79,10 @@ export class JobWatch {
     this.#asking = null;
   }
 
-  /** Asks now, whatever the last answer was. */
+  /** Asks for the whole list now, whatever the last answer was. */
   refresh(): void {
     this.stop();
+    this.#listNext = true;
     this.start();
   }
 
@@ -93,22 +97,25 @@ export class JobWatch {
 
   async #run(signal: AbortSignal): Promise<void> {
     for (;;) {
-      const again = await this.#ask(signal);
+      const again = this.#listNext ? await this.#list(signal) : await this.#look(signal);
       if (signal.aborted || !again) return;
       await this.#env.wait(POLL_MS, signal);
       if (signal.aborted) return;
     }
   }
 
-  /** Asks once. Resolves with whether to ask again. */
-  async #ask(signal: AbortSignal): Promise<boolean> {
+  /** Whether to ask again after `problem`: only a hub that could not be reached may answer differently then. */
+  #failed(problem: ListProblem): boolean {
+    this.#listNext = true;
+    this.#set({ ...this.#state, problem });
+    return problem === "hub_unreachable";
+  }
+
+  /** Asks for the list. Resolves with whether to ask again. */
+  async #list(signal: AbortSignal): Promise<boolean> {
     const listed = await listTranscriptions(this.#env.hub);
     if (signal.aborted) return false;
-    if (!listed.ok) {
-      this.#set({ ...this.#state, problem: listed.problem });
-      // Only a hub that could not be reached may answer differently when it is asked again.
-      return listed.problem === "hub_unreachable";
-    }
+    if (!listed.ok) return this.#failed(listed.problem);
     const jobs = [...listed.jobs];
     for (const [id, last] of [...this.#followed]) {
       const found = jobs.find((job) => job.id === id);
@@ -128,8 +135,34 @@ export class JobWatch {
         jobs.push(last);
       }
     }
+    // A job that was launched while the hub was asked is in neither answer.
+    for (const [id, last] of this.#followed) {
+      if (!jobs.some((job) => job.id === id)) jobs.push(last);
+    }
     jobs.sort(newestFirst);
+    this.#listNext = false;
     this.#set({ jobs, loaded: true, problem: null });
     return jobs.some((job) => !isOver(job.status));
+  }
+
+  /** Asks about each job that is not over, by its ID. Resolves with whether to ask again. */
+  async #look(signal: AbortSignal): Promise<boolean> {
+    const open = this.#state.jobs.filter((job) => !isOver(job.status)).map((job) => job.id);
+    for (const id of open) {
+      const read = await readTranscription(this.#env.hub, id);
+      if (signal.aborted) return false;
+      if (read.ok) {
+        if (this.#followed.has(id)) this.#followed.set(id, read.job);
+        // Into the list as it is now: a job may have been launched meanwhile.
+        this.#set({ ...this.#state, jobs: this.#state.jobs.map((job) => (job.id === id ? read.job : job)) });
+      } else if (read.problem === "gone") {
+        this.#followed.delete(id);
+        this.#set({ ...this.#state, jobs: this.#state.jobs.filter((job) => job.id !== id) });
+      } else {
+        // What is listed stays as it was last seen.
+        return this.#failed(read.problem);
+      }
+    }
+    return this.#state.jobs.some((job) => !isOver(job.status));
   }
 }

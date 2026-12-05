@@ -67,7 +67,92 @@ describe("JobWatch (H2 §9.4: the job survives the tab)", () => {
     await turnsUntil(() => statuses()[0] === "succeeded", "the end of the job");
     await ticks.settled();
     expect(ticks.waiting).toBe(0);
-    expect(asked()).toBe(3);
+  });
+
+  it("follows the jobs that are not over by their IDs, and asks for the list once (a phone's data)", async () => {
+    hub.succeed(hub.addJob(phone), "Hello.");
+    const first = hub.addJob(phone);
+    const second = hub.addJob(phone);
+    hub.move(second, "running");
+    watch.start();
+    await ticks.next();
+    expect(statuses()).toEqual(["running", "queued", "succeeded"]);
+    const before = hub.requests.length;
+
+    hub.move(first, "running");
+    ticks.tick();
+    await ticks.next();
+    expect(statuses()).toEqual(["running", "running", "succeeded"]);
+    // One small request for each job that is not over, and none for the list or for the job that is.
+    const paths = hub.requests.slice(before).map((request) => request.path);
+    expect(paths.sort()).toEqual([`/v1/jobs/${first.id}`, `/v1/jobs/${second.id}`].sort());
+    expect(asked()).toBe(1);
+  });
+
+  it("drops a listed job that the hub no longer shows", async () => {
+    hub.addJob(phone);
+    watch.start();
+    await ticks.next();
+    hub.refusals.set("job", { status: 404, code: "not_found" });
+    ticks.tick();
+    await turnsUntil(() => watch.state.jobs.length === 0, "the job to go");
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+    expect(watch.state).toMatchObject({ loaded: true, problem: null });
+  });
+
+  it("says when the hub does not answer about a job, and asks for the list when it is told to", async () => {
+    const job = hub.addJob(phone);
+    watch.start();
+    await ticks.next();
+    hub.refusals.set("job", { status: 500, code: "internal" });
+    ticks.tick();
+    await turnsUntil(() => watch.state.problem !== null, "the failure");
+    expect(watch.state).toMatchObject({ loaded: true, problem: "failed" });
+    expect(statuses()).toEqual(["queued"]);
+    await ticks.settled();
+    expect(ticks.waiting).toBe(0);
+
+    hub.refusals.clear();
+    hub.move(job, "running");
+    watch.refresh();
+    await ticks.next();
+    expect(watch.state.problem).toBeNull();
+    expect(statuses()).toEqual(["running"]);
+    expect(asked()).toBe(2);
+  });
+
+  it("keeps a job that is launched while the hub is being asked", async () => {
+    const first = hub.addJob(phone);
+    const second = hub.addJob(phone);
+    const third = hub.addJob(phone);
+    const launched = [await view(second.id), await view(third.id)];
+    const ids = (): string[] => watch.state.jobs.map((job) => job.id).sort();
+    /** Launches the next job while the hub answers about the first. */
+    const launchDuringNextLook = (): void => {
+      hub.afterServe = (request) => {
+        if (request.path !== `/v1/jobs/${first.id}`) return;
+        hub.afterServe = null;
+        const next = launched.shift();
+        if (next !== undefined) watch.follow(next);
+      };
+    };
+    // The list's first page holds none of them.
+    hub.instead.set("jobs", () => bytesResponse(200, new TextEncoder().encode(JSON.stringify({ items: [] }))));
+    const followed = await view(first.id);
+
+    // While the list is asked for.
+    launchDuringNextLook();
+    watch.follow(followed);
+    await ticks.next();
+    expect(ids()).toEqual([first.id, second.id].sort());
+
+    // While the jobs are followed by their IDs.
+    launchDuringNextLook();
+    ticks.tick();
+    await ticks.next();
+    expect(ids()).toEqual([first.id, second.id, third.id].sort());
+    expect(asked()).toBe(1);
   });
 
   it("lists a job that was just launched at once, and follows it even when the hub's list does not hold it", async () => {
@@ -139,6 +224,8 @@ describe("JobWatch (H2 §9.4: the job survives the tab)", () => {
     ticks.tick();
     await turnsUntil(() => watch.state.problem === null, "the hub to answer");
     expect(statuses()).toEqual(["succeeded"]);
+    // After a problem, the whole list is asked for again.
+    expect(asked()).toBe(2);
   });
 
   it("asks again by itself before the first answer too", async () => {
