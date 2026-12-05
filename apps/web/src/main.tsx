@@ -21,6 +21,7 @@ import { HashRouter } from "./shell/router";
 import { missingFeatures } from "./shell/support";
 import { DeviceStore } from "./storage/keystore";
 import { Vault } from "./storage/vault";
+import { registerServiceWorker } from "./sw/register";
 import { loadWasmTransport } from "./transport/load";
 import { unsupportedMessage } from "./ui/messages";
 import "./styles.css";
@@ -57,6 +58,7 @@ function start(root: HTMLElement): void {
     onInstallOffer,
   };
   render(<App services={services} />, root);
+  registerServiceWorker(window, { target: BUILD.target, production: import.meta.env.PROD });
 }
 
 const root = document.getElementById("app");
