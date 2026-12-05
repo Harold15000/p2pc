@@ -83,6 +83,11 @@ pub struct DevicesConfig {
     /// project has an official origin or the owner self-hosts one (§9.6 item 3); pairing tickets need it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_app_origin: Option<String>,
+    /// The oldest web app version this hub serves, which `GET /v1/server` reports as `min_web_version` (H2 §14.3): a
+    /// web app below it reloads to update. A semver version such as `0.3.0`. Unset (the default), the field is left
+    /// out of the answer and every web build is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_web_version: Option<String>,
     /// Most concurrent streams per device across its connections (§6.3, default 16).
     #[serde(default = "default_streams_per_device")]
     pub device_streams_per_device: u32,
@@ -112,6 +117,7 @@ impl Default for DevicesConfig {
     fn default() -> Self {
         Self {
             web_app_origin: None,
+            min_web_version: None,
             device_streams_per_device: default_streams_per_device(),
             device_stream_budget: default_stream_budget(),
             device_stream_admin_reserve: default_stream_admin_reserve(),
@@ -143,6 +149,13 @@ impl DevicesConfig {
             out.push(format!(
                 "devices.web_app_origin = {origin:?} must be an https:// origin (http:// only on a loopback host), \
                  without credentials, path, query or fragment"
+            ));
+        }
+        if let Some(version) = &self.min_web_version
+            && semver::Version::parse(version).is_err()
+        {
+            out.push(format!(
+                "devices.min_web_version = {version:?} is not a semver version such as 0.3.0"
             ));
         }
         if self.device_stream_budget > MAX_DEVICE_STREAM_BUDGET {
@@ -827,6 +840,8 @@ mod tests {
         let c = parse("data_dir = \"/x\"\n").unwrap();
         assert_eq!(c.devices.web_app_origin, None);
         assert_eq!(c.devices.web_app_origin(), None);
+        // §14.3: no lowest web app version until the owner sets one.
+        assert_eq!(c.devices.min_web_version, None);
         assert_eq!(c.devices.stream_budget(), DeviceStreamBudget::default());
         assert_eq!(
             (
@@ -856,7 +871,15 @@ mod tests {
             let c = parse(&format!("data_dir = \"/x\"\n[devices]\nweb_app_origin = \"{good}\"\n")).unwrap();
             assert!(c.devices.web_app_origin().is_some(), "{good}");
         }
+        for good in ["0.2.0", "1.10.3", "0.3.0-beta.2"] {
+            let c = parse(&format!("data_dir = \"/x\"\n[devices]\nmin_web_version = \"{good}\"\n")).unwrap();
+            assert_eq!(c.devices.min_web_version.as_deref(), Some(good));
+        }
         for (text, needle) in [
+            ("[devices]\nmin_web_version = \"one\"\n", "devices.min_web_version"),
+            ("[devices]\nmin_web_version = \"\"\n", "devices.min_web_version"),
+            ("[devices]\nmin_web_version = \"v0.2.0\"\n", "devices.min_web_version"),
+            ("[devices]\nmin_web_version = \"0.2\"\n", "devices.min_web_version"),
             (
                 "[devices]\nweb_app_origin = \"http://app.example.invalid\"\n",
                 "devices.web_app_origin",
@@ -901,6 +924,7 @@ mod tests {
         // A full H2 config round-trips.
         let mut c = Config::new(PathBuf::from("/srv/p2pc"));
         c.devices.web_app_origin = Some("https://app.example.invalid".into());
+        c.devices.min_web_version = Some("0.3.0".into());
         c.devices.device_stream_budget = 200;
         c.services.port_idle_s = 120;
         c.blobs.blobs_quota_mb = 4096;

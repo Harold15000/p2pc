@@ -50,8 +50,8 @@ fn no_store(mut resp: Response) -> Response {
 }
 
 /// The body of `GET /v1/server` (H2 §7.3): the endpoint's NodeId, relays, address and version, the H2 API generation,
-/// the hub's name once an `admin` set one, and the largest blob upload. `Paired` (§5.3) reads its name, version and
-/// API generation from here too.
+/// the oldest web app it serves once the owner set `[devices] min_web_version` (§14.3), the hub's name once an `admin`
+/// set one, and the largest blob upload. `Paired` (§5.3) reads its name, version and API generation from here too.
 pub async fn server_info(state: &AppState) -> Result<ServerInfo, StoreError> {
     let hub_name = {
         let mut conn = state.db.acquire().await?;
@@ -59,6 +59,7 @@ pub async fn server_info(state: &AppState) -> Result<ServerInfo, StoreError> {
     };
     let mut info = state.server.info();
     info.api_version = API_VERSION_H2;
+    info.min_web_version.clone_from(&state.config.devices.min_web_version);
     info.hub_name = hub_name;
     info.max_blob_mb = Some(state.config.blobs.max_blob_mb);
     Ok(info)
