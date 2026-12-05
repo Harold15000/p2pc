@@ -13,7 +13,8 @@
 //! - `GET /v1/devices`, polled to show "Paired: <platform>" (§5.3 step 5).
 //!
 //! The real [`HubApi`] is [`crate::device::HubClient`], over the app's device connection (`p2pc-device`). The flow and
-//! its tests use the trait only.
+//! its tests use the trait only. A PC or a build without that connection answers [`HubError::NotAvailable`] for every
+//! call (`crate::device::NoTransport`).
 //!
 //! [`OwnerDevice`] gives the app's device NodeId, the public half of the DPAPI-protected device key (§8.9).
 
@@ -132,28 +133,6 @@ pub trait HubApi: Send + Sync {
     fn devices(&self) -> Result<Vec<PairedDevice>, HubError>;
 }
 
-/// The hub API of a build without the device connection: every call is [`HubError::NotAvailable`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnwiredHub;
-
-impl HubApi for UnwiredHub {
-    fn set_hub_name(&self, _: &str) -> Result<(), HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn mint_join_token(&self, _: &JoinTokenRequest) -> Result<JoinToken, HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn create_pairing_ticket(&self, _: &PairingTicketRequest) -> Result<PairingTicket, HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn revoke_pairing_ticket(&self, _: &str) -> Result<(), HubError> {
-        Err(HubError::NotAvailable)
-    }
-    fn devices(&self) -> Result<Vec<PairedDevice>, HubError> {
-        Err(HubError::NotAvailable)
-    }
-}
-
 /// The app's device identity.
 pub trait OwnerDevice: Send + Sync {
     /// The device NodeId: 64 lowercase hex characters of the device key's Ed25519 public key.
@@ -242,21 +221,6 @@ mod tests {
         let shown = format!("{t:?}");
         assert!(!shown.contains("p2pc_pair_"), "{shown}");
         assert!(shown.contains("pt_1"));
-    }
-
-    #[test]
-    fn the_unwired_hub_refuses_everything() {
-        let h = UnwiredHub;
-        assert_eq!(h.set_hub_name(HUB_NAME), Err(HubError::NotAvailable));
-        assert!(matches!(
-            h.mint_join_token(&JoinTokenRequest::OWN_NODE),
-            Err(HubError::NotAvailable)
-        ));
-        assert!(matches!(
-            h.create_pairing_ticket(&PairingTicketRequest::PHONE),
-            Err(HubError::NotAvailable)
-        ));
-        assert_eq!(h.devices(), Err(HubError::NotAvailable));
     }
 
     /// A store in memory.

@@ -20,6 +20,8 @@
 //! - [`commands`] and [`capabilities`]: the window's commands and the checks that pin the capability, the CSP and the
 //!   plugin list;
 //! - [`uninstall`]: the uninstaller's cleanup (T2-45, §8.7);
+//! - [`wiring`]: the one client of the hub that first run, the controls, the template delivery and the uninstaller
+//!   share;
 //! - [`update`]: the app's updates, the template bundle's delivery, the web app's verification and the distro's upgrade
 //!   (T2-45, §14, §9.6).
 //!
@@ -42,6 +44,7 @@ pub mod state;
 pub mod tray;
 pub mod uninstall;
 pub mod update;
+pub mod wiring;
 
 #[cfg(feature = "app")]
 pub mod app;

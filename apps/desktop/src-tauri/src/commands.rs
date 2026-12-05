@@ -39,6 +39,13 @@ pub const COMMANDS: &[&str] = &[
     "setup_phone_status",
     // Step 5: "Continue" or "Skip for now"; first run ends.
     "setup_finish_phone",
+    // After first run (T2-47): a share change (§8.4).
+    "share_change",
+    // Settings on the hub PC: the web app's address and the hub's relays (§9.6 item 3).
+    "web_access",
+    "set_web_access",
+    // "Join again" on the hub PC (§8.8 `node_removed`).
+    "join_again",
     // Updates (§14.1, T2-45): what the window shows.
     "update_status",
     // "Check for updates".

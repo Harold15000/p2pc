@@ -21,7 +21,7 @@ use tauri::{AppHandle, Context, Manager, WebviewUrl, WebviewWindowBuilder, Windo
 
 use super::host::WslCleanupHost;
 use super::log::UninstallLog;
-use super::{CleanupOutcome, Confirmation, UninstallView, UnwiredHubNodes, effective_role, exit, run_cleanup};
+use super::{CleanupOutcome, Confirmation, UninstallView, effective_role, exit, run_cleanup};
 use crate::autostart;
 use crate::capabilities::MAIN_WINDOW;
 use crate::core::CommandError;
@@ -201,9 +201,16 @@ async fn uninstall_run(app: AppHandle, confirm: Confirmation) -> Result<CleanupO
             };
         };
         let recorded = role(Some(&layout));
+        // Step 1 on the hub PC: the hub's nodes, over the app's own device connection (its key and the hub's address
+        // are still in `%LOCALAPPDATA%\P2PC`). Made before the cleanup takes the layout; nothing is dialled before
+        // step 1 asks. A PC without a hub or a key gets "not available", which the log says.
+        let hub = crate::wiring::hub_client(Some(&layout));
         let host = cleanup_host(layout, app_dirs);
         let role = effective_role(recorded, &host);
-        run_cleanup(&host, &UnwiredHubNodes, &ThreadPause, &mut log, role, confirm)
+        let outcome = run_cleanup(&host, hub.as_ref(), &ThreadPause, &mut log, role, confirm);
+        // The hub is gone with the distro: the connection ends here, before the process does.
+        hub.close();
+        outcome
     })
     .await
     .map_err(|_| CommandError::Internal);

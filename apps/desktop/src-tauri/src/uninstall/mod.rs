@@ -100,26 +100,13 @@ pub struct Confirmation {
     pub delete_failed_backups: bool,
 }
 
-/// The hub's nodes, over the app's own device connection (§8.7 step 1). Unwired until the device connection lands
-/// (T2-30), like [`crate::setup::hub::HubApi`].
+/// The hub's nodes, over the app's own device connection (§8.7 step 1). The app's client of its hub
+/// ([`crate::wiring::hub_client`]) is the real one.
 pub trait HubNodes {
     /// The ids of every node of the cloud (`GET /v1/nodes`).
     fn node_ids(&self) -> Result<Vec<String>, String>;
     /// `DELETE /v1/nodes/{id}`, within `timeout`.
     fn delete_node(&self, id: &str, timeout: Duration) -> Result<(), String>;
-}
-
-/// [`HubNodes`] of a build without the device connection.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnwiredHubNodes;
-
-impl HubNodes for UnwiredHubNodes {
-    fn node_ids(&self) -> Result<Vec<String>, String> {
-        Err("the device connection is not available in this version".to_owned())
-    }
-    fn delete_node(&self, _: &str, _: Duration) -> Result<(), String> {
-        Err("the device connection is not available in this version".to_owned())
-    }
 }
 
 /// The PC's side of the cleanup.

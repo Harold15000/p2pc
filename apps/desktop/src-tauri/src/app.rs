@@ -14,8 +14,11 @@
 //! - **Autostart** (§8.1): the `Run` entry is reconciled with the setting at every start and on every change.
 //! - **Commands** (§8.9): [`crate::commands::COMMANDS`], each validating its arguments in Rust.
 //! - **First run** (§8.2, T2-43): [`crate::setup`]'s flow over the real WSL host (`%LOCALAPPDATA%\P2PC`), the
-//!   DPAPI device key and, until T2-30 lands, the unwired hub API. Its commands run on a blocking thread; the app
-//!   starts in `setup` until `setup.json` says first run has finished.
+//!   DPAPI device key and the app's device connection to its hub ([`crate::wiring`]). Its commands run on a blocking
+//!   thread; the app starts in `setup` until `setup.json` says first run has finished.
+//! - **The node** (§8.4, §8.8): the controls run on [`crate::node::control::WslNode`]; a thread polls the node's
+//!   status every ten seconds ([`crate::node::monitor`]) and redraws the tray when the state changed. A share
+//!   change, the web app's address in Settings and "Join again" hold the same slot as a control while they run.
 //! - **Updates** (§14, §9.6, T2-45): the updater plugin (used from Rust only), [`crate::update::glue`]'s checks and its
 //!   background thread (automatic checks only with the user's yes), the web app's verification and the distro's
 //!   upgrade, with the app in `updating` while it runs.
@@ -33,24 +36,30 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
 
+use p2pc_wsl::Layout;
+use p2pc_wsl::runner::{Pause, ThreadPause};
+
 use crate::autostart::{self, AutostartError};
 use crate::capabilities::MAIN_WINDOW;
-use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, Unwired};
+use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run_reserved};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
 use crate::navigation::{self, Navigation};
+use crate::node::monitor::{Monitor, POLL_INTERVAL, TIMER_FILE};
 use crate::settings::{Settings, SettingsFile, Startup, startup};
-use crate::setup::flow::{Setup, SetupView, ShareRequest};
+use crate::setup::flow::{Setup, SetupView, ShareRequest, WebAccessView};
 use crate::setup::host::{SetupHost, UnavailableHost};
-use crate::setup::hub::{NoDevice, OwnerDevice, UnwiredHub};
-use crate::setup::record::RecordFile;
+use crate::setup::hub::{NoDevice, OwnerDevice};
+use crate::setup::record::{RecordFile, ShareRecord};
 use crate::setup::starting_machine;
 use crate::setup::wsl_host::{WslHost, WslHostParts, compiled_image_pin};
-use crate::state::{Event, Machine, State as AppState};
+use crate::state::{Event, Machine, Role, State as AppState};
 use crate::tray::{self as tray_model, Effect, ICON_SIZE, MenuEntry};
 use crate::update::distro::Choice;
 use crate::update::glue::{self as updates, AppFacts, UpdateView, Updates, WebShown};
 use crate::update::policy::InstallMoment;
+use crate::update::release::Release;
+use crate::wiring::{self, AppHub, AppNode};
 
 /// The tray icon's id.
 const TRAY_ID: &str = "main";
@@ -67,7 +76,8 @@ struct Shared {
     settings: Mutex<Settings>,
     /// `None` when the OS gives no config folder: settings then live in memory only.
     settings_file: Option<SettingsFile>,
-    node: Arc<dyn NodeControl>,
+    /// This PC's node: the controls of §8.4 run on it, and the status poll reads it.
+    node: Arc<AppNode>,
     /// First run (§8.2).
     setup: Arc<Setup>,
     /// "Keep this PC awake while sharing" (§8.6): the thread that holds `SetThreadExecutionState`.
@@ -121,6 +131,10 @@ pub fn run() -> ExitCode {
             setup_pair_phone,
             setup_phone_status,
             setup_finish_phone,
+            share_change,
+            web_access,
+            set_web_access,
+            join_again,
             update_status,
             update_check,
             update_install,
@@ -157,8 +171,14 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
     if trusted {
         let _ = reconcile_autostart(settings.autostart);
     }
-    let first_run = Arc::new(build_setup());
-    // `setup` until `setup.json` says first run has finished, then `sharing` with the recorded role.
+    let layout = Layout::from_env();
+    // The one client of this PC's hub, over the app's own device connection: first run, the controls and the
+    // template delivery share it. Nothing is bound or dialled before the first call.
+    let hub = wiring::hub_client(layout.as_ref());
+    let first_run = Arc::new(build_setup(layout.clone(), &hub));
+    let node = wiring::node(layout.clone(), &hub);
+    // `setup` until `setup.json` says first run has finished, then `sharing` with the recorded role. The status poll
+    // corrects that within its first look (a node that was stopped, removed, or lost its hub).
     let machine = first_run
         .record()
         .map(|r| starting_machine(&r))
@@ -167,11 +187,11 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
         core: Mutex::new(Core::new(machine)),
         settings: Mutex::new(settings),
         settings_file,
-        node: Arc::new(Unwired),
-        setup: first_run,
+        node: Arc::clone(&node),
+        setup: Arc::clone(&first_run),
         keep_awake: KeepAwake::start_for_this_os(),
     });
-    app.manage(Updates::new(app.handle()));
+    app.manage(Updates::new(app.handle(), hub, first_run));
     updates::spawn_background(app.handle().clone(), app_facts, |app| {
         let app = app.clone();
         tauri::async_runtime::block_on(async move {
@@ -181,6 +201,8 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
     let window = build_main_window(app.handle())?;
     build_tray(app.handle())?;
     sync_keep_awake(app.handle());
+    let timer_file = layout.map(|l| l.root().join(TIMER_FILE));
+    spawn_status_poll(app.handle().clone(), node, timer_file);
     if launch == Launch::Window {
         window.show()?;
         window.set_focus()?;
@@ -191,9 +213,9 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
 // --- First run ---
 
 /// First run over this PC: the real WSL host under `%LOCALAPPDATA%\P2PC`, or, without it (not Windows) or without an
-/// HTTP client, a host that refuses every action. The hub API is unwired until the device connection (T2-30) lands.
-fn build_setup() -> Setup {
-    let layout = p2pc_wsl::Layout::from_env();
+/// HTTP client, a host that refuses every action. The hub API is the app's device connection to its hub, and the
+/// release values are the ones compiled into this build (the web app's origin and the relay lists, §10.2).
+fn build_setup(layout: Option<Layout>, hub: &Arc<AppHub>) -> Setup {
     let file = layout.as_ref().map(|l| RecordFile::in_dir(l.root()));
     let device = owner_device(layout.as_ref());
     let host: Arc<dyn SetupHost> = match (layout, p2pc_wsl::image::HttpFetcher::new()) {
@@ -211,7 +233,25 @@ fn build_setup() -> Setup {
         })),
         _ => Arc::new(UnavailableHost),
     };
-    Setup::load(host, Arc::new(UnwiredHub), device, file)
+    Setup::load(host, wiring::first_run_hub(hub), device, file).with_release(Release::compiled())
+}
+
+// --- The node's status (§8.4, §8.8) ---
+
+/// The status poll: every ten seconds, what the node reports enters the state machine ([`crate::node::monitor`]).
+/// The tray (and with it keep-awake) follows when something changed; the window sees it in its next `status`.
+fn spawn_status_poll(app: AppHandle, node: Arc<AppNode>, timer_file: Option<PathBuf>) {
+    std::thread::spawn(move || {
+        let mut monitor = Monitor::new(timer_file);
+        loop {
+            if let Some(shared) = app.try_state::<Shared>()
+                && monitor.tick(&shared.core, node.as_ref(), ThreadPause.now())
+            {
+                refresh_tray(&app);
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    });
 }
 
 /// The `HKCU\…\RunOnce` key of this OS (first-run step 2a).
@@ -222,7 +262,7 @@ const RUN_ONCE_KEY: autostart::NoRunKey = autostart::NoRunKey;
 
 /// The app's device key, DPAPI-protected in `%LOCALAPPDATA%\P2PC\device.key` (§8.9).
 #[cfg(windows)]
-fn owner_device(layout: Option<&p2pc_wsl::Layout>) -> Arc<dyn OwnerDevice> {
+fn owner_device(layout: Option<&Layout>) -> Arc<dyn OwnerDevice> {
     use crate::keystore::{DEVICE_KEY_FILE, Dpapi, FileKeyStore};
     use crate::setup::hub::StoredDevice;
     match layout {
@@ -235,7 +275,7 @@ fn owner_device(layout: Option<&p2pc_wsl::Layout>) -> Arc<dyn OwnerDevice> {
 }
 
 #[cfg(not(windows))]
-fn owner_device(_: Option<&p2pc_wsl::Layout>) -> Arc<dyn OwnerDevice> {
+fn owner_device(_: Option<&Layout>) -> Arc<dyn OwnerDevice> {
     Arc::new(NoDevice)
 }
 
@@ -583,6 +623,75 @@ async fn setup_finish_phone(app: AppHandle) -> Result<SetupView, CommandError> {
         refresh_tray(&app);
     }
     Ok(view)
+}
+
+// --- After first run: the share, the web app's address and "Join again" (§8.4, §8.8, §9.6) ---
+
+/// The node is meant to run: `sharing` or `paused` (§8.4).
+fn node_runs(machine: &Machine) -> bool {
+    matches!(machine.state(), AppState::Sharing | AppState::Paused)
+}
+
+/// The hub PC, with its cloud on.
+fn hub_runs(machine: &Machine) -> bool {
+    machine.role() == Some(Role::Hub) && node_runs(machine)
+}
+
+/// The hub PC whose own node was removed from the cloud (§8.8 `node_removed`).
+fn hub_node_removed(machine: &Machine) -> bool {
+    hub_runs(machine) && machine.node_removed()
+}
+
+/// Runs an action of the first-run flow that changes the node after first run. The app's slot is held while it runs,
+/// so no control and no look of the status poll runs beside it; `done` is applied to the state when it succeeded.
+/// On a blocking thread: it waits for `wsl.exe` or the hub.
+async fn reserved<T: Send + 'static>(
+    app: &AppHandle,
+    permitted: fn(&Machine) -> bool,
+    done: Option<Event>,
+    work: impl FnOnce(&Setup) -> Result<T, CommandError> + Send + 'static,
+) -> Result<T, CommandError> {
+    let app2 = app.clone();
+    let outcome = blocking(move || {
+        let shared = app2.state::<Shared>();
+        let setup = Arc::clone(&shared.setup);
+        run_reserved(&shared.core, permitted, || {
+            let result = work(&setup);
+            let event = result.is_ok().then_some(done).flatten();
+            (result, event)
+        })?
+    })
+    .await;
+    refresh_tray(app);
+    outcome
+}
+
+/// A share change (§8.4): `p2pc-agent share set` with the new values. The window reads the limits and the share in
+/// force from `setup_status`.
+#[tauri::command]
+async fn share_change(app: AppHandle, request: ShareRequest) -> Result<ShareRecord, CommandError> {
+    reserved(&app, node_runs, None, move |s| s.change_share(request)).await
+}
+
+/// Settings on the hub PC: the web app's address that pairing QR codes point to, and the hub's relays (§9.6 item 3).
+#[tauri::command]
+fn web_access(shared: State<'_, Shared>) -> Result<WebAccessView, CommandError> {
+    shared.setup.web_access()
+}
+
+/// Settings on the hub PC: a new address and relay list. The node restarts, so that the hub reads them.
+#[tauri::command]
+async fn set_web_access(app: AppHandle, origin: String, relays: Vec<String>) -> Result<WebAccessView, CommandError> {
+    reserved(&app, hub_runs, None, move |s| s.change_web_access(&origin, &relays)).await
+}
+
+/// "Join again" on the hub PC (§8.8 `node_removed`): this PC's node joins its own hub again.
+#[tauri::command]
+async fn join_again(app: AppHandle) -> Result<StatusView, CommandError> {
+    reserved(&app, hub_node_removed, Some(Event::NodeRejoined), |s| s.rejoin()).await?;
+    let shared = app.state::<Shared>();
+    let status = shared.core()?.take_status();
+    Ok(status)
 }
 
 // --- Updates (§14, §9.6) ---

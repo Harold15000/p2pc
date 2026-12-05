@@ -11,8 +11,7 @@
 //!
 //! The node actions themselves (`p2pc-agent share set --paused …` and H1 `-Stop` through `p2pc-wsl`) sit behind
 //! [`NodeControl`]; the real one is [`crate::node::control::WslNode`]. An action that fails or is not available
-//! changes nothing, so the app never shows a state the node is not in. Until the app installs the real one,
-//! [`Unwired`] refuses every action.
+//! changes nothing, so the app never shows a state the node is not in.
 //!
 //! An action that is not a control (a share change, "Join again", a Settings change that restarts the node) takes
 //! the same slot through [`run_reserved`], and the status poll ([`crate::node::monitor`]) stays out while the slot is
@@ -38,16 +37,6 @@ pub enum ControlError {
     /// The action ran and failed.
     #[error("the action failed")]
     Failed,
-}
-
-/// The node actions of a build that has none yet: every action is refused.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Unwired;
-
-impl NodeControl for Unwired {
-    fn run(&self, _: Control, _: Role) -> Result<(), ControlError> {
-        Err(ControlError::NotAvailable)
-    }
 }
 
 /// The error a window command returns: a fixed code, serialized as its snake-case name.
@@ -410,14 +399,13 @@ mod tests {
     }
 
     #[test]
-    fn the_unwired_build_refuses_every_control_and_keeps_its_state() {
+    fn a_node_whose_actions_are_not_available_refuses_every_control_and_keeps_its_state() {
+        // A PC without the P2PC folder, or an OS without WSL: the real node answers "not available" for every action.
+        let node = FakeNode::answering(Err(ControlError::NotAvailable));
         for role in [Role::Hub, Role::Joined] {
             let mut core = sharing(role);
             for control in core.machine().controls() {
-                assert_eq!(
-                    run(&mut core, &Unwired, control.as_str()),
-                    Err(CommandError::NotAvailable)
-                );
+                assert_eq!(run(&mut core, &node, control.as_str()), Err(CommandError::NotAvailable));
                 assert_eq!(core.machine().state(), State::Sharing);
             }
         }

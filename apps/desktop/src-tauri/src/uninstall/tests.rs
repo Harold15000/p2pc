@@ -12,6 +12,18 @@ use p2pc_wsl::uninstall::{DistroRemoval, UninstallError, UninstallPlan, Uninstal
 use super::log::UninstallLog;
 use super::*;
 
+/// A hub that cannot be reached (no device connection): every call fails.
+struct UnwiredHubNodes;
+
+impl HubNodes for UnwiredHubNodes {
+    fn node_ids(&self) -> Result<Vec<String>, String> {
+        Err("the hub is not available".to_owned())
+    }
+    fn delete_node(&self, _: &str, _: Duration) -> Result<(), String> {
+        Err("the hub is not available".to_owned())
+    }
+}
+
 /// A fake PC: records the steps in order.
 #[derive(Default)]
 struct Pc {
