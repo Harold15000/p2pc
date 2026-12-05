@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { DeviceStore } from "../storage/keystore";
 import { FakeHub } from "../testing/fake-hub";
+import { DeviceError } from "../transport/types";
 import { HubSession, SessionBlocked, type SessionEnv, serverOf } from "./session";
 
 const BUILD = { webVersion: "0.2.0", minHubVersion: "0.2.0" };
@@ -115,6 +116,29 @@ describe("HubSession", () => {
     await s.refresh();
     await s.refresh();
     expect(seen).toEqual(["offline", "online"]);
+  });
+
+  it("stays online when the hub refuses a service port, which is the hub's answer (§7.4)", async () => {
+    const s = await session();
+    await s.refresh();
+    hub.ports = async () => {
+      throw new DeviceError("api", 409, "service_not_ready");
+    };
+    const seen: string[] = [];
+    s.subscribe((state) => seen.push(state.kind));
+    await expect(s.openPort("job_1", 11434, false)).rejects.toMatchObject({ code: "api", apiCode: "service_not_ready" });
+    expect(s.state.kind).toBe("online");
+    expect(seen).toEqual([]);
+  });
+
+  it("is offline when a service port fails because the hub cannot be reached", async () => {
+    const s = await session();
+    await s.refresh();
+    hub.ports = async () => {
+      throw new DeviceError("timeout");
+    };
+    await expect(s.openPort("job_1", 11434, false)).rejects.toMatchObject({ code: "timeout" });
+    expect(s.state).toEqual({ kind: "offline", reason: "timeout" });
   });
 
   it("knows the device it runs for", async () => {
