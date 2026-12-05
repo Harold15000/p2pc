@@ -5,7 +5,8 @@
 //! The hub PC's app is the owner device, an `admin` principal (H2 §5.3). [`HubClient`] is every call it makes:
 //!
 //! - first run (§8.2 steps 4 and 5, [`HubApi`]): `PATCH /v1/server`, `POST /v1/nodes/join-tokens`,
-//!   `POST /v1/devices/pairing-tickets`, `DELETE /v1/devices/pairing-tickets/{id}`, `GET /v1/devices`;
+//!   `POST /v1/devices/pairing-tickets`, `DELETE /v1/devices/pairing-tickets/{id}`, `GET /v1/devices/pairing-tickets`,
+//!   `GET /v1/devices`, and `DELETE /v1/devices/{id}` for step 5's "Not you? Revoke" (§5.3 step 5);
 //! - the uninstaller (§8.7 step 1, [`HubNodes`]): `GET /v1/nodes`, `DELETE /v1/nodes/{id}`;
 //! - the template bundle's delivery (§14.1): `GET /v1/templates`, for the version the hub serves;
 //! - "Stop sharing this PC" on the hub PC (§8.4): `GET /v1/jobs` and `POST /v1/jobs/{id}/cancel` for the jobs on this
@@ -29,7 +30,9 @@ use zeroize::Zeroizing;
 
 use crate::node::control::HubSide;
 use crate::setup::host::JoinToken;
-use crate::setup::hub::{HubApi, HubError, JoinTokenRequest, PairedDevice, PairingTicket, PairingTicketRequest};
+use crate::setup::hub::{
+    HubApi, HubError, JoinTokenRequest, PairedDevice, PairingTicket, PairingTicketRequest, TicketUse,
+};
 use crate::uninstall::{HUB_DELETE_BUDGET, HubNodes};
 
 use super::transport::{HubRequest, HubResponse, HubTransport, Method};
@@ -112,11 +115,12 @@ struct Page {
     next_cursor: Option<String>,
 }
 
-/// One item of a list, with only what the app reads of a node, a device or a job: its id and, of a device, the
-/// platform hint and whether it was revoked.
+/// One item of a list, with only what the app reads of a node, a device, a pairing ticket or a job: its id; of a
+/// device, the platform hint; of a ticket, the device it paired; of both, whether it was revoked.
 struct Row {
     id: String,
     platform: Option<String>,
+    device_id: Option<String>,
     revoked: bool,
 }
 
@@ -135,11 +139,13 @@ impl<'de> Deserialize<'de> for Row {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Row, A::Error> {
                 let mut id = None;
                 let mut platform = None;
+                let mut device_id = None;
                 let mut revoked = false;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "id" => id = Some(map.next_value::<String>()?),
                         "platform" => platform = map.next_value::<Option<String>>()?,
+                        "device_id" => device_id = map.next_value::<Option<String>>()?,
                         "revoked_at" => revoked = map.next_value::<Option<IgnoredAny>>()?.is_some(),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -149,6 +155,7 @@ impl<'de> Deserialize<'de> for Row {
                 Ok(Row {
                     id: id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
                     platform,
+                    device_id,
                     revoked,
                 })
             }
@@ -396,6 +403,18 @@ impl<T: HubTransport, P: Pause + Send + Sync> HubApi for HubClient<T, P> {
         .map(|_| ())
     }
 
+    fn pairing_tickets(&self) -> Result<Vec<TicketUse>, HubError> {
+        let rows = self.list(&format!("/v1/devices/pairing-tickets?limit={PAGE_ITEMS}"), LIST_BUDGET)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| TicketUse {
+                id: row.id,
+                device_id: row.device_id,
+                revoked: row.revoked,
+            })
+            .collect())
+    }
+
     fn devices(&self) -> Result<Vec<PairedDevice>, HubError> {
         let rows = self.list(&format!("/v1/devices?limit={PAGE_ITEMS}"), LIST_BUDGET)?;
         Ok(rows
@@ -406,6 +425,20 @@ impl<T: HubTransport, P: Pause + Send + Sync> HubApi for HubClient<T, P> {
                 platform: row.platform.unwrap_or_default(),
             })
             .collect())
+    }
+
+    fn revoke_device(&self, id: &str) -> Result<(), HubError> {
+        if !path_safe(id) {
+            return Err(HubError::BadAnswer);
+        }
+        self.call(
+            Method::Delete,
+            format!("/v1/devices/{id}"),
+            None,
+            CALL_TIMEOUT,
+            ANSWER_LIMIT,
+        )
+        .map(|_| ())
     }
 }
 

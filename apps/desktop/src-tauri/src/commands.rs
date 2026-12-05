@@ -37,6 +37,8 @@ pub const COMMANDS: &[&str] = &[
     "setup_pair_phone",
     // Step 5: has the phone paired?
     "setup_phone_status",
+    // Step 5: "Not you? Revoke" for a phone that used this step's code (§5.3 step 5).
+    "setup_revoke_phone",
     // Step 5: "Continue" or "Skip for now"; first run ends.
     "setup_finish_phone",
     // After first run (T2-47): a share change (§8.4).

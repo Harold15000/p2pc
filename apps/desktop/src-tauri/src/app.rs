@@ -130,6 +130,7 @@ pub fn run() -> ExitCode {
             setup_create_cloud,
             setup_pair_phone,
             setup_phone_status,
+            setup_revoke_phone,
             setup_finish_phone,
             share_change,
             web_access,
@@ -607,6 +608,13 @@ async fn setup_pair_phone(app: AppHandle) -> Result<SetupView, CommandError> {
 async fn setup_phone_status(app: AppHandle) -> Result<SetupView, CommandError> {
     let s = first_run(&app);
     blocking(move || s.phone_status()).await
+}
+
+/// Step 5's "Not you? Revoke" (§5.3 step 5), for a phone that step 5 shows.
+#[tauri::command(rename_all = "snake_case")]
+async fn setup_revoke_phone(app: AppHandle, device_id: String) -> Result<SetupView, CommandError> {
+    let s = first_run(&app);
+    blocking(move || s.revoke_phone(&device_id)).await
 }
 
 /// Ends step 5; when first run has finished, the app leaves `setup` for `sharing` (§8.4 "setup done").

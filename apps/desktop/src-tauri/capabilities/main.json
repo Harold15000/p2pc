@@ -18,6 +18,7 @@
     "allow-setup-create-cloud",
     "allow-setup-pair-phone",
     "allow-setup-phone-status",
+    "allow-setup-revoke-phone",
     "allow-setup-finish-phone",
     "allow-share-change",
     "allow-web-access",

@@ -98,6 +98,17 @@ pub struct PairedDevice {
     pub platform: String,
 }
 
+/// A pairing ticket as `GET /v1/devices/pairing-tickets` lists it (the fields step 5 needs): what came of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketUse {
+    /// The ticket's row id.
+    pub id: String,
+    /// The device that a `Pair` created with it, once one did (§5.2: a ticket pairs one device).
+    pub device_id: Option<String>,
+    /// It was revoked unused: nothing can pair with it any more.
+    pub revoked: bool,
+}
+
 /// Why a hub call failed. No variant carries text from the hub or from the connection: nothing here can hold a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HubError {
@@ -129,8 +140,12 @@ pub trait HubApi: Send + Sync {
     fn create_pairing_ticket(&self, request: &PairingTicketRequest) -> Result<PairingTicket, HubError>;
     /// `DELETE /v1/devices/pairing-tickets/{id}`.
     fn revoke_pairing_ticket(&self, id: &str) -> Result<(), HubError>;
-    /// `GET /v1/devices`.
+    /// `GET /v1/devices/pairing-tickets`: every ticket of the account, and the device each one paired.
+    fn pairing_tickets(&self) -> Result<Vec<TicketUse>, HubError>;
+    /// `GET /v1/devices`: the live devices.
     fn devices(&self) -> Result<Vec<PairedDevice>, HubError>;
+    /// `DELETE /v1/devices/{id}` (§5.5). A device that was already revoked is not an error.
+    fn revoke_device(&self, id: &str) -> Result<(), HubError>;
 }
 
 /// The app's device identity.
