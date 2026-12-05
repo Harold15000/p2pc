@@ -715,8 +715,8 @@ the stream with the error code `unsupported_stream` (QUIC code 3), never the con
   `start_failed`-class error, H1 §9 "Podman failures are not job exits").
 - **Other blob failures** use H1's job errors: a refusal by the hub (`stale_lease`, `not_referenced`, `gone`) or a blob
   that does not fit the job's disk is `invalid_input`; a fetch that failed on the way every time, or a local write
-  failure, is `sandbox_setup`. A transport failure is tried again, at most 3 tries in all, each on a new session of the
-  agent (it waits up to 30 s for one); a refusal or a mismatch is never tried again.
+  failure, is `sandbox_setup`. A transport failure is tried again, at most 3 tries in all, each after the agent's
+  session changes, or after 30 s on the same session if it is still up; a refusal or a mismatch is never tried again.
 
 ### 6.2 Pairing and invite messages
 
