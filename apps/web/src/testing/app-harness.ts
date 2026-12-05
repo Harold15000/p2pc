@@ -23,7 +23,9 @@ import { ManualClock } from "./manual-clock";
 
 export const crypto = webcrypto as unknown as Crypto;
 
-const BUILD: BuildInfo = { webVersion: "0.2.0", minHubVersion: "0.2.0", relays: ["https://relay.example.com"], target: "web" };
+const BUILD: BuildInfo = { webVersion: "0.2.0", minHubVersion: "0.2.0", relays: ["https://relay.example.invalid"], target: "web" };
+/** The relay the fake hub names, one the build allows. */
+const RELAY = "https://relay.example.invalid/";
 const ANDROID =
   "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
@@ -81,6 +83,7 @@ export async function startApp(options: {
   prepare?: (cloud: FakeCloud, hub: FakeHub) => void;
 }): Promise<Harness> {
   const hub = new FakeHub();
+  hub.relays = [RELAY];
   const cloud = new FakeCloud(hub);
   const clock = new ManualClock();
   const idb = new IDBFactory();
