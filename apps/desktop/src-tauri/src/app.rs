@@ -28,7 +28,8 @@
 //!   background thread (automatic checks only with the user's yes), the web app's verification and the distro's
 //!   upgrade, with the app in `updating` while it runs.
 //! - **Uninstall** (§8.7, T2-45): `--uninstall-cleanup` starts [`crate::uninstall::glue`]'s own minimal app instead of
-//!   this one.
+//!   this one. "Remove" on a joined PC whose cloud is gone (§8.8, T2-44) starts the app's uninstaller
+//!   ([`crate::invite::remove`]), which asks first and then runs that cleanup, and this app quits.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -53,6 +54,7 @@ use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run
 use crate::invite::failure::JoinFailure;
 use crate::invite::listener::Listener;
 use crate::invite::place::{self as join_rules, Place, Start};
+use crate::invite::remove::{self as removal, RemoveFailure};
 use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
@@ -156,6 +158,7 @@ pub fn run() -> ExitCode {
             join_confirm,
             join_paste,
             join_start_sharing,
+            start_uninstaller,
             update_status,
             update_check,
             update_install,
@@ -921,6 +924,28 @@ async fn join_start_sharing(app: AppHandle) -> Result<JoinView, CommandError> {
     };
     joining.settle(settled);
     Ok(joining.view())
+}
+
+/// "Remove" on a joined PC whose cloud is gone (§8.8 `hub_gone`): the app starts its uninstaller, which asks first and
+/// then runs the cleanup (§8.7), and quits, so that the uninstaller does not have to close it. The slot is held while
+/// it starts, so that it never starts during a join or a control.
+#[tauri::command]
+fn start_uninstaller(app: AppHandle, shared: State<'_, Shared>) -> Result<(), CommandError> {
+    let started = run_reserved(&shared.core, join_rules::removes, || {
+        let started = std::env::current_exe()
+            .map_err(|_| RemoveFailure::NotStarted)
+            .and_then(|exe| removal::start_uninstaller(&exe))
+            .map(|_process| ());
+        (started, None)
+    })?;
+    match started {
+        Ok(()) => {
+            app.exit(0);
+            Ok(())
+        }
+        Err(RemoveFailure::NoUninstaller) => Err(CommandError::NotAvailable),
+        Err(RemoveFailure::NotStarted) => Err(CommandError::Failed),
+    }
 }
 
 // --- Updates (§14, §9.6) ---

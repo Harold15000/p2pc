@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! When "Join my cloud" may run, and how the node of a PC that has joined starts (H2 §5.4, §8.2 step 4, §8.4, §8.8).
+//! When "Join my cloud" may run, how the node of a PC that has joined starts, and when a joined PC offers "Remove"
+//! (H2 §5.4, §8.2 step 4, §8.4, §8.8).
 
 use crate::setup::record::{SetupRecord, Step};
 use crate::state::{AttentionCode, Machine, Role, State};
@@ -33,6 +34,14 @@ pub fn joins_again(machine: &Machine) -> bool {
             machine.attention(),
             Some(AttentionCode::HubGone | AttentionCode::NodeRemoved)
         )
+}
+
+/// A joined PC whose cloud is gone (§8.8 `hub_gone`): besides "Join another cloud", it offers "Remove", which starts
+/// the app's uninstaller ([`super::remove`]). A PC that was removed from its cloud joins again instead.
+pub fn removes(machine: &Machine) -> bool {
+    machine.state() == State::Attention
+        && machine.role() == Some(Role::Joined)
+        && machine.attention() == Some(AttentionCode::HubGone)
 }
 
 /// How the node of a PC that has joined starts.
@@ -152,6 +161,32 @@ mod tests {
             assert_eq!(place(&machine, &hub_record), None, "{code:?}");
             assert!(!joins_again(&machine), "{code:?}");
         }
+    }
+
+    #[test]
+    fn only_a_joined_pc_whose_cloud_is_gone_offers_remove() {
+        let gone = with_fault(settled(Role::Joined, State::Sharing), AttentionCode::HubGone);
+        assert!(removes(&gone));
+        // Its other errors: one that passes, and a removal, after which it joins again (§8.8).
+        for code in [
+            AttentionCode::NodeRemoved,
+            AttentionCode::HubUnreachable,
+            AttentionCode::DistroUnhealthy,
+        ] {
+            let machine = with_fault(settled(Role::Joined, State::Sharing), code);
+            assert!(!removes(&machine), "{code:?}");
+        }
+        for state in [State::Sharing, State::Paused, State::Stopped] {
+            assert!(!removes(&settled(Role::Joined, state)), "{state:?}");
+        }
+        assert!(!removes(&Machine::new()), "first run");
+        // The hub PC's cloud runs on the PC itself: it never gives it up.
+        let hub = with_fault(settled(Role::Hub, State::Sharing), AttentionCode::HubGone);
+        assert!(!removes(&hub));
+        // Once it joined another cloud, the error is cleared: the PC stays.
+        let mut joined_again = gone.clone();
+        joined_again.apply(Event::FaultCleared).expect("cleared");
+        assert!(!removes(&joined_again));
     }
 
     #[test]

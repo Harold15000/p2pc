@@ -30,6 +30,7 @@
     "allow-join-confirm",
     "allow-join-paste",
     "allow-join-start-sharing",
+    "allow-start-uninstaller",
     "allow-update-status",
     "allow-update-check",
     "allow-update-install",

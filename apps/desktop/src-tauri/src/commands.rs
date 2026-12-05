@@ -56,6 +56,9 @@ pub const COMMANDS: &[&str] = &[
     "join_confirm",
     "join_paste",
     "join_start_sharing",
+    // "Remove" on a joined PC whose cloud is gone (§8.8 `hub_gone`, T2-44): the app starts its uninstaller, which asks
+    // first, and quits.
+    "start_uninstaller",
     // Updates (§14.1, T2-45): what the window shows.
     "update_status",
     // "Check for updates".
@@ -94,7 +97,8 @@ pub const COMMANDS: &[&str] = &[
     "device_join_step",
     "device_join_close",
     // The uninstaller's cleanup (§8.7, T2-45). Registered only in the `--uninstall-cleanup` app, never in the normal
-    // one, so the normal window cannot start an uninstall.
+    // one, so the normal window cannot run the cleanup: it can only start the uninstaller ("Remove", above), which
+    // asks first.
     "uninstall_view",
     "uninstall_run",
     "uninstall_finish",
