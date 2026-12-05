@@ -67,8 +67,9 @@ pub fn write_stand_ins(out: &Path, versions: &StandInVersions, templates_dir: &P
 
     let image_name = format!("p2pc-node-{}.tar.gz", versions.image);
     let image = out.join("image").join(&image_name);
+    // As the real image does, it carries the release's agent and hub: another release, another image.
     let image_bytes = format!(
-        "P2PC node image {}: a dry-run stand-in, not an image.\n",
+        "P2PC node image {}, with the agent and the hub of {release}: a dry-run stand-in, not an image.\n",
         versions.image
     );
     write(&image, image_bytes.as_bytes())?;
@@ -189,6 +190,20 @@ pub(crate) mod tests {
 
         // `out` must be new.
         assert!(write_stand_ins(&out, &versions(), &templates_dir()).is_err());
+    }
+
+    #[test]
+    fn a_stand_in_image_is_its_releases_own_build() {
+        // As the real image carries its release's agent and hub, two releases' images differ at one image version.
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_stand_ins(&dir.path().join("first"), &versions(), &templates_dir()).unwrap();
+        let next = StandInVersions {
+            release: Version::parse("0.2.0-beta.2").unwrap(),
+            ..versions()
+        };
+        let second = write_stand_ins(&dir.path().join("second"), &next, &templates_dir()).unwrap();
+        assert_eq!(first.image.file_name(), second.image.file_name());
+        assert_ne!(fs::read(&first.image).unwrap(), fs::read(&second.image).unwrap());
     }
 
     #[test]
