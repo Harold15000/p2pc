@@ -74,6 +74,38 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: scripts/check-device-builds.sh
 
+  # H2 spec §9: the web app's checks (apps/web/check.sh): a clean install from package-lock.json, the sink lint
+  # (SI-H2-12), the type check, the tests (among them a second build compared byte for byte with the first), the
+  # license check of the npm tree, and a build without the WebAssembly module. Node.js is the version the tests ran on.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/web/.node-version
+          package-manager-cache: false
+      - run: apps/web/check.sh
+
+  # The web app with its WebAssembly module (scripts/build-web.sh), built twice from clean target dirs and compared
+  # byte for byte: the same commit gives the same apps/web/dist and web-manifest.json (H2 §9.6). The C parts of `ring`
+  # need clang for wasm32: ubuntu-latest ships it.
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/web/.node-version
+          package-manager-cache: false
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install --locked wasm-bindgen-cli --version "$(scripts/build-web.sh --wasm-bindgen-version)"
+      - run: scripts/build-web.sh --check-reproducible
+
   # deploy/ and scripts/: shellcheck, bash -n, SPDX, the PowerShell parse of the Windows installer (pwsh ships on
   # ubuntu-latest), systemd-analyze on the server unit, and the unit tests of the image builder, boot script, node
   # test, host setup helpers, server installer and release script.

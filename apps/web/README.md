@@ -21,12 +21,16 @@ From `apps/web`, after `npm ci --ignore-scripts`:
 | `npm run licenses` | Every npm package's license against `deny.toml`'s allow list, its registry and its integrity. |
 | `npm run build` | The production build into `dist/`. It needs `wasm-pkg/`, which `scripts/build-web.sh` makes. |
 | `npm run build:desktop` | The desktop app's build, with the pages under `src/desktop/`. |
+| `npm run deploy-configs -- <dir>` | Writes the host configs of `deploy/web/` (`_headers`, `vercel.json`, `nginx.conf`) into `<dir>`, for the relays of `P2PC_WEB_RELAYS`. |
 
 The whole build, WebAssembly included, is `scripts/build-web.sh` from the repository root. It needs the
 `wasm32-unknown-unknown` Rust target, a C compiler that can target it (clang, for `ring`), and `wasm-bindgen-cli` at
-the version of the `wasm-bindgen` crate in `Cargo.lock`. It builds the module with this machine's paths remapped, as
-`scripts/release.sh` does, and stops if one is left in it; then it runs `wasm.binding.test.ts` against the module
-(`P2PC_WEB_BINDING=required`: a missing module fails instead of skipping) before the Vite build.
+the version of the `wasm-bindgen` crate in `Cargo.lock` (`scripts/build-web.sh --wasm-bindgen-version`). It builds the
+module with this machine's paths remapped, as `scripts/release.sh` does, and stops if one is left in it; then it runs
+`wasm.binding.test.ts` against the module (`P2PC_WEB_BINDING=required`: a missing module fails instead of skipping)
+before the Vite build, and writes `dist/web-manifest.json` last (`scripts/web-manifest`). With `--check-reproducible`
+it builds everything a second time, from a clean cargo target dir, and fails unless the two `dist/` trees are the same
+byte for byte; `build/build.test.ts` checks the same of the build without the module, in every test run.
 
 ## Build-time settings
 
@@ -45,9 +49,15 @@ the version of the `wasm-bindgen` crate in `Cargo.lock`. It builds the module wi
 - `pair/index.html`, the same page, which the pairing QR code opens (`https://<origin>/pair#p2pc_pair_…`, §5.2);
 - `assets/`: one script (the build fails if there would be more, since SRI would not cover them), one stylesheet,
   and the WebAssembly file, which the app fetches with its SHA-384 as the fetch's integrity;
-- `_headers`: the headers of §9.5 in Cloudflare Pages' format (`build/csp.ts` makes them; the configs for other
-  hosts belong in `deploy/web/`);
+- `_headers`: the headers of §9.5 in Cloudflare Pages' format (`build/hosts.ts`, from `build/csp.ts`; `deploy/web/`
+  has it with the configs for Vercel and nginx, and how to deploy);
 - `manifest.webmanifest` and `icons/`, drawn by the build;
+- `sw.js`, the service worker (§9.6 item 5), in the browser's build only: `src/sw/worker.ts` compiled on its own by
+  `build/service-worker.ts`, with the shell of this build (the page, `assets/`, the web app manifest and its icons,
+  each with its SRI digest). It caches that shell and answers nothing else. `src/sw/register.ts` registers it, except
+  in a browser with Trusted Types, which refuses a worker's URL under the CSP's `trusted-types 'none'`;
+- `web-manifest.json`, written by `scripts/build-web.sh` after the Vite build: the versions above and every file with
+  its SHA-256, for the release key's signature and the desktop app's check (§9.6, `deploy/web/README.md`);
 - `THIRD-PARTY-NOTICES.txt` (`build/notices.ts`): each npm package the app bundles (the packages of
   `package-lock.json` that are not dev tools) and each crate the WebAssembly module is built from (`cargo metadata`
   for `p2pc-device-wasm` on `wasm32-unknown-unknown`, which `scripts/build-web.sh` writes to `wasm-pkg/`), with its
@@ -67,9 +77,10 @@ the version of the `wasm-bindgen` crate in `Cargo.lock`. It builds the module wi
 | `src/hub/` | The session with the hub: connection state, version checks (§14.3), forgetting the device. |
 | `src/transport/` | `DeviceTransport`, the only way to the hub, and its WebAssembly implementation. |
 | `src/ui/` | Shared components and every sentence the app shows (`messages.ts`). |
+| `src/sw/` | The service worker (§9.6 item 5) and its registration. |
 | `src/testing/` | The in-memory hub the tests use. |
-| `build/` | The build steps of §9.5 (CSP, SRI, headers, manifest, icons) and the third-party notices, as a Vite plugin. |
-| `scripts/` | The sink lint and the license check. |
+| `build/` | The build steps of §9.5 (CSP, SRI, headers, manifest, icons), the service worker's build, the hosts' configs and the third-party notices, as a Vite plugin. |
+| `scripts/` | The sink lint, the license check and the writer of the hosts' configs. |
 
 ## Adding a page
 
