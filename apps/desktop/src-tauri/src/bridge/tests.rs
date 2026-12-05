@@ -7,7 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::poll_fn;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -20,11 +20,10 @@ use hyper::body::{Frame, Incoming};
 use hyper::header::{CONNECTION, CONTENT_TYPE, HeaderValue, UPGRADE};
 use hyper::{Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use iroh::endpoint::{Connection, VarInt};
+use iroh::endpoint::{BindOpts, Connection, PortmapperConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use p2pc_device::HubAddr;
 use p2pc_device::device::DeviceOptions;
-use p2pc_net::BindSpec;
 use p2pc_proto::PROTOCOL_ALPN_DEVICE;
 use p2pc_proto::api::{PROBLEM_TYPE_DEFAULT, Problem, ServerInfo};
 use p2pc_proto::auth::ServerAddress;
@@ -57,6 +56,26 @@ const INVITE: &str = "p2pc_inv_pmrhmir2gewce3bchirdgyrwmezdoytdmnswentbgqzginrsm
 
 fn loopback() -> Vec<SelectedAddr> {
     vec![SelectedAddr::new(IfAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8), "lo")]
+}
+
+/// The hub's endpoint, bound as `p2pc_net::bind_endpoint` binds one for `loopback()`'s address with relays disabled
+/// and the library's QUIC limits: that address only, no port mapping, no address lookup. Built with iroh's builder
+/// rather than a `p2pc_net::BindSpec`, whose fields follow what the real hub needs; this fake needs none of them.
+async fn bind_hub() -> Endpoint {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let opts = BindOpts::default().set_prefix_len(8).set_is_default_route(true);
+    Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![PROTOCOL_ALPN_DEVICE.to_vec()])
+        .relay_mode(RelayMode::Disabled)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .clear_address_lookup()
+        .clear_ip_transports()
+        .bind_addr_with_opts(addr, opts)
+        .expect("a loopback socket address")
+        .bind()
+        .await
+        .expect("bind the hub on loopback")
 }
 
 /// Runs `future` on a runtime of its own, within [`STEP`].
@@ -119,17 +138,7 @@ impl Hub {
             .enable_all()
             .build()
             .expect("a runtime");
-        let endpoint = runtime
-            .block_on(p2pc_net::bind_endpoint(
-                SecretKey::generate(),
-                &BindSpec {
-                    relay_mode: RelayMode::Disabled,
-                    addrs: loopback(),
-                    port: 0,
-                    alpns: vec![PROTOCOL_ALPN_DEVICE.to_vec()],
-                },
-            ))
-            .expect("bind the hub on loopback");
+        let endpoint = runtime.block_on(bind_hub());
         let state = Arc::new(HubState::default());
         runtime.spawn(accept_loop(endpoint.clone(), Arc::clone(&state)));
         Self {
