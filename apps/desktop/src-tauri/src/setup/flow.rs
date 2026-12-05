@@ -103,6 +103,9 @@ struct Inner {
     /// How many times the QR screen was closed ([`Setup::close_pairing`]). `pair_phone` stores a new ticket only if
     /// this has not changed since it started.
     pairing_closes: u64,
+    /// The hub's config was changed in Settings and the restart that makes the hub read it has not succeeded yet
+    /// ([`Setup::change_web_access`]). In memory only: a hub that starts later, by whatever means, reads its config.
+    restart_owed: bool,
 }
 
 /// A failed check of step 2, as the window lists it.
@@ -320,6 +323,7 @@ impl Setup {
                 error: None,
                 phone: Phone::default(),
                 pairing_closes: 0,
+                restart_owed: false,
             }),
             unreadable: false,
         }
@@ -1084,6 +1088,10 @@ fn install_offered(report: &ChecksReport, wsl_installed: bool) -> bool {
         WslState::Installed(v) => v < report.thresholds.min_wsl && !wsl_installed,
     }
 }
+
+#[path = "after.rs"]
+mod after;
+pub use after::WebAccessView;
 
 #[cfg(test)]
 #[path = "flow_tests.rs"]
