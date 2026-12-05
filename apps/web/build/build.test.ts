@@ -2,11 +2,12 @@
 //
 // Builds the web app (without the WebAssembly module) and checks what a static host would serve (H2 §9.5): the CSP
 // <meta> before anything it governs, SRI on every script and stylesheet, one script bundle, /pair served by the same
-// page, the headers file, and the web app manifest with its icons.
+// page, the headers file, and the web app manifest with its icons. Then builds it again, to check that the same
+// sources give the same bytes (T2-34).
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { build } from "vite";
@@ -18,14 +19,23 @@ import { integrityOf } from "./html";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RELAYS = ["https://relay.example.com"];
+/** Every directory a build made, removed after the tests. */
+const outputs: string[] = [];
 let out = "";
 
-function read(path: string): Buffer {
-  return readFileSync(join(out, path));
+function read(path: string, dir = out): Buffer {
+  return readFileSync(join(dir, path));
 }
 
 function text(path: string): string {
   return read(path).toString("utf8");
+}
+
+/** Every file under `dir`, by its path from there. */
+function files(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(dir, join(entry.parentPath, entry.name)).split(sep).join("/"));
 }
 
 /** The width and height in a PNG's IHDR chunk. */
@@ -34,29 +44,47 @@ function pngSize(bytes: Buffer): { width: number; height: number } {
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
 
-beforeAll(async () => {
-  out = mkdtempSync(join(tmpdir(), "p2pc-web-build-"));
-  const saved = { relays: process.env.P2PC_WEB_RELAYS, wasm: process.env.P2PC_WEB_WITHOUT_WASM };
+/**
+ * Builds the app without the WebAssembly module, in `mode`, into a new directory. With NODE_ENV=production, as
+ * `vite build` has it: Vitest sets NODE_ENV=test, under which Vite makes a development build (JSX with the source
+ * files' paths, `import.meta.env.PROD` false), which is not what a host serves.
+ */
+async function buildApp(mode: "production" | "desktop"): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), "p2pc-web-build-"));
+  outputs.push(dir);
+  const saved = {
+    relays: process.env.P2PC_WEB_RELAYS,
+    wasm: process.env.P2PC_WEB_WITHOUT_WASM,
+    nodeEnv: process.env.NODE_ENV,
+  };
   process.env.P2PC_WEB_RELAYS = RELAYS.join(",");
   process.env.P2PC_WEB_WITHOUT_WASM = "1";
+  process.env.NODE_ENV = "production";
   try {
     await build({
       root: ROOT,
       configFile: join(ROOT, "vite.config.ts"),
-      mode: "production",
+      mode,
       logLevel: "silent",
-      build: { outDir: out, emptyOutDir: true },
+      build: { outDir: dir, emptyOutDir: true },
     });
   } finally {
     if (saved.relays === undefined) delete process.env.P2PC_WEB_RELAYS;
     else process.env.P2PC_WEB_RELAYS = saved.relays;
     if (saved.wasm === undefined) delete process.env.P2PC_WEB_WITHOUT_WASM;
     else process.env.P2PC_WEB_WITHOUT_WASM = saved.wasm;
+    if (saved.nodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = saved.nodeEnv;
   }
+  return dir;
+}
+
+beforeAll(async () => {
+  out = await buildApp("production");
 }, 120_000);
 
 afterAll(() => {
-  if (out !== "") rmSync(out, { recursive: true, force: true });
+  for (const dir of outputs) rmSync(dir, { recursive: true, force: true });
 });
 
 describe("the built web app (H2 §9.5)", () => {
@@ -124,4 +152,18 @@ describe("the built web app (H2 §9.5)", () => {
     expect(notices).toContain("This build has no WebAssembly module.");
     expect(notices).not.toContain(ROOT);
   });
+});
+
+describe("a reproducible build (T2-34)", () => {
+  it("gives the same bytes from the same sources in another directory, and names no path of this machine", async () => {
+    const again = await buildApp("production");
+    const names = files(out).sort();
+    expect(files(again).sort()).toEqual(names);
+    const repository = fileURLToPath(new URL("../../..", import.meta.url)).replace(/\/$/, "");
+    for (const name of names) {
+      const bytes = read(name);
+      expect(bytes.equals(read(name, again)), name).toBe(true);
+      for (const path of [repository, out, again]) expect(bytes.includes(path), `${name} names ${path}`).toBe(false);
+    }
+  }, 120_000);
 });
