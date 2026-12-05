@@ -43,12 +43,16 @@ impl Setup {
     }
 
     /// The Settings field (§9.6 item 3): a new origin for pairing QR codes, with the hub's relay list. The list is
-    /// checked with the hub's relay rules first; then `server.toml` is written, the hub's address (which names its
-    /// relays) is read again and recorded, and the node is restarted so that the hub reads its config. Keys are bound
-    /// to the origin: phones pair again after a change of the origin.
+    /// checked with the hub's relay rules first. Then `server.toml` is written, the hub's address (which names its
+    /// relays) is read from it, and the node is restarted so that the hub reads its config. Keys are bound to the
+    /// origin: phones pair again after a change of the origin.
     ///
-    /// A pair that breaks the rules is not an error of the command: the view says why, with what is in force. A
-    /// restart that failed is owed, and runs when the same pair is saved again.
+    /// `setup.json` takes the new pair and address only once the restart has succeeded, because the app's device
+    /// connection dials the hub at the recorded address. When a step after the write fails, the old pair goes back
+    /// into `server.toml`: the hub then still runs with it, or it was stopped and starts with it, and either way it is
+    /// at the recorded address. Saving the pair again does it all again.
+    ///
+    /// A pair that breaks the rules is not an error of the command: the view says why, with what is in force.
     pub fn change_web_access(&self, origin: &str, relays: &[String]) -> Result<WebAccessView, CommandError> {
         let _op = self.begin()?;
         let hub = hub_of(&self.record()?)?;
@@ -62,22 +66,28 @@ impl Setup {
                 ));
             }
         };
-        if hub.web_access.as_ref() != Some(&access) {
-            self.host.set_web_access(&access).map_err(|_| CommandError::Failed)?;
-            let address = self.host.hub_address().map_err(|_| CommandError::Failed)?;
-            // Recorded before the restart: from its next start on, by whatever means, the hub is at this address.
-            self.inner()?.restart_owed = true;
-            self.commit(|r| {
-                if let Some(hub) = r.hub.as_mut() {
-                    hub.web_access = Some(access.clone());
-                    hub.server_address = Some(address);
-                }
-            })?;
+        if hub.web_access.as_ref() == Some(&access) {
+            return Ok(view_of(Some(&access), &self.release, None));
         }
-        if self.inner()?.restart_owed {
-            self.host.restart_node().map_err(|_| CommandError::Failed)?;
-            self.inner()?.restart_owed = false;
-        }
+        self.host.set_web_access(&access).map_err(|_| CommandError::Failed)?;
+        let restarted = self
+            .host
+            .hub_address()
+            .and_then(|address| self.host.restart_node().map(|()| address));
+        let Ok(address) = restarted else {
+            // A cloud made before the app wrote a pair has none to put back, and a write that fails leaves the new
+            // pair there. Nothing is recorded either way, so that saving the pair again does it all again.
+            if let Some(old) = &hub.web_access {
+                let _ = self.host.set_web_access(old);
+            }
+            return Err(CommandError::Failed);
+        };
+        self.commit(|r| {
+            if let Some(hub) = r.hub.as_mut() {
+                hub.web_access = Some(access.clone());
+                hub.server_address = Some(address);
+            }
+        })?;
         Ok(view_of(Some(&access), &self.release, None))
     }
 

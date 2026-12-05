@@ -186,8 +186,8 @@ fn a_new_address_and_relay_list_are_written_and_the_node_restarts() {
             error: None,
         }
     );
-    // Written, the address read again (it names the relays), recorded, and only then the restart that makes the hub
-    // read its config.
+    // Written, the address read from the new config (it names the relays), and the restart that makes the hub read
+    // it. Only then is it all recorded.
     assert_eq!(
         since_ready(&w, before),
         [
@@ -273,18 +273,47 @@ fn a_web_access_that_cannot_be_written_is_failed_and_the_record_keeps_what_is_in
 }
 
 #[test]
-fn a_restart_that_failed_is_owed_until_the_same_web_access_is_saved_again() {
+fn a_restart_that_fails_puts_the_old_web_access_back_and_records_nothing() {
+    const RUNNING: &str = "p2pc_srv_RUNNING";
     let w = World::new();
     let s = ready(&w);
-    let before = w.host.calls().len();
+    let release = test_release();
+    let old_origin = release.web_origin.clone().expect("an origin");
+    let put_back = format!("set_web_access {old_origin} {}", release.hub_relays().len());
+    // The hub runs at the address `setup.json` has.
+    w.host.script().address = RUNNING.to_owned();
+    s.commit(|r| {
+        if let Some(hub) = r.hub.as_mut() {
+            hub.server_address = Some(RUNNING.to_owned());
+        }
+    })
+    .expect("recorded");
+    let in_force = w.saved().hub.expect("hub");
     w.host.script().restart = VecDeque::from([Err(SetupError::new(SetupErrorCode::HubFailed)), Ok(())]);
+    let before = w.host.calls().len();
     assert_eq!(
         s.change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY])),
         Err(CommandError::Failed)
     );
-    // The config is written and recorded: the hub reads it whenever it starts next.
-    assert_eq!(s.configured_web_origin().as_deref(), Some(OTHER_ORIGIN));
-    // "Save" again: nothing is written a second time, and the restart that is owed runs.
+    // Written, read, and the restart failed: the old pair goes back into `server.toml`. The hub still runs with it,
+    // or it was stopped and reads it at its next start: either way it is at the address `setup.json` has.
+    assert_eq!(
+        since_ready(&w, before),
+        [
+            format!("set_web_access {OTHER_ORIGIN} 1"),
+            "hub_address".to_owned(),
+            "restart_node".to_owned(),
+            put_back.clone()
+        ]
+    );
+    let hub = w.saved().hub.expect("hub");
+    assert_eq!(hub.web_access, in_force.web_access);
+    assert_eq!(hub.server_address.as_deref(), Some(RUNNING));
+    // Settings shows what is in force.
+    assert_eq!(s.web_access().map(|v| v.web_app_origin), Ok(Some(old_origin.clone())));
+
+    // "Save" again: it is all done again, and recorded once the hub has restarted.
+    let before = w.host.calls().len();
     let view = s
         .change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY]))
         .expect("restarted");
@@ -294,14 +323,55 @@ fn a_restart_that_failed_is_owed_until_the_same_web_access_is_saved_again() {
         [
             format!("set_web_access {OTHER_ORIGIN} 1"),
             "hub_address".to_owned(),
-            "restart_node".to_owned(),
             "restart_node".to_owned()
         ]
     );
-    // Nothing is owed any more.
+    let hub = w.saved().hub.expect("hub");
+    assert_eq!(hub.web_access.map(|a| a.web_app_origin).as_deref(), Some(OTHER_ORIGIN));
+    assert_eq!(hub.server_address.as_deref(), Some(ADDRESS_WITH_RELAYS));
+    // Nothing is left to do.
+    let before = w.host.calls().len();
     s.change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY]))
         .expect("unchanged");
-    assert_eq!(since_ready(&w, before).len(), 4);
+    assert!(since_ready(&w, before).is_empty());
+}
+
+#[test]
+fn when_the_old_web_access_cannot_be_put_back_nothing_is_recorded_either() {
+    // The restart failed, and so did the write of the old pair: `server.toml` has the new one. Nothing is recorded,
+    // so that saving the pair again writes it, restarts the node and records it.
+    let w = World::new();
+    let s = ready(&w);
+    let in_force = w.saved().hub.expect("hub");
+    w.host.script().set_web_access = VecDeque::from([Ok(()), Err(SetupError::new(SetupErrorCode::HubFailed)), Ok(())]);
+    w.host.script().restart = VecDeque::from([Err(SetupError::new(SetupErrorCode::HubFailed)), Ok(())]);
+    assert_eq!(
+        s.change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY])),
+        Err(CommandError::Failed)
+    );
+    assert_eq!(w.saved().hub.expect("hub"), in_force);
+    s.change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY]))
+        .expect("restarted");
+    assert_eq!(s.configured_web_origin().as_deref(), Some(OTHER_ORIGIN));
+
+    // A cloud made before the app wrote a pair has none to put back: nothing is recorded, as above.
+    let w = World::new();
+    let s = ready(&w);
+    s.commit(|r| {
+        if let Some(hub) = r.hub.as_mut() {
+            hub.web_access = None;
+        }
+    })
+    .expect("recorded");
+    let in_force = w.saved().hub.expect("hub");
+    w.host.script().restart = VecDeque::from([Err(SetupError::new(SetupErrorCode::HubFailed))]);
+    let before = w.host.calls().len();
+    assert_eq!(
+        s.change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY])),
+        Err(CommandError::Failed)
+    );
+    assert_eq!(since_ready(&w, before).len(), 3, "written, read, the restart failed");
+    assert_eq!(w.saved().hub.expect("hub"), in_force);
 }
 
 #[test]
