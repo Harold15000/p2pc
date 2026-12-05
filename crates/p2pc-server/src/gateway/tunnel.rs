@@ -44,6 +44,8 @@ pub(super) async fn handle(inner: Arc<Inner>, conn: Connection) {
     // Admitted, still with no credential (each request carries its own key), R-17: twice the cap's streams, so that a
     // stream beyond the cap still opens and is refused at once (below) instead of waiting for QUIC credit, and the
     // window of two streams, so that a request moves at a stream's pace while the peer can make the hub keep little.
+    // That window is the whole connection's: two streams the hub cannot pass on (a port connection whose service
+    // stopped reading) fill it, and the connection's other streams wait for them. Only that peer's connection waits.
     let cap = u32::try_from(inner.limits.http_streams_per_connection).unwrap_or(u32::MAX);
     p2pc_net::widen(&conn, cap.saturating_mul(2), UNAUTHENTICATED.window_of(2));
     let per_connection = Arc::new(Semaphore::new(inner.limits.http_streams_per_connection));

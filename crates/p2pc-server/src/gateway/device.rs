@@ -388,7 +388,9 @@ enum Phase {
 /// - in every phase, a write that makes no progress (the device does not read) ends the stream after the keep-alive
 ///   limit, or `port_idle` once upgraded, counted from the first write that could not progress; a write that
 ///   progresses resets it (R-8). hyper does not read a stream mid-response when half-close is allowed, and the
-///   router's limits end with the response head, so nothing else bounds a response the device never reads.
+///   router's limits end with the response head, so nothing else bounds a response the device never reads. A device
+///   that reads a little before each limit keeps its stream, as a port connection with a byte now and then does
+///   (§6.3's limits are idle limits): it holds a slot of its own budget, which its revocation gives back.
 ///
 /// The slot is given back when this value is dropped, which for an upgraded stream is when whoever holds the upgraded
 /// connection drops it.
