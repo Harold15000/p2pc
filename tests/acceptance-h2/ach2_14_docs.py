@@ -30,7 +30,8 @@ AUTOMATED = (
     "docs/beta-guide.md covers each topic the spec lists (with the app's own words) plus joining a second PC and how to "
     "report a problem, and states the free space that the app's disk arithmetic asks for; docs/self-hosting.md covers "
     "the web app and the relay; SECURITY.md has its H2 section and its known limits; every button and message the "
-    "guides quote is still in the app's sources; every relative link of both guides resolves",
+    "guides quote is still in the app's sources; every relative link of both guides resolves, to its heading when it "
+    "names one",
 )
 
 BETA_GUIDE = "docs/beta-guide.md"
@@ -193,6 +194,8 @@ _TEST_DIRS = {"tests", "__tests__", "testing"}
 _RUST_TEST_ITEM = re.compile(r"^([ \t]*)#\[cfg\(test\)\]\n(?:\1#\[[^\n]*\]\n)*\1[^\n;{]*\{\n.*?^\1\}$", re.M | re.S)
 
 _LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 
 PROTOCOLS = (
     Protocol(
@@ -310,16 +313,38 @@ def _quotes_the_app(c: h2core.CheckScope, repo: Path, quoted: dict) -> None:
     c.require(not problems, "; ".join(problems))
 
 
+def _anchors(doc: Path) -> set[str]:
+    """The anchors GitHub gives the headings of the Markdown file ``doc``: lower case, punctuation dropped, spaces as
+    hyphens, and "-1", "-2"… after a name seen before. A "#" line inside a fenced code block is no heading."""
+    counts: dict[str, int] = {}
+    anchors: set[str] = set()
+    fenced = False
+    for line in doc.read_text(encoding="utf-8").splitlines():
+        if _FENCE.match(line):
+            fenced = not fenced
+            continue
+        heading = None if fenced else _HEADING.match(line)
+        if heading:
+            slug = re.sub(r"[^\w\- ]", "", heading.group(1).lower()).replace(" ", "-")
+            n = counts.get(slug, 0)
+            counts[slug] = n + 1
+            anchors.add(slug if n == 0 else f"{slug}-{n}")
+    return anchors
+
+
 def broken_links(repo: Path, rel: str) -> list[str]:
-    """The relative links of the Markdown file ``rel`` whose target is not a file or folder of ``repo``."""
+    """The relative links of the Markdown file ``rel`` that point to no file or folder of ``repo``, or to a heading
+    that the Markdown file they point to does not have."""
     doc = repo / rel
     broken = []
     for target in _LINK_RE.findall(doc.read_text(encoding="utf-8")):
-        if re.match(r"^[a-z][a-z0-9+.-]*:", target) or target.startswith("#"):
-            continue  # a URL, mailto:, or an anchor of this page
-        path = target.split("#", 1)[0]
-        resolved = (doc.parent / path).resolve()
+        if re.match(r"^[a-z][a-z0-9+.-]*:", target):
+            continue  # a URL or mailto:
+        path, _, anchor = target.partition("#")
+        resolved = (doc.parent / path).resolve() if path else doc.resolve()
         if not resolved.is_relative_to(repo.resolve()) or not resolved.exists():
+            broken.append(target)
+        elif anchor and resolved.suffix == ".md" and resolved.is_file() and anchor not in _anchors(resolved):
             broken.append(target)
     return broken
 

@@ -93,7 +93,8 @@ phones and PCs lose it while it restarts.
 **After a change of the address, pair your phones again.** A phone's key belongs to the address it was paired with
 (browsers keep data per address), so a phone paired with the old address cannot use the new one. The desktop app pairs
 phones only during its first run, so pair them with the command-line client: on the hub PC, with an admin key,
-`p2pc devices pair` prints a pairing link and, on a terminal, its QR code ([`docs/cli.md`](cli.md)).
+`p2pc devices pair` prints a pairing link and, on a terminal, its QR code (see
+[`p2pc devices pair`](cli.md#p2pc-devices-pair---scopes-scope---cap-units---image-pattern) in the command-line guide).
 
 The PCs that joined your cloud took the hub's relay list of that time with their join. After a change of the relays,
 check on each of them that the P2PC window still says **Sharing**.

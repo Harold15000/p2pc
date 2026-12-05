@@ -1663,15 +1663,36 @@ class DocsCheck(unittest.TestCase):
         )
 
     def test_only_relative_links_that_resolve_nowhere_in_the_repo_are_broken(self):
-        (self.repo / "docs" / "other.md").write_text("x\n", encoding="utf-8")
+        (self.repo / "docs" / "other.md").write_text("# Part\n", encoding="utf-8")
         # It exists, but outside the checkout: a link to it would break in the repository.
         (self.repo.parent / "outside.md").write_text("x\n", encoding="utf-8")
         (self.repo / "docs" / "guide.md").write_text(
+            "# Here\n\n"
             "[a](other.md) [b](other.md#part) [c](../SECURITY.md) [d](#here) [e](https://example.invalid/x)\n"
             "[f](mailto:someone@example.invalid) [g](missing.md) [h](../../outside.md) [i](../docs/)\n",
             encoding="utf-8",
         )
         self.assertEqual(self.docs.broken_links(self.repo, "docs/guide.md"), ["missing.md", "../../outside.md"])
+
+    def test_a_link_to_a_heading_that_does_not_exist_is_broken(self):
+        # GitHub's anchors: lower case, punctuation dropped, spaces as hyphens, "-1" for the second heading of a name.
+        # A "#" line inside a code block is no heading.
+        (self.repo / "docs" / "cli.md").write_text(
+            "# The `p2pc` command line\n\n```sh\n# not a heading\n```\n\n"
+            "### `p2pc devices pair [--scopes SCOPE,…] [--cap UNITS]`\n\n## Examples\n\n## Examples\n",
+            encoding="utf-8",
+        )
+        (self.repo / "docs" / "guide.md").write_text(
+            "## 6. Add a second PC\n\n"
+            "[a](cli.md#the-p2pc-command-line) [b](cli.md#p2pc-devices-pair---scopes-scope---cap-units) "
+            "[c](cli.md#examples-1) [d](#6-add-a-second-pc) [e](cli.md#not-a-heading) [f](cli.md#devices-pair) "
+            "[g](#add-a-second-pc) [h](cli.md#examples-2)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.docs.broken_links(self.repo, "docs/guide.md"),
+            ["cli.md#not-a-heading", "cli.md#devices-pair", "#add-a-second-pc", "cli.md#examples-2"],
+        )
 
 
 class RepoCoverage(unittest.TestCase):
