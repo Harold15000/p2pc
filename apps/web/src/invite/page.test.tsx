@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { invitePage } from "../pages/invite.page";
+import { page as invitePage } from "../pages/invite.page";
 import { page as pairPage } from "../pages/pair.page";
 import { HOSTILE, IPHONE, type MountOptions, type Mounted, mountApp } from "./harness";
 import { holdPendingInvite, takePendingInvite } from "./pending";
@@ -24,7 +24,7 @@ let logged: string[];
 async function open(options: Partial<MountOptions> = {}): Promise<Mounted> {
   app = await mountApp({
     hub,
-    pages: { pair: { page: pairPage }, invite: { page: invitePage(() => now) } },
+    pages: { pair: { page: pairPage }, invite: { page: invitePage } },
     route: "/invite",
     ...options,
   });
@@ -292,33 +292,31 @@ describe("/invite with a hostile hub or a hostile PC", () => {
     expect(hub.tokens).toEqual([]);
   });
 
-  it("an expired invite is not sent at all", async () => {
-    const link = pc.link();
+  it("an invite that is over on the phone's clock alone is used: the hub's clock decides (§5.4 step 3)", async () => {
+    // The clocks of the hub and of the new PC are years behind this phone's.
+    now = Date.UTC(2020, 0, 1);
+    pc = hub.newPc();
+    expect(pc.expiresAt * 1000).toBeLessThan(Date.now());
     await open();
-    now = pc.expiresAt * 1000;
-    paste(link);
-    await failure("This invite expired");
-    expect(sent()).toEqual([]);
-    expect(pc.messages).toEqual([]);
+    paste(pc.link());
+    await awaitingApproval();
+    expect(hub.approve()).toBe(true);
+    await app.until(() => app.text().includes("Tap Join on the new PC only if"), "the hub phrase");
+    expect(phrase()).toEqual(hubPhraseOf(hub.nodeId, pc));
+    expectNoSecret();
   });
 
-  it("an expired invite that a link carried is not offered", async () => {
+  it("an expired invite that a link carried: the page asks, and the hub refuses it", async () => {
     holdPendingInvite(pc.invite());
     now = pc.expiresAt * 1000;
-    await open();
-    await failure("This invite expired");
-    expect(app.has("Add this PC")).toBe(false);
-    expect(sent()).toEqual([]);
-  });
-
-  it("an invite that expires while the page asks is not sent", async () => {
-    holdPendingInvite(pc.invite());
     await open();
     await app.until(() => app.has("Add this PC"), "the question");
-    now = pc.expiresAt * 1000;
-    app.button("Add this PC").click();
-    await failure("This invite expired");
     expect(sent()).toEqual([]);
+    app.button("Add this PC").click();
+    await failure("Your hub did not accept this invite");
+    expect(sent()).toEqual(["POST /v1/nodes/join-requests"]);
+    expect(hub.joinRequests).toEqual([]);
+    expect(pc.messages).toEqual([]);
   });
 
   it("an expired invite on the hub's clock: the hub refuses, and the PC is never dialled", async () => {

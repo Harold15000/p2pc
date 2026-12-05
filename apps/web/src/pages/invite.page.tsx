@@ -37,7 +37,7 @@ type View =
 /** After these, the session's own state may have changed: the shell asks the hub again and says what it finds. */
 const SESSION_PROBLEMS: ReadonlySet<JoinProblem> = new Set(["hub_unreachable", "blocked", "failed"]);
 
-function InvitePage({ app, clock }: PageProps & { clock: () => number }): JSX.Element {
+function InvitePage({ app }: PageProps): JSX.Element {
   const latest = useRef(app);
   latest.current = app;
   const flow = useRef<JoinFlow | null>(null);
@@ -53,7 +53,6 @@ function InvitePage({ app, clock }: PageProps & { clock: () => number }): JSX.El
         return session.join(invite);
       },
       allowedRelays: app.build.relays,
-      now: clock,
     }),
     [],
   );
@@ -330,10 +329,4 @@ function Joining(props: { state: JoinState; onRetry(): void; onStartAgain(): voi
   }
 }
 
-/** The page, with the clock it reads an invite's expiry against. */
-export function invitePage(clock: () => number = () => Date.now()): PageDef {
-  const component = (props: PageProps): JSX.Element => <InvitePage app={props.app} clock={clock} />;
-  return { path: "/invite", title: "Add a PC", nav: 80, unpaired: true, component };
-}
-
-export const page: PageDef = invitePage();
+export const page: PageDef = { path: "/invite", title: "Add a PC", nav: 80, unpaired: true, component: InvitePage };

@@ -146,16 +146,6 @@ describe("decodeInvite (as p2pc-proto's Invite::decode)", () => {
   });
 });
 
-describe("Invite.isExpired", () => {
-  it("counts the invite as expired from its expiry on, as p2pc-proto does", () => {
-    const result = decodeInvite(VECTOR);
-    if (!result.ok) throw new Error(result.error);
-    expect(result.invite.isExpired(1_899_999_999_999)).toBe(false);
-    expect(result.invite.isExpired(1_900_000_000_000)).toBe(true);
-    expect(result.invite.isExpired(1_900_000_000_001)).toBe(true);
-  });
-});
-
 describe("inviteFromScan", () => {
   it("takes the invite from the QR link, or a bare invite", () => {
     expect(inviteFromScan(`https://app.example.com/invite#${VECTOR}`)).toBe(VECTOR);

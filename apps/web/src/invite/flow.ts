@@ -2,15 +2,15 @@
 //
 // The phone's side of a phone-assisted join (H2 §5.4), for an invite the web app has scanned, been given by the
 // address (§5.4 step 2) or had pasted:
-// 1. check the invite before anything is sent: that it is one, that this build may use its relays (§9.5), and that it
-//    has not expired;
+// 1. check the invite before anything is sent: that it is one, and that this build may use its relays (§9.5);
 // 2. relay it to the hub as a join request (step 3);
 // 3. exchange the nonces with the new PC (step 4), after which the hub PC shows the request;
 // 4. wait for the approval on the hub PC (steps 5 and 6);
 // 5. hand the join token over to the new PC (step 6), and show the hub phrase that the PC shows too (step 7).
 // The transport takes the steps and keeps the invite's code, the listener nonce and the join token to itself; this
 // module decides what comes next and what a failure means for the person holding the phone. The hub decides
-// everything about the request: nothing here is a rule of its own, except that an expired invite is not sent.
+// everything about the request, the invite's expiry too, with its own clock (step 3): nothing here is a rule of its
+// own, and no clock is read. A phone whose clock is wrong can add a PC all the same.
 
 import { SessionBlocked } from "../hub/session";
 import { relaysAllowed } from "../pairing/relays";
@@ -22,8 +22,6 @@ export interface JoinEnv {
   join(invite: string): Promise<AssistedJoin>;
   /** This build's relay origins (its CSP `connect-src`). */
   allowedRelays: readonly string[];
-  /** The time, in milliseconds. */
-  now(): number;
 }
 
 /** Why a join did not go through. */
@@ -32,7 +30,7 @@ export type JoinProblem =
   | "not_an_invite"
   /** The new PC's listener is on a relay this build's CSP does not allow (§9.5). */
   | "relay_not_allowed"
-  /** The invite has expired: by its own expiry, or the new PC says so. */
+  /** The new PC says that its invite has expired. */
   | "expired"
   /** The hub could not be reached. */
   | "hub_unreachable"
@@ -85,14 +83,16 @@ export type JoinState =
 
 export type InviteCheck = { ok: true; invite: Invite } | { ok: false; problem: JoinProblem };
 
-/** Checks an invite before anything is sent: nothing leaves the phone for one that fails. */
-export function checkInvite(text: string, env: Pick<JoinEnv, "allowedRelays" | "now">): InviteCheck {
+/**
+ * Checks an invite before anything is sent: nothing leaves the phone for one that fails. Its expiry is not checked
+ * here: the hub refuses an expired invite with its own clock (§5.4 step 3), and the new PC with its own.
+ */
+export function checkInvite(text: string, env: Pick<JoinEnv, "allowedRelays">): InviteCheck {
   const decoded = decodeInvite(text);
   // A browser reaches the new PC's listener through a relay only (§5.4 step 1).
   if (!decoded.ok || decoded.invite.relays.length === 0) return { ok: false, problem: "not_an_invite" };
   const invite = decoded.invite;
   if (!relaysAllowed(invite.relays, env.allowedRelays)) return { ok: false, problem: "relay_not_allowed" };
-  if (invite.isExpired(env.now())) return { ok: false, problem: "expired" };
   return { ok: true, invite };
 }
 
@@ -247,11 +247,6 @@ export class JoinFlow {
     this.#running = true;
     try {
       if (this.#step === "request") {
-        // Checked again here: a first attempt may have failed some minutes ago.
-        if (this.#invite.isExpired(this.#env.now())) {
-          this.#step = "over";
-          return this.#set({ kind: "failed", problem: "expired", retry: false, hubPhrase: null });
-        }
         this.#set({ kind: "requesting" });
         const join = await this.#env.join(this.#invite.reveal());
         if (this.#cancelled) {

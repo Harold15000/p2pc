@@ -49,11 +49,6 @@ export class Invite {
     return this.#text;
   }
 
-  /** Whether the invite's own expiry has passed at `now` (milliseconds); equal counts as expired, as in p2pc-proto. */
-  isExpired(now: number): boolean {
-    return now >= this.expiresAt * 1000;
-  }
-
   toString(): string {
     return `Invite(listener ${this.listener})`;
   }

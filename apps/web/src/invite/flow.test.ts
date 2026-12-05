@@ -24,7 +24,7 @@ beforeEach(async () => {
   pc = hub.newPc();
   hub.addDevice(KEY);
   connection = await hub.open(KEY, { nodeId: hub.nodeId, relays: [...hub.relays] });
-  env = { join: (invite) => connection.join(invite), allowedRelays: ALLOWED, now: () => now };
+  env = { join: (invite) => connection.join(invite), allowedRelays: ALLOWED };
 });
 
 interface Watcher {
@@ -95,14 +95,10 @@ describe("checkInvite", () => {
     expect(checkInvite(pc.invite(), env)).toEqual({ ok: false, problem: "relay_not_allowed" });
   });
 
-  it("refuses an invite from its expiry on, without asking anyone", () => {
-    const text = pc.invite();
-    now = pc.expiresAt * 1000 - 1;
-    expect(checkInvite(text, env).ok).toBe(true);
-    now = pc.expiresAt * 1000;
-    expect(checkInvite(text, env)).toEqual({ ok: false, problem: "expired" });
-    expect(hub.requests).toEqual([]);
-    expect(pc.messages).toEqual([]);
+  it("does not judge an invite's expiry: the hub does, with its own clock (§5.4 step 3)", () => {
+    // Over on every clock there is.
+    pc.expiresAt = 1;
+    expect(checkInvite(pc.invite(), env).ok).toBe(true);
   });
 });
 
@@ -237,12 +233,11 @@ describe("JoinFlow with a hostile hub or a hostile PC", () => {
     expect(pc.taken).toBeNull();
   });
 
-  it("an expired invite: the hub's clock says so, and the new PC is never dialled", async () => {
+  it("an expired invite: it is sent, the hub's clock says so, and the new PC is never dialled", async () => {
     const text = pc.invite();
-    const { flow } = flowFor(text);
-    // The phone's clock is behind the hub's by more than the invite has left.
-    hub.now = () => pc.expiresAt * 1000 + 1;
-    expect(await flow.run()).toEqual({ kind: "failed", problem: "invite_refused", retry: false, hubPhrase: null });
+    now = pc.expiresAt * 1000 + 1;
+    expect(await failedAt(text)).toEqual({ kind: "failed", problem: "invite_refused", retry: false, hubPhrase: null });
+    expect(sent()).toEqual(["POST /v1/nodes/join-requests"]);
     expect(hub.joinRequests).toEqual([]);
     expect(pc.messages).toEqual([]);
   });
@@ -267,15 +262,15 @@ describe("JoinFlow with a hostile hub or a hostile PC", () => {
     expect(sent().at(-1)).toBe("DELETE /v1/nodes/join-requests/jr_1");
   });
 
-  it("an invite that expires while the page waits is not sent again", async () => {
-    pc.reachable = false;
+  it("an invite that expires before its request is tried again is the hub's to refuse", async () => {
+    hub.reachable = false;
     const { flow } = flowFor(pc.invite());
-    expect(await flow.run()).toMatchObject({ kind: "failed", problem: "pc_unreachable", retry: true });
-    await flow.cancel();
-    const { flow: again } = flowFor(pc.invite());
+    expect(await flow.run()).toMatchObject({ kind: "failed", problem: "hub_unreachable", retry: true });
+    hub.reachable = true;
     now = pc.expiresAt * 1000;
-    expect(await again.run()).toEqual({ kind: "failed", problem: "expired", retry: false, hubPhrase: null });
-    expect(hub.joinRequests).toHaveLength(1);
+    expect(await flow.run()).toEqual({ kind: "failed", problem: "invite_refused", retry: false, hubPhrase: null });
+    expect(hub.joinRequests).toEqual([]);
+    expect(pc.messages).toEqual([]);
   });
 
   it("a hub nonce that is not one never reaches the new PC", async () => {
