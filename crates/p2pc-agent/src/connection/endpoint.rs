@@ -266,6 +266,8 @@ impl IrohConnector {
             port: 0,
             // No ALPN: the agent accepts nothing (SI-12).
             alpns: Vec::new(),
+            // It accepts no connection, so it keeps the library's QUIC limits; only the hub's own are set (R-17).
+            limits: None,
         };
         let ep = p2pc_net::bind_endpoint(self.secret.clone(), &spec)
             .await

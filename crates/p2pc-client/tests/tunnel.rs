@@ -490,6 +490,7 @@ async fn accept_and_close_server() -> (iroh::Endpoint, Arc<AtomicUsize>) {
         )],
         port: 0,
         alpns: vec![p2pc_proto::PROTOCOL_ALPN_HTTP.to_vec()],
+        limits: None,
     };
     let ep = p2pc_net::bind_endpoint(iroh::SecretKey::generate(), &spec)
         .await

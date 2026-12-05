@@ -136,6 +136,7 @@ async fn si12_runtime_the_running_agent_opens_only_its_iroh_udp_sockets() {
         addrs: loopback.clone(),
         port: 0,
         alpns: vec![PROTOCOL_ALPN_AGENT.to_vec()],
+        limits: None,
     };
     let server = bind_endpoint(SecretKey::generate(), &spec).await.unwrap();
     let server_addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);

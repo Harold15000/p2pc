@@ -89,6 +89,19 @@ jobs:
           package-manager-cache: false
       - run: apps/web/check.sh
 
+  # H2 spec §8, §9.6 and §14.1: the desktop app crate's gates (apps/desktop/check.sh): fmt, clippy, the tests (among
+  # them SI-H2-15's in update/artifact.rs and SI-H2-22's in update/web.rs) and cargo-deny on its own lock file. The
+  # crate is its own workspace, outside every job above. Without `--app` nothing builds the Tauri glue, so no webview
+  # toolkit is installed. cargo-deny is the version the script's flags were written for.
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: cargo install --locked cargo-deny --version 0.20.2
+      - run: apps/desktop/check.sh
+
   # The web app with its WebAssembly module (scripts/build-web.sh), built twice from clean target dirs and compared
   # byte for byte: the same commit gives the same apps/web/dist and web-manifest.json (H2 §9.6). The C parts of `ring`
   # need clang for wasm32: ubuntu-latest ships it.

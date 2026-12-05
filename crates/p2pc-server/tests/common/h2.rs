@@ -26,7 +26,6 @@ use p2pc_proto::{PROTOCOL_ALPN_DEVICE, PROTOCOL_ALPN_PAIR};
 use p2pc_server::app::AppState;
 use p2pc_server::clock::Clock;
 use p2pc_server::config::Config;
-use p2pc_server::gateway::endpoint::bind;
 use p2pc_server::gateway::{EndpointOptions, Gateway, GatewayConfig, GatewayLimits};
 use p2pc_server::store;
 use serde_json::Value;
@@ -42,6 +41,46 @@ pub const ORIGIN: &str = "https://app.example.invalid";
 
 /// The QUIC close code of a connection the hub closes with no detail (H1: "closed by the server").
 pub const CLOSE_BY_SERVER: u64 = 1;
+
+/// A client endpoint, bound as the agent and the app bind theirs: loopback, no relays, no ALPN accepted, and the
+/// library's QUIC limits. Only the hub's own endpoint has limits of its own (R-17).
+pub async fn client_endpoint(key: &SecretKey) -> Endpoint {
+    client_endpoint_with(key, None).await
+}
+
+/// [`client_endpoint`] that grants the hub `limits` instead of the library's: a client that takes only so much of
+/// what the hub sends before it reads.
+pub async fn client_endpoint_with(key: &SecretKey, limits: Option<p2pc_net::PeerLimits>) -> Endpoint {
+    let spec = p2pc_net::BindSpec {
+        relay_mode: iroh::RelayMode::Disabled,
+        addrs: EndpointOptions::loopback_without_relays().bind,
+        port: 0,
+        alpns: Vec::new(),
+        limits,
+    };
+    p2pc_net::bind_endpoint(key.clone(), &spec)
+        .await
+        .expect("a client endpoint")
+}
+
+/// Polls `fut` once: its output if it is ready without hearing from the peer.
+pub fn now<F: Future>(fut: F) -> Option<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(fut).poll(&mut cx) {
+        std::task::Poll::Ready(out) => Some(out),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// Writes to `send` until the peer's flow control stops it, without waiting for the peer: what it granted.
+pub fn fill(send: &mut SendStream) -> usize {
+    let chunk = [0u8; 1024];
+    let mut sent = 0;
+    while let Some(written) = now(send.write(&chunk)) {
+        sent += written.expect("a write");
+    }
+    sent
+}
 
 /// A hub: the app state and its gateway on loopback.
 pub struct Hub {
@@ -215,9 +254,17 @@ pub struct Peer {
 
 impl Peer {
     pub async fn connect(addr: EndpointAddr, key: &SecretKey, alpn: &[u8]) -> Result<Peer, String> {
-        let ep = bind(key.clone(), &EndpointOptions::loopback_without_relays())
-            .await
-            .expect("a client endpoint");
+        Self::connect_with(addr, key, alpn, None).await
+    }
+
+    /// [`Peer::connect`] from an endpoint that grants the hub `limits` ([`client_endpoint_with`]).
+    pub async fn connect_with(
+        addr: EndpointAddr,
+        key: &SecretKey,
+        alpn: &[u8],
+        limits: Option<p2pc_net::PeerLimits>,
+    ) -> Result<Peer, String> {
+        let ep = client_endpoint_with(key, limits).await;
         match tokio::time::timeout(WAIT, ep.connect(addr, alpn)).await {
             Ok(Ok(conn)) => Ok(Peer { ep, conn }),
             Ok(Err(e)) => Err(e.to_string()),

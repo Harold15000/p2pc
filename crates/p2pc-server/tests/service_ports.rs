@@ -14,13 +14,17 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use common::ports::{Act, CHAT_PORT, Wire, World, eventually, plain_service, template_service};
+use common::h2::Peer;
+use common::ports::{Act, CHAT_PORT, WAIT, Wire, World, eventually, plain_service, template_service};
 use common::{DeviceLimits, Resp, assert_problem, second_account};
 use iroh::SecretKey;
+use p2pc_net::PeerLimits;
+use p2pc_proto::PROTOCOL_ALPN_DEVICE;
 use p2pc_proto::api::{DEVELOPER_DEVICE_PROFILE, PHONE_PROFILE, Principal, Scope};
 use p2pc_proto::ids::{DeviceId, JobId};
 use p2pc_proto::protocol::ServerMsg;
@@ -952,4 +956,72 @@ async fn revoking_a_device_closes_its_port_connections() {
     // A device that is revoked gets nothing more.
     let again = w.device(&key).await;
     again.closed_not_paired().await;
+}
+
+/// R-17: **port clients that never read leave the agent's control stream flowing**. A relayed connection whose client
+/// stopped reading leaves up to a stream window of the service's bytes unread in the hub, on the agent's connection,
+/// which must have room for all of them and for the agent's own streams. Here 48 of them, from three devices (16
+/// each): more than the 32 that fill a window sized for the agent's own streams alone. While the service writes into
+/// each without end, every heartbeat of the agent comes back, until each port stream holds what the hub grants it;
+/// then the agent's `JobFinished` still ends the service.
+#[tokio::test]
+async fn port_clients_that_never_read_leave_the_agents_control_stream_flowing() {
+    let mut w = World::start().await;
+    let (job, lease, epoch) = w.running(w.owner(), plain_service()).await;
+    // Each client lets the hub send 64 KiB on a stream before it reads, and reads nothing after its `101`.
+    let client = PeerLimits {
+        bidi_streams: 0,
+        stream_window: 64 * 1024,
+        connection_window: 4 * 1024 * 1024,
+    };
+    // What the service gets through on a stream whose client stopped: the client's 64 KiB less the `101` sent first
+    // (1 KiB is plenty), then the hub's 512 KiB less the 64 KiB that QUIC may still hold back (it announces credit
+    // once an eighth of the window is due).
+    let full_at = (64 - 1 + 512 - 64) * 1024;
+    let full = Arc::new(AtomicUsize::new(0));
+    // The service writes once every connection is open: the agent answers each `PortOpen` on the same connection.
+    let gate = Arc::new(Semaphore::new(0));
+    w.node.service.set(Act::Flood {
+        gate: gate.clone(),
+        full_at,
+        full: full.clone(),
+    });
+    let mut peers = Vec::new();
+    let mut wires = Vec::new();
+    for _ in 0..3 {
+        let key = SecretKey::generate();
+        w.add_device(&key, &[Scope::Admin], DeviceLimits::default()).await;
+        let peer = Peer::connect_with(w.fleet.addr(), &key, PROTOCOL_ALPN_DEVICE, Some(client))
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            let mut wire = Wire::stream(&peer).await;
+            wire.upgraded(job, CHAT_PORT, None).await;
+            wires.push(wire);
+        }
+        peers.push(peer);
+    }
+    gate.add_permits(wires.len());
+    // The agent keeps talking while the hub fills up: every heartbeat comes back, also the first one sent once each
+    // port stream holds all it can. 48 streams cannot all get there within 32 windows: such a connection fills up,
+    // its control stream included.
+    let filled = async {
+        loop {
+            let all = full.load(Ordering::SeqCst) == wires.len();
+            tokio::time::timeout(WAIT, w.node.agent.sync())
+                .await
+                .expect("the agent's heartbeat did not come back while its port clients read nothing");
+            if all {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(4 * WAIT, filled)
+        .await
+        .expect("the port streams did not fill up");
+    // A message about a lease gets through too.
+    tokio::time::timeout(WAIT, w.node.agent.finished(lease, epoch, 0, Vec::new()))
+        .await
+        .expect("the agent's JobFinished did not reach the hub");
+    assert_eq!(w.job(job).await["status"], "succeeded");
 }

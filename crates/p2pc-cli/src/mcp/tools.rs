@@ -823,15 +823,26 @@ struct StagedCopy {
     _dir: tempfile::TempDir,
 }
 
-/// Copies the descriptor to a new file in a private (0700) temporary directory, from its start, and checks that the
-/// copy has the hash that was announced: the bytes uploaded are the bytes that were hashed.
+/// Copies the descriptor to a new file in a private temporary directory, from its start, and checks that the copy has
+/// the hash that was announced: the bytes uploaded are the bytes that were hashed.
+///
+/// The directory is created with mode 0700 and the file with mode 0600 (R-10): no other local user can read the copy
+/// while it is uploaded, whatever the umask would grant them. Neither is ever wider, not even for a moment.
 #[cfg(unix)]
 fn stage(mut file: std::fs::File, size: u64, digest: &Sha256Digest) -> Result<StagedCopy, ReadError> {
     use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let dir = tempfile::Builder::new().prefix("p2pc-blob-").tempdir()?;
+    let dir = tempfile::Builder::new()
+        .prefix("p2pc-blob-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let path = dir.path().join("blob");
-    let mut out = std::fs::File::create(&path)?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
     file.seek(SeekFrom::Start(0))?;
     let again = read_exact_hashed(&mut file, size, Some(&mut out))?;
     out.flush()?;
@@ -947,4 +958,40 @@ fn cut_to_json_len(text: &str, max: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code: a panic is a test failure"
+)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// R-10 (S-3 of the H2 security pass): while `p2pc_blob_put` uploads its staged copy, no other local user can
+    /// read it. The staging directory is 0700 and the copy 0600, created so, whatever the umask grants to the group
+    /// and to others.
+    #[test]
+    fn the_staged_copy_of_an_upload_is_readable_by_its_user_only() {
+        let bytes = b"the bytes of a private file";
+        let size = bytes.len() as u64;
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(bytes).unwrap();
+        let digest = read_exact_hashed(&mut &bytes[..], size, None::<&mut std::fs::File>).unwrap();
+
+        let copy = stage(source, size, &digest).unwrap();
+
+        let dir = copy.path.parent().unwrap();
+        assert_eq!(mode(dir), 0o700, "the staging directory is {:o}", mode(dir));
+        assert_eq!(mode(&copy.path), 0o600, "the staged copy is {:o}", mode(&copy.path));
+        assert_eq!(std::fs::read(&copy.path).unwrap(), bytes);
+    }
 }

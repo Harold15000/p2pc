@@ -14,6 +14,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iroh::SecretKey;
@@ -84,6 +85,13 @@ pub enum Act {
     Silent,
     /// Tells the test a `PortOpen` arrived, and accepts it only once `gate` gives a permit.
     AckLate(Arc<Semaphore>),
+    /// Accepts the connection and, once `gate` gives a permit, writes toward the client without end, as fast as the
+    /// hub's flow control lets it. Counts in `full` the connections that got `full_at` bytes through.
+    Flood {
+        gate: Arc<Semaphore>,
+        full_at: usize,
+        full: Arc<AtomicUsize>,
+    },
 }
 
 /// One connection, as the fake service saw it until it ended.
@@ -286,6 +294,20 @@ async fn connection(mut send: SendStream, mut recv: RecvStream, service: Arc<Ser
         }
         Act::Silent => {
             let _ = write_frame(&mut send, &accepted).await;
+            drain(&mut recv, &mut bytes).await
+        }
+        Act::Flood { gate, full_at, full } => {
+            let _ = write_frame(&mut send, &accepted).await;
+            gate.acquire().await.expect("gate").forget();
+            let chunk = [0u8; 4096];
+            let mut written = 0;
+            // A write takes only what the hub granted: the count is what the hub let through.
+            while let Ok(n) = send.write(&chunk).await {
+                if written < full_at && written + n >= full_at {
+                    full.fetch_add(1, Ordering::SeqCst);
+                }
+                written += n;
+            }
             drain(&mut recv, &mut bytes).await
         }
         Act::Echo => {

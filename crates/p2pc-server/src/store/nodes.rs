@@ -231,11 +231,7 @@ fn decode(row: Row) -> Result<NodeRow, StoreError> {
         enrolled_via_token_id: parse_col(&token, "nodes.enrolled_via_token_id")?,
         created_at: from_ts(created, "nodes.created_at")?,
         deleted_at: from_ts_opt(deleted, "nodes.deleted_at")?,
-        approval: match approval.as_str() {
-            "approved" => NodeApproval::Approved,
-            "pending_approval" => NodeApproval::PendingApproval,
-            _ => return Err(StoreError::Corrupt("nodes.approval")),
-        },
+        approval: approval_col(&approval)?,
         enrolled_by: match (by_key, by_device) {
             (None, None) => None,
             (k, d) => Some(super::jobs::principal_cols(
@@ -245,6 +241,15 @@ fn decode(row: Row) -> Result<NodeRow, StoreError> {
             )?),
         },
     })
+}
+
+/// The `approval` column (H2 §5.5).
+fn approval_col(approval: &str) -> Result<NodeApproval, StoreError> {
+    match approval {
+        "approved" => Ok(NodeApproval::Approved),
+        "pending_approval" => Ok(NodeApproval::PendingApproval),
+        _ => Err(StoreError::Corrupt("nodes.approval")),
+    }
 }
 
 fn json<T: serde::Serialize>(value: &T) -> Result<String, StoreError> {
@@ -525,9 +530,27 @@ pub async fn disconnection_requeued(conn: &mut Conn, id: NodeId, now: OffsetDate
     Ok(())
 }
 
+/// What the `online` write of a session reads back from the node's row, in the same statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connected {
+    /// The owner's drain request (§8.4).
+    pub draining: bool,
+    /// Whether the node is approved or still waits for an `admin` (H2 §5.5): what its `Welcome` says.
+    pub approval: NodeApproval,
+}
+
+impl Connected {
+    fn decode((draining, approval): (i64, String)) -> Result<Self, StoreError> {
+        Ok(Self {
+            draining: draining != 0,
+            approval: approval_col(&approval)?,
+        })
+    }
+}
+
 /// After a `Hello`: stores the inventory, version and features, and marks the node `online` (or `draining`, when the
-/// owner drained it). Protocol side. Returns the node's `draining` flag when it is still live (exactly one row
-/// changed); `None` means it was deleted meanwhile, and the session answers `not_enrolled`.
+/// owner drained it). Protocol side. Returns the node's drain request and approval when it is still live (exactly one
+/// row changed); `None` means it was deleted meanwhile, and the session answers `not_enrolled`.
 pub async fn mark_online(
     conn: &mut Conn,
     id: NodeId,
@@ -535,11 +558,11 @@ pub async fn mark_online(
     agent_version: &str,
     features: &[String],
     now: OffsetDateTime,
-) -> Result<Option<bool>, StoreError> {
-    let draining: Option<i64> = sqlx::query_scalar(
+) -> Result<Option<Connected>, StoreError> {
+    let row: Option<(i64, String)> = sqlx::query_as(
         "UPDATE nodes SET inventory = ?, hostname = ?, agent_version = ?, features = ?, last_seen_at = ?, \
          state = CASE WHEN draining = 1 THEN 'draining' ELSE 'online' END \
-         WHERE id = ? AND deleted_at IS NULL RETURNING draining",
+         WHERE id = ? AND deleted_at IS NULL RETURNING draining, approval",
     )
     .bind(json(inventory)?)
     .bind(&inventory.hostname)
@@ -549,21 +572,21 @@ pub async fn mark_online(
     .bind(id.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(draining.map(|d| d != 0))
+    row.map(Connected::decode).transpose()
 }
 
-/// Marks a freshly enrolled node `online` (after `Join`). Protocol side. Returns its `draining` flag when it is
-/// still live (exactly one row changed), `None` when it was deleted.
-pub async fn mark_connected(conn: &mut Conn, id: NodeId, now: OffsetDateTime) -> Result<Option<bool>, StoreError> {
-    let draining: Option<i64> = sqlx::query_scalar(
+/// Marks a freshly enrolled node `online` (after `Join`). Protocol side. Returns its drain request and approval when
+/// it is still live (exactly one row changed), `None` when it was deleted.
+pub async fn mark_connected(conn: &mut Conn, id: NodeId, now: OffsetDateTime) -> Result<Option<Connected>, StoreError> {
+    let row: Option<(i64, String)> = sqlx::query_as(
         "UPDATE nodes SET last_seen_at = ?, state = CASE WHEN draining = 1 THEN 'draining' ELSE 'online' END \
-         WHERE id = ? AND deleted_at IS NULL RETURNING draining",
+         WHERE id = ? AND deleted_at IS NULL RETURNING draining, approval",
     )
     .bind(ts(now))
     .bind(id.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(draining.map(|d| d != 0))
+    row.map(Connected::decode).transpose()
 }
 
 /// What [`update_inventory`] found.

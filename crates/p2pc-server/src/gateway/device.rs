@@ -25,8 +25,9 @@
 //! - `device_stream_budget` streams in total, of which `device_stream_admin_reserve` only for `admin` devices
 //!   ([`super::limits::DeviceBudget`]). A stream over a cap is reset with [`STREAM_REFUSED`]; the connection stays;
 //! - the REST listener's slow-client limits on every stream (header, keep-alive idle; the body and whole-request
-//!   limits are layers of the router), and `port_idle_s` on an upgraded connection ([`DeviceIo`]). A stream holds its
-//!   slot for its whole life, an upgraded port connection or a log follow included.
+//!   limits are layers of the router), and `port_idle_s` on an upgraded connection ([`DeviceIo`]). A response the
+//!   device stops reading ends its stream once no write has progressed for the keep-alive limit (`port_idle_s` once
+//!   upgraded). A stream holds its slot for its whole life, an upgraded port connection or a log follow included.
 //!
 //! **A device is checked at connection time and on every request** ([`crate::auth::require_device`] re-reads its
 //! row), and its connections are closed actively: `DELETE /v1/devices/{id}` and the 2 s liveness sweep
@@ -57,6 +58,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
 use super::Inner;
+use super::endpoint::UNAUTHENTICATED;
 use super::hub::CLOSE_BY_SERVER;
 use super::limits::StreamSlot;
 use crate::auth::DeviceConnection;
@@ -211,11 +213,13 @@ impl Drop for ConnectionSlot<'_> {
 async fn serve(inner: &Inner, conn: &Connection, device: &DeviceRow, mut session: DeviceSession) {
     let device_id = device.device_id;
     let admin = device.scopes.contains(&Scope::Admin);
-    // A connection never needs more streams than its device may hold; the budget below is what decides. The
-    // protocol has no unidirectional stream.
+    // Checked (R-17): the window of as many streams as the device may hold, and twice that many streams, so that a
+    // stream beyond a cap of the budget below still opens and is refused (§6.3) instead of waiting for QUIC credit.
+    // Before the check the connection had the endpoint's limits for a peer it does not know. The protocol has no
+    // unidirectional stream.
     let per_device = u32::try_from(inner.device_budget.limits().streams_per_device).unwrap_or(u32::MAX);
-    conn.set_max_concurrent_bi_streams(VarInt::from_u32(per_device));
-    conn.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+    let window = UNAUTHENTICATED.window_of(per_device);
+    p2pc_net::widen(conn, per_device.saturating_mul(2), window);
     let limits = StreamLimits::of(&inner.state.config);
     let attach = DeviceConnection { device_id };
     loop {
@@ -301,6 +305,15 @@ impl StreamLimits {
             port_idle: Duration::from_secs(u64::from(config.services.port_idle_s)),
         }
     }
+
+    /// How long a write may make no progress in `phase` (the device does not read what the hub sends): the keep-alive
+    /// limit, as for a stream that sends nothing, and `port_idle` once upgraded.
+    fn write_stall(&self, phase: Phase) -> Duration {
+        match phase {
+            Phase::Upgraded => self.port_idle,
+            Phase::Head | Phase::Busy | Phase::Idle => self.idle,
+        }
+    }
 }
 
 /// What the service and the IO of one stream share: the requests being handled, and whether the stream was
@@ -369,9 +382,18 @@ enum Phase {
 /// One device stream as the IO of an HTTP/1.1 connection, with its deadlines and its slot of the device budget.
 ///
 /// It is [`crate::conn::ConnIo`]'s rule for a QUIC stream (head, busy, idle: see there for why hyper's own header
-/// timer is not used), plus what only a device stream has: once the service answers `101`, the stream is a port
-/// connection and the only limit is `port_idle` since the last byte read or written. The slot is given back when
-/// this value is dropped, which for an upgraded stream is when whoever holds the upgraded connection drops it.
+/// timer is not used), plus what only a device stream has:
+/// - once the service answers `101`, the stream is a port connection and its read limit is `port_idle` since the last
+///   byte read or written;
+/// - in every phase, a write that makes no progress (the device does not read) ends the stream after the keep-alive
+///   limit, or `port_idle` once upgraded, counted from the first write that could not progress; a write that
+///   progresses resets it (R-8). hyper does not read a stream mid-response when half-close is allowed, and the
+///   router's limits end with the response head, so nothing else bounds a response the device never reads. A device
+///   that reads a little before each limit keeps its stream, as a port connection with a byte now and then does
+///   (§6.3's limits are idle limits): it holds a slot of its own budget, which its revocation gives back.
+///
+/// The slot is given back when this value is dropped, which for an upgraded stream is when whoever holds the upgraded
+/// connection drops it.
 struct DeviceIo {
     send: SendStream,
     recv: RecvStream,
@@ -379,10 +401,14 @@ struct DeviceIo {
     limits: StreamLimits,
     phase: Phase,
     deadline: Pin<Box<Sleep>>,
+    /// When the write that cannot progress fails: armed by the first write that stalls, see [`DeviceIo::stalled`].
+    write_stall: Pin<Box<Sleep>>,
+    /// Whether a write stalled since the last write that progressed (so [`DeviceIo::write_stall`] is armed).
+    stalled: bool,
     /// [`StreamState::finished`] as of the last poll.
     seen_finished: usize,
-    /// Set when a deadline passed: every later read and write fails too, so both directions end.
-    timed_out: bool,
+    /// Why a deadline passed, once one did: every later read and write fails too, so both directions end.
+    timed_out: Option<&'static str>,
     _slot: StreamSlot,
 }
 
@@ -396,8 +422,10 @@ impl DeviceIo {
             limits,
             phase: Phase::Head,
             deadline: Box::pin(tokio::time::sleep(limits.header)),
+            write_stall: Box::pin(tokio::time::sleep(limits.idle)),
+            stalled: false,
             seen_finished: 0,
-            timed_out: false,
+            timed_out: None,
             _slot: slot,
         }
     }
@@ -431,25 +459,51 @@ impl DeviceIo {
         if self.deadline.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
         }
-        self.timed_out = true;
-        Poll::Ready(self.expired())
-    }
-
-    fn expired(&self) -> io::Error {
         let what = match self.phase {
             Phase::Head => "request headers not received in time",
             Phase::Upgraded => "port connection idle for too long",
             Phase::Busy | Phase::Idle => "keep-alive stream idle for too long",
         };
-        io::Error::new(io::ErrorKind::TimedOut, what)
+        Poll::Ready(self.time_out(what))
     }
+
+    /// A write could not progress: the device does not read. Fails once no write has progressed for the stall limit
+    /// of the phase the stall began in; on an upgraded stream, also at the `port_idle` deadline (no byte either way).
+    fn poll_write_stall(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
+        if !self.stalled {
+            self.stalled = true;
+            let after = self.limits.write_stall(self.phase);
+            self.write_stall.as_mut().reset(Instant::now() + after);
+        }
+        if self.write_stall.as_mut().poll(cx).is_ready() {
+            let what = match self.phase {
+                Phase::Upgraded => "port connection not read for too long",
+                Phase::Head | Phase::Busy | Phase::Idle => "response not read in time",
+            };
+            return Poll::Ready(self.time_out(what));
+        }
+        if self.phase == Phase::Upgraded {
+            return self.poll_deadline(cx);
+        }
+        Poll::Pending
+    }
+
+    /// Ends both directions: this read or write fails with `what`, and so does every later one.
+    fn time_out(&mut self, what: &'static str) -> io::Error {
+        self.timed_out = Some(what);
+        timed_out(what)
+    }
+}
+
+fn timed_out(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, what)
 }
 
 impl AsyncRead for DeviceIo {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.timed_out {
-            return Poll::Ready(Err(this.expired()));
+        if let Some(what) = this.timed_out {
+            return Poll::Ready(Err(timed_out(what)));
         }
         this.follow_service();
         let before = buf.filled().len();
@@ -487,22 +541,24 @@ impl AsyncRead for DeviceIo {
 impl AsyncWrite for DeviceIo {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.timed_out {
-            return Poll::Ready(Err(this.expired()));
+        if let Some(what) = this.timed_out {
+            return Poll::Ready(Err(timed_out(what)));
         }
         this.follow_service();
         match AsyncWrite::poll_write(Pin::new(&mut this.send), cx, buf) {
             Poll::Ready(Ok(written)) => {
-                if written > 0 && this.phase == Phase::Upgraded {
-                    this.arm(this.limits.port_idle);
+                if written > 0 {
+                    // Progress: the device reads again.
+                    this.stalled = false;
+                    if this.phase == Phase::Upgraded {
+                        this.arm(this.limits.port_idle);
+                    }
                 }
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            // A write that cannot progress on an upgraded stream is no byte either: the idle limit applies. Before
-            // an upgrade, the router's request limits bound a response the peer does not read.
-            Poll::Pending if this.phase == Phase::Upgraded => this.poll_deadline(cx).map(Err),
-            Poll::Pending => Poll::Pending,
+            // In every phase: the router's limits end with the response head, and hyper does not read mid-response.
+            Poll::Pending => this.poll_write_stall(cx).map(Err),
         }
     }
 

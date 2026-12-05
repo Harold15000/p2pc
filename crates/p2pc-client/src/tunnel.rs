@@ -128,6 +128,7 @@ impl EndpointPlan {
             addrs: self.bind.clone(),
             port: 0,
             alpns: Vec::new(),
+            limits: None,
         }
     }
 }

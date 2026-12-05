@@ -284,6 +284,7 @@ async fn bind(secret: SecretKey, hub: HubAddr, options: LinkOptions) -> Result<L
         port: 0,
         // The app accepts no connection (§10.4).
         alpns: Vec::new(),
+        limits: None,
     };
     // No address and no relay, or an address that went away between its selection and the bind: the hub cannot be
     // reached now.
