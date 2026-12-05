@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The exports that `apps/web/src/transport/wasm.ts` calls (its `WasmExports`): `pair`, and the classes
-//! `Connection`, `HttpResponse`, `ServicePort` and `Join`. Each call that waits returns a `Promise`; a rejection is a
-//! [`Failure`] as JSON, or a [`JoinFailure`] for a phone-assisted join. The class names avoid the browser's own
-//! (`Response`, `Request`), which the glue uses.
+//! `Connection`, `HttpResponse`, `Upload`, `ServicePort` and `Join`. Each call that waits returns a `Promise`; a
+//! rejection is a [`Failure`] as JSON, or a [`JoinFailure`] for a phone-assisted join. The class names avoid the
+//! browser's own (`Response`, `Request`), which the glue uses.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, SecretKey};
 use js_sys::{Promise, Uint8Array};
@@ -20,7 +22,7 @@ use p2pc_device::invite::{AssistedJoin, JoinError, JoinOptions, JoinParams};
 use p2pc_device::pair::{PairOptions, PairParams, pair as pair_with_hub};
 use p2pc_proto::ids::JobId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use url::Url;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
@@ -29,7 +31,7 @@ use zeroize::Zeroizing;
 use crate::closing::unless_closed;
 use crate::convert::{
     Failure, JoinFailure, decode_invite, decode_ticket, header_list, http_request, hub_addr, hub_json, join_step,
-    key_bytes, paired_json, phrase_words, relay_mode, server_info_json, status_name, status_of,
+    key_bytes, paired_json, phrase_words, relay_mode, server_info_json, status_name, status_of, upload_request,
 };
 
 /// How long closing an endpoint may take; iroh waits about 3 s at most for its peers, and a drop ends it too.
@@ -158,6 +160,24 @@ impl Connection {
                 .map_err(|error| device_rejection(&error))?;
             Ok(HttpResponse::new(response).into())
         })
+    }
+
+    /// Starts an upload (§7.5): a `POST` to `path` whose body of `length` bytes (a decimal number) the web app then
+    /// writes piece by piece, so that a large file is never in this module's memory at once. `headers` holds names
+    /// and values in turn; `Content-Length` is set here. The request is on its way when this returns, and the hub
+    /// may answer before the whole body is out. Throws an `invalid_request` failure for a request that cannot be
+    /// made.
+    pub fn upload(&self, path: String, headers: Vec<String>, length: String) -> Result<Upload, JsValue> {
+        let (pieces, request) = upload_request(&path, &headers, &length).map_err(|failure| rejection(&failure))?;
+        let client = self.client.clone();
+        let answer = future_to_promise(async move {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|error| device_rejection(&error))?;
+            Ok(HttpResponse::new(response).into())
+        });
+        Ok(Upload::new(pieces, answer))
     }
 
     /// Opens a connection to `port` of the service `job_id` (§7.4), and resolves with a `ServicePort`.
@@ -318,6 +338,65 @@ impl HttpResponse {
                 Err(error) => Err(body.fail(&error)),
             }
         })
+    }
+}
+
+/// An upload under way (§7.5): the web app writes the body piece by piece and reads the hub's answer.
+#[wasm_bindgen]
+pub struct Upload {
+    /// The way into the request's body; `None` once the upload was given up.
+    pieces: RefCell<Option<mpsc::Sender<Bytes>>>,
+    /// The hub's answer: the `Promise` of an `HttpResponse`.
+    answer: Promise,
+    closed: watch::Sender<bool>,
+}
+
+impl fmt::Debug for Upload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upload")
+            .field("closed", &*self.closed.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Upload {
+    fn new(pieces: mpsc::Sender<Bytes>, answer: Promise) -> Self {
+        Self {
+            pieces: RefCell::new(Some(pieces)),
+            answer,
+            closed: watch::Sender::new(false),
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl Upload {
+    /// Hands over the next piece of the body. Resolves with `true` once the request has room for another, which
+    /// sets the web app's pace to the hub's, and with `false` when the request takes no more of the body: the body
+    /// is out, the request has failed, or the upload was given up. `answer()` says which.
+    pub fn write(&self, piece: Vec<u8>) -> Promise {
+        let pieces = self.pieces.borrow().clone();
+        let closed = self.closed.subscribe();
+        future_to_promise(async move {
+            let Some(pieces) = pieces else {
+                return Ok(JsValue::FALSE);
+            };
+            let sent = unless_closed(&closed, pieces.send(Bytes::from(piece))).await;
+            Ok(JsValue::from_bool(matches!(sent, Some(Ok(())))))
+        })
+    }
+
+    /// Resolves with the hub's answer, an `HttpResponse`: once the whole body is out, or earlier when the hub
+    /// refuses the upload. Every call gives the same `Promise`.
+    pub fn answer(&self) -> Promise {
+        self.answer.clone()
+    }
+
+    /// Gives the upload up. A body that is not out yet fails its request (`request_body`); a piece that waits is
+    /// not sent.
+    pub fn abort(&self) {
+        self.pieces.borrow_mut().take();
+        self.closed.send_replace(true);
     }
 }
 

@@ -6,7 +6,8 @@ use std::str::FromStr;
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{CONTENT_LENGTH, HeaderName, HeaderValue, TRANSFER_ENCODING};
+use hyper::http::request::Builder;
 use hyper::{HeaderMap, Method, Request};
 use iroh::{RelayMode, RelayUrl};
 use p2pc_device::HubAddr;
@@ -18,8 +19,11 @@ use p2pc_proto::ids::AccountId;
 use p2pc_proto::invite::{CheckPhrase, Invite, InviteErrorCode};
 use p2pc_proto::pair::{EndpointKey, PairErrorCode, PairingTicket};
 use serde::Serialize;
+use tokio::sync::mpsc;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::upload::{PipedBody, piped};
 
 /// A failure, as the web app reads it (`apps/web/src/transport/wasm.ts`): a one-word `code`, and for some codes a
 /// field. It never carries a message: those could hold the hub's words, and the web app words its own.
@@ -299,8 +303,24 @@ pub(crate) fn decode_ticket(text: String) -> Result<PairingTicket, Failure> {
     PairingTicket::decode(&text).map_err(|_| Failure::invalid_input("ticket"))
 }
 
-/// The request the web app described: a path with its query (the connection decides which hub it reaches), and
-/// `headers` as names and values in turn. p2pc-device checks the rest.
+/// The head of a request the web app described: a path with its query (the connection decides which hub it
+/// reaches), and `headers` as names and values in turn. p2pc-device checks the rest.
+fn request_head(method: Method, path: &str, headers: &[String]) -> Result<Builder, Failure> {
+    let invalid = || Failure::new("invalid_request");
+    let (headers, odd) = headers.as_chunks::<2>();
+    if !path.starts_with('/') || !odd.is_empty() {
+        return Err(invalid());
+    }
+    let mut request = Request::builder().method(method).uri(path);
+    for [name, value] in headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+        let value = HeaderValue::from_str(value).map_err(|_| invalid())?;
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+/// The request the web app described, with its whole body.
 pub(crate) fn http_request(
     method: &str,
     path: &str,
@@ -308,20 +328,40 @@ pub(crate) fn http_request(
     body: Option<Vec<u8>>,
 ) -> Result<Request<Full<Bytes>>, Failure> {
     let invalid = || Failure::new("invalid_request");
-    let (headers, odd) = headers.as_chunks::<2>();
-    if !path.starts_with('/') || !odd.is_empty() {
-        return Err(invalid());
-    }
     let method = Method::from_bytes(method.as_bytes()).map_err(|_| invalid())?;
-    let mut request = Request::builder().method(method).uri(path);
-    for [name, value] in headers {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
-        let value = HeaderValue::from_str(value).map_err(|_| invalid())?;
-        request = request.header(name, value);
-    }
-    request
+    request_head(method, path, headers)?
         .body(Full::new(Bytes::from(body.unwrap_or_default())))
         .map_err(|_| invalid())
+}
+
+/// The request of an upload (H2 §7.5): a `POST` to `path` whose body of `length` bytes is sent piece by piece
+/// through the sender. `length` is a decimal number, as the web app writes a file's size: a file may be longer than
+/// the module's memory. `Content-Length` is set here from it (the hub refuses an upload without one), so a header of
+/// the web app that says how long the body is, or how it is encoded, is refused.
+pub(crate) fn upload_request(
+    path: &str,
+    headers: &[String],
+    length: &str,
+) -> Result<(mpsc::Sender<Bytes>, Request<PipedBody>), Failure> {
+    let invalid = || Failure::new("invalid_request");
+    // Digits only: `u64::from_str` alone would take a sign.
+    if length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let length = u64::from_str(length).map_err(|_| invalid())?;
+    let request = request_head(Method::POST, path, headers)?;
+    let sized = request
+        .headers_ref()
+        .is_some_and(|headers| headers.contains_key(CONTENT_LENGTH) || headers.contains_key(TRANSFER_ENCODING));
+    if sized {
+        return Err(invalid());
+    }
+    let (pieces, body) = piped(length);
+    let request = request
+        .header(CONTENT_LENGTH, HeaderValue::from(length))
+        .body(body)
+        .map_err(|_| invalid())?;
+    Ok((pieces, request))
 }
 
 /// Response headers as names and values in turn; a value that is not UTF-8 is read lossily.
@@ -749,6 +789,48 @@ mod tests {
             http_request("GET", "/", &["x".to_owned(), "bad\nvalue".to_owned()], None).map(|_| ()),
             invalid
         );
+    }
+
+    #[test]
+    fn an_upload_is_a_post_of_the_announced_length() {
+        let headers = ["x-p2pc-sha256", "ab", "content-type", "application/octet-stream"].map(String::from);
+        let (_pieces, request) = upload_request("/v1/blobs", &headers, "1048576").unwrap();
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(request.uri(), "/v1/blobs");
+        assert_eq!(request.headers()["content-length"], "1048576");
+        assert_eq!(request.headers()["x-p2pc-sha256"], "ab");
+        assert_eq!(request.headers()["content-type"], "application/octet-stream");
+        assert_eq!(request.body().size_hint().exact(), Some(1_048_576));
+        // A length is not bound by the module's memory, which holds 4 GiB at most.
+        let (_pieces, large) = upload_request("/v1/blobs", &[], "8589934592").unwrap();
+        assert_eq!(large.headers()["content-length"], "8589934592");
+        assert_eq!(large.body().size_hint().exact(), Some(8_589_934_592));
+    }
+
+    #[test]
+    fn an_upload_that_cannot_be_made_is_an_invalid_request() {
+        let invalid = Err(Failure::new("invalid_request"));
+        for length in ["", "-1", "+5", "1.5", "1e3", " 5", "5 ", "0x10", "18446744073709551616"] {
+            assert_eq!(
+                upload_request("/v1/blobs", &[], length).map(|_| ()),
+                invalid,
+                "{length:?}"
+            );
+        }
+        assert_eq!(upload_request("v1/blobs", &[], "1").map(|_| ()), invalid);
+        assert_eq!(
+            upload_request("/v1/blobs", &["odd".to_owned()], "1").map(|_| ()),
+            invalid
+        );
+        // The length is the announced one and the body is not chunked: the hub needs `Content-Length` (§7.5).
+        for name in ["content-length", "Content-Length", "transfer-encoding"] {
+            let headers = [name.to_owned(), "5".to_owned()];
+            assert_eq!(
+                upload_request("/v1/blobs", &headers, "5").map(|_| ()),
+                invalid,
+                "{name}"
+            );
+        }
     }
 
     #[test]
