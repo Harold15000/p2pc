@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
-use p2pc_proto::api::{AuditKind, Inventory};
+use p2pc_proto::api::{AuditKind, Inventory, NodeApproval};
 use p2pc_proto::auth::JoinToken;
 use p2pc_proto::ids::{AccountId, NodeId};
 use p2pc_proto::protocol::{
@@ -270,8 +270,13 @@ impl Online {
         }
     }
 
-    /// Marks the node online. `Some(draining)` while it is live, `None` when it was deleted.
-    async fn write(&self, inner: &Inner, node_id: NodeId, now: OffsetDateTime) -> Result<Option<bool>, StoreError> {
+    /// Marks the node online. Its drain request and approval while it is live, `None` when it was deleted.
+    async fn write(
+        &self,
+        inner: &Inner,
+        node_id: NodeId,
+        now: OffsetDateTime,
+    ) -> Result<Option<store::nodes::Connected>, StoreError> {
         let mut conn = inner.state.db.acquire().await?;
         match self {
             Online::Hello {
@@ -538,6 +543,11 @@ impl Drop for PerNodeSlot {
 /// The write also returns `draining`, read after `register`: a drain committed before it is in the result, one
 /// committed after it reaches the registration (buffered until `activate`).
 ///
+/// The approval is read back by the same write, so the `Welcome` says whether the node still waits for an `admin`
+/// (`pending_approval`, H2 §5.5, §6.1). An approval committed before the write is in the result; one committed after
+/// it sends `NodeApproved` once it commits (`POST /v1/nodes/{id}/approve`), which reaches this registration like a
+/// drain does, and goes out after the `Welcome`. Either way an agent that declared `approval` learns it.
+///
 /// **Lease reconciliation runs last** (T05 review), after `register`, the `online` write and `activate`, with the
 /// `running` list of the `Hello` (`None` after a `Join`, which has no leases). What a `Lost` the sweep decided before
 /// this session's `online` write does, depending on when the scheduler applies it (`Scheduler::node_offline`):
@@ -568,8 +578,8 @@ async fn session(
     let reg = inner
         .hub()
         .register(node.id, control.conn.clone(), control.tx.clone(), now);
-    let draining = match online.write(&inner, node.id, now).await {
-        Ok(Some(draining)) => draining,
+    let store::nodes::Connected { draining, approval } = match online.write(&inner, node.id, now).await {
+        Ok(Some(connected)) => connected,
         // Deleted: same answer as for any NodeId that is not enrolled, and no hub entry is left behind for the sweep
         // (so a deleted node never gets `Lost` after `Deleted`).
         Ok(None) => {
@@ -588,8 +598,8 @@ async fn session(
         account_id: node.account_id,
         heartbeat_interval_s: inner.state.config.nodes.heartbeat_interval_s,
         lease_ttl_s: inner.state.config.nodes.lease_ttl_s,
-        // H1 behaviour until node approval lands (H2 §5.5, T2-10).
-        pending_approval: false,
+        // The node's row, read after `register` (see above): an approval committed later sends `NodeApproved`.
+        pending_approval: approval == NodeApproval::PendingApproval,
     }];
     // The drain request survives reconnects.
     if draining {

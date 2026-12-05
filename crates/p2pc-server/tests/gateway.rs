@@ -20,10 +20,11 @@ use common::{T0, TestApp, inventory};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 
+use p2pc_proto::api::Scope;
 use p2pc_proto::auth::JoinToken;
 use p2pc_proto::ids::{LeaseId, NodeId};
 use p2pc_proto::protocol::{
-    AgentMsg, Load, MAX_FRAME_LEN, RunningLease, ServerMsg, decode_frame, read_frame_bytes, write_frame,
+    AgentMsg, Load, MAX_FRAME_LEN, RunningLease, ServerMsg, capability, decode_frame, read_frame_bytes, write_frame,
 };
 use p2pc_proto::{PROTOCOL_ALPN_AGENT, PROTOCOL_ALPN_HTTP};
 use p2pc_server::app::AppState;
@@ -123,9 +124,14 @@ impl Harness {
     }
 
     async fn token(&self, body: Value) -> JoinToken {
+        self.token_by(&self.app.admin, body).await
+    }
+
+    /// A join token minted by the API key `key`.
+    async fn token_by(&self, key: &str, body: Value) -> JoinToken {
         let r = self
             .app
-            .call(Method::POST, "/v1/nodes/join-tokens", Some(&self.app.admin), Some(body))
+            .call(Method::POST, "/v1/nodes/join-tokens", Some(key), Some(body))
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
         JoinToken::decode(r.json()["join_token"].as_str().unwrap()).unwrap()
@@ -236,11 +242,18 @@ impl Agent {
     }
 
     async fn hello(&mut self, version: &str, running: Vec<RunningLease>) {
+        self.hello_declaring(version, running, &[]).await;
+    }
+
+    /// A `Hello` that also declares the agent capabilities `extra`.
+    async fn hello_declaring(&mut self, version: &str, running: Vec<RunningLease>, extra: &[&str]) {
+        let mut features = vec!["lease_restrictions_v1".to_string()];
+        features.extend(extra.iter().map(|f| (*f).to_string()));
         self.send(&AgentMsg::Hello {
             agent_version: version.into(),
             inventory: inventory("node-1"),
             running,
-            features: vec!["lease_restrictions_v1".into()],
+            features,
         })
         .await;
     }
@@ -272,8 +285,17 @@ impl Agent {
     }
 
     async fn welcome(&mut self) -> NodeId {
+        self.welcome_with_approval().await.0
+    }
+
+    /// The node ID and `pending_approval` of the next frame, which must be a `Welcome`.
+    async fn welcome_with_approval(&mut self) -> (NodeId, bool) {
         match self.recv().await {
-            Some(ServerMsg::Welcome { node_id, .. }) => node_id,
+            Some(ServerMsg::Welcome {
+                node_id,
+                pending_approval,
+                ..
+            }) => (node_id, pending_approval),
             other => panic!("expected Welcome, got {other:?}"),
         }
     }
@@ -318,8 +340,9 @@ async fn join_enrolls_a_node_in_the_tokens_account() {
     else {
         panic!("no Welcome");
     };
-    // H1 behaviour until node approval lands (H2 §5.5).
+    // An `admin` API key's token carries the approval (H2 §5.5): the node is approved, and its Welcome says so.
     assert!(!pending_approval);
+    assert_eq!(h.node(node_id).await.approval, p2pc_proto::api::NodeApproval::Approved);
     assert_eq!(account_id, h.app.account_id);
     assert_eq!((heartbeat_interval_s, lease_ttl_s), (5, 60));
     assert_eq!(server_version, env!("CARGO_PKG_VERSION"));
@@ -348,6 +371,69 @@ async fn join_enrolls_a_node_in_the_tokens_account() {
     // A second Join on the same connection closes it.
     agent.join(&token, "node-1").await;
     agent.expect_closed().await;
+}
+
+/// R-16 (S-4 of the H2 security pass): `Welcome.pending_approval` says what the node's row says (H2 §5.5, §6.1, §8.8
+/// `join_pending`). A node enrolled with the token of a non-`admin` principal is told that it waits for approval,
+/// after its `Join` and after every `Hello`, until an `admin` approves it. Approved while connected, a node that
+/// declared `approval` is told `NodeApproved`, and its next `Welcome` says that it is approved.
+#[tokio::test]
+async fn a_pending_node_is_told_that_it_waits_for_approval_until_an_admin_approves_it() {
+    let mut h = start(test_limits()).await;
+    let joiner = h.app.key_with(&[Scope::NodesJoin]).await;
+    let token = h.token_by(&joiner, json!({})).await;
+    let key = SecretKey::generate();
+    let mut agent = h.agent(&key).await;
+    agent.join(&token, "waiting.example.invalid").await;
+    let (node_id, pending) = agent.welcome_with_approval().await;
+    assert!(pending, "the Welcome after the Join of a pending node");
+    assert_eq!(
+        h.node(node_id).await.approval,
+        p2pc_proto::api::NodeApproval::PendingApproval
+    );
+    h.connected(node_id).await;
+    agent.close().await;
+    h.disconnected(node_id).await;
+
+    // A reconnection is told the same while the row is pending. This agent declares `approval`.
+    let mut agent = h.agent(&key).await;
+    agent.hello_declaring("0.1.0", vec![], &[capability::APPROVAL]).await;
+    assert_eq!(
+        agent.welcome_with_approval().await,
+        (node_id, true),
+        "the Welcome after a Hello"
+    );
+    h.connected(node_id).await;
+
+    // An admin approves it while it is connected.
+    let r = h
+        .app
+        .call(
+            Method::POST,
+            &format!("/v1/nodes/{node_id}/approve"),
+            Some(&h.app.admin),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let told = agent.recv().await;
+    assert!(matches!(told, Some(ServerMsg::NodeApproved(_))), "{told:?}");
+    agent.close().await;
+    h.disconnected(node_id).await;
+
+    // From then on, every Welcome says approved.
+    for _ in 0..2 {
+        let mut agent = h.agent(&key).await;
+        agent.hello("0.1.0", vec![]).await;
+        assert_eq!(
+            agent.welcome_with_approval().await,
+            (node_id, false),
+            "the Welcome of an approved node"
+        );
+        h.connected(node_id).await;
+        agent.close().await;
+        h.disconnected(node_id).await;
+    }
 }
 
 /// SI-11: the row's expiry decides, never the payload's.
