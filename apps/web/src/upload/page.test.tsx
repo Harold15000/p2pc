@@ -448,6 +448,10 @@ describe("/transcribe: the job survives the tab (§9.4)", () => {
     expect(rows()[0]).toContain("at 2030-03-17T17:48:40.000Z");
     const times = [...app.root.querySelectorAll(".jobs time")].map((time) => time.getAttribute("datetime"));
     expect(times).toEqual(["2030-03-17T17:48:40.000Z", "2030-03-17T17:47:40.000Z", "2030-03-17T17:46:40.000Z"]);
+    // Each row's button says which transcription it opens, for whoever does not see the row around it.
+    const labels = [...app.root.querySelectorAll(".jobs li button")].map((button) => button.getAttribute("aria-label"));
+    expect(labels[2]).toBe("Open the transcription from at 2030-03-17T17:46:40.000Z");
+    expect(new Set(labels).size).toBe(3);
     expect(hub.requests.some((r) => r.path === "/v1/jobs?kind=batch&limit=100")).toBe(true);
     expect(app.text()).not.toContain("Not this device's.");
   });

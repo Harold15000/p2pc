@@ -631,7 +631,12 @@ function JobList(props: {
             <li key={job.id} aria-current={job.id === props.opened ? "true" : undefined}>
               <time dateTime={new Date(job.createdAt).toISOString()}>{props.formatTime(job.createdAt)}</time>
               <span class="job-state">{statusWord(job.status)}</span>
-              <button type="button" disabled={!props.canOpen} onClick={() => props.onOpen(job)}>
+              <button
+                type="button"
+                aria-label={`Open the transcription from ${props.formatTime(job.createdAt)}`}
+                disabled={!props.canOpen}
+                onClick={() => props.onOpen(job)}
+              >
                 Open
               </button>
             </li>
