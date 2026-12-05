@@ -370,14 +370,18 @@ describe("uploadBlob (H2 §7.5, §9.4)", () => {
   });
 
   it("does not take a hub's word that it stored a body it did not read", async () => {
+    const file = new TestFile(someBytes(4 * PIECE));
+    const digest = sha256Hex(file.bytes);
+    // Before it has read the body, the hub says what it says of a blob it stored: this digest and this size.
+    const stored = JSON.stringify({ sha256: digest, size: file.size });
     class Eager extends BlobHub {
       override uploadRefusal(): ReturnType<BlobHub["uploadRefusal"]> {
-        return bytesResponse(201, new TextEncoder().encode("{}"));
+        return bytesResponse(201, new TextEncoder().encode(stored));
       }
     }
     const { session: other } = await sessionWith(new Eager());
-    const file = new TestFile(someBytes(4 * PIECE));
-    const digest = sha256Hex(file.bytes);
     expect(await uploadBlob(other, file, digest, { pieceBytes: PIECE })).toEqual({ ok: false, problem: "failed" });
+    // The answer alone would do: only that the body did not go out speaks against it.
+    expect(file.sliceReads.length).toBeLessThan(4);
   });
 });
