@@ -57,7 +57,8 @@ const TIMER_VERSION: u64 = 1;
 /// More than [`TIMER_FILE`] ever holds.
 const TIMER_FILE_LIMIT: u64 = 4096;
 
-/// The agent's exit codes that mean this PC is not in the cloud any more: 7 (the hub removed it) and 8 (it left).
+/// The agent's exit codes that mean this PC is in no cloud: 7 (`not_enrolled`: the hub removed it) and 8 (its
+/// `agent.toml` names no cloud). After first run the way back is the same for both: "Join again".
 pub const REMOVED_EXIT_CODES: [u32; 2] = [7, 8];
 
 /// What the poll can look at, and the one thing it does.
