@@ -391,13 +391,13 @@ describe("JoinFlow with a hostile hub or a hostile PC", () => {
     expect((await run).kind).toBe("done");
   });
 
-  it("a device that the hub no longer knows ends the join", async () => {
+  it("a device that the hub no longer knows ends the join, and the shell's banner says why", async () => {
     const { flow, watcher } = flowFor(pc.invite());
     const run = flow.run();
     await watcher.reached("awaiting_approval");
     for (const device of hub.devices.values()) device.revoked = true;
     hub.approve();
-    expect(await run).toMatchObject({ kind: "failed", problem: "failed", retry: false });
+    expect(await run).toEqual({ kind: "failed", problem: "blocked", retry: false, hubPhrase: null });
     expect(hub.tokens).toEqual([]);
   });
 });

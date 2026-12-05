@@ -111,6 +111,9 @@ function hubFailure(error: DeviceError, step: Step): Failure {
     case "timeout":
     case "busy":
       return again("hub_unreachable");
+    // The hub no longer knows this device: the shell's banner says so once the session has asked.
+    case "not_paired":
+      return final("blocked");
     case "api":
       if (error.status === 403) return final("not_allowed");
       if (step === "request" && error.status === 422 && error.apiCode === "invalid_join_request") {

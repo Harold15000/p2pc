@@ -386,6 +386,9 @@ describe("/invite with a hostile hub or a hostile PC", () => {
     for (const device of hub.devices.values()) device.revoked = true;
     hub.approve();
     await app.until(() => app.text().includes("no longer paired"), "the shell's banner");
+    // The page points at the banner: starting again on the new PC would not help.
+    expect(app.text()).toContain("A PC cannot be added right now");
+    expect(app.text()).not.toContain("Adding the PC failed");
     expect(hub.tokens).toEqual([]);
     expect(pc.taken).toBeNull();
   });
