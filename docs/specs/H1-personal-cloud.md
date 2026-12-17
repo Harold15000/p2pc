@@ -507,6 +507,8 @@ stays small.
   - pool `mine`;
   - labels match;
   - when `gpu = 1`, a free GPU;
+  - every device in `resources.devices` offered by the node; devices are shared, never counted or reserved (H2
+    §11.6, added 2026-12-17, from a real pilot);
   - a sandbox driver available;
   - free capacity that covers the request: CPU, memory, GPUs **and disk** (`resources.disk_mb`).
 
@@ -669,6 +671,8 @@ The job cannot change any of these. They are built as an argv, never a shell str
 - `--name p2pc-<lease_id>`
 - with a GPU: `--device nvidia.com/gpu=<uuid>` on Linux. On WSL2, where the CDI spec only offers `all`, it is
   `--device nvidia.com/gpu=all`, used only when the node has exactly one offerable GPU (from E1 and E8)
+- with `resources.devices`: `--device=/dev/kvm:/dev/kvm:rw` for `kvm`, and no device for a job that did not ask (H2
+  §11.6, added 2026-12-17, from a real pilot)
 - then the image, `--`, and the command
 
 **Never:** `--privileged`, host network or namespaces, the Podman socket, or host paths beyond the three per-job
@@ -676,7 +680,7 @@ directories. The one exception is H2's persistent volumes (ADR-015): agent-creat
 hash, never a path from the JobSpec, mounted with `:U` (or `:idmap` only if a later H2 E11 run shows it works) only
 into service and template jobs of their account, size-limited, checked without following links before every mount
 and deleted without following links (H2 §11.1, §11.3, SI-H2-9), and nothing else (amended by O-16, H2 §4.3,
-2026-11-11).
+2026-11-11). Nor any device but the job's GPU and its own `resources.devices` (H2 §11.6, added 2026-12-17).
 
 ### Shim (`p2pc-shim`, static musl)
 
