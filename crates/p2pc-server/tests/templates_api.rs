@@ -66,6 +66,7 @@ impl NodeDirectory for OneGpuNode {
             NodeMatch {
                 matching_nodes: 1,
                 free_nodes: 1,
+                ..NodeMatch::default()
             }
         })
     }

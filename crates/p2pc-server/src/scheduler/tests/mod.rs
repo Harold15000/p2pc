@@ -152,6 +152,7 @@ impl Fx {
             scopes: vec![Scope::Admin],
             daily_unit_cap: None,
             allowed_images: None,
+            allowed_devices: Vec::new(),
             label: None,
             expires_at: None,
         };
@@ -257,6 +258,36 @@ impl Fx {
         nodes::mark_connected(&mut conn, id, self.now()).await.unwrap();
         self.link.connect(id);
         id
+    }
+
+    /// What a node's agent says about job devices (H2 §11.6): whether its `Hello` declared `job_devices`, and the
+    /// names in its `Inventory.devices`. Written as the gateway stores them: the features of the last `Hello`, and the
+    /// inventory through the store, then the node change that re-arms the offer cap (§8).
+    pub(crate) async fn set_devices(&self, node: NodeId, declared: bool, devices: &[&str]) {
+        let features: &[&str] = if declared {
+            &[p2pc_proto::protocol::capability::JOB_DEVICES]
+        } else {
+            &[]
+        };
+        sqlx::query("UPDATE nodes SET features = ? WHERE id = ?")
+            .bind(serde_json::json!(features).to_string())
+            .bind(node.to_string())
+            .execute(&self.db)
+            .await
+            .unwrap();
+        let mut conn = self.db.acquire().await.unwrap();
+        let row = nodes::by_id(&mut conn, node).await.unwrap().unwrap();
+        // The stored inventory, with the list as the agent sent it (the row read hides one without the capability).
+        let stored: String = sqlx::query_scalar("SELECT inventory FROM nodes WHERE id = ?")
+            .bind(node.to_string())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let mut inventory: p2pc_proto::api::Inventory = serde_json::from_str(&stored).unwrap();
+        inventory.devices = devices.iter().map(ToString::to_string).collect();
+        nodes::update_inventory(&mut conn, node, &inventory).await.unwrap();
+        drop(conn);
+        node_changed(&self.db, &Kick::default(), row.account_id).await;
     }
 
     pub(crate) async fn job_with(&self, spec: serde_json::Value) -> JobId {

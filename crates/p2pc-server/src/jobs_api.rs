@@ -221,6 +221,10 @@ fn parse_job_id(id: &str) -> Result<JobId, ApiError> {
 /// - The key's `allowed_images` must cover the normalized image (`403 image_not_allowed`), and its `daily_unit_cap`
 ///   must hold the estimate on top of what the key has reserved today, UTC (`402 cap_exceeded`; exactly at the cap is
 ///   allowed).
+/// - **Job devices** (H2 §11.6). `resources.devices` holds names from a closed list (only `kvm`); any other name is
+///   `422 unsupported_device`. Only a key with the `admin` scope, or one whose `allowed_devices` names the device,
+///   may ask (`403 job_device_not_allowed`); a paired device never may. The job then runs only on a node whose owner
+///   turned the device on.
 /// - **Idempotency.** The key comes from `idempotency_key` or the `Idempotency-Key` header (if both are given they
 ///   must be equal). The same key with the same request returns the existing job (`200`); with a different request,
 ///   `409 idempotency_conflict`. Two concurrent identical requests create one job. Idempotency keys are scoped to
@@ -239,9 +243,9 @@ fn parse_job_id(id: &str) -> Result<JobId, ApiError> {
         (status = 200, description = "This API key already used the idempotency key with the same request: the existing job.", body = Job),
         (status = 401, description = "Missing or invalid key, or the key was revoked or expired while the request was in flight.", content_type = "application/problem+json", body = Problem),
         (status = 402, description = "`cap_exceeded`: the job's estimate would exceed the key's daily unit cap.", content_type = "application/problem+json", body = Problem),
-        (status = 403, description = "`forbidden`: the key lacks `jobs:write`. `image_not_allowed`: the key's allowed images do not cover the image.", content_type = "application/problem+json", body = Problem),
+        (status = 403, description = "`forbidden`: the key lacks `jobs:write`. `image_not_allowed`: the key's allowed images do not cover the image. `job_device_not_allowed`: the caller may not ask for a device in `resources.devices` (H2 §11.6).", content_type = "application/problem+json", body = Problem),
         (status = 409, description = "`idempotency_conflict`: this API key already used the idempotency key with a different request. (Idempotency keys are scoped to the API key; another key reusing it gets its own job.)", content_type = "application/problem+json", body = Problem),
-        (status = 422, description = "Invalid job: `errors` lists each field. Codes: `validation_failed`, `unsupported_pool`, `too_large` (the job does not fit its `Lease` frame), `invalid_body`, `unknown_blob` (an `inputs` blob the caller's account does not hold), `inputs_exceed_disk` (blob inputs and inline files over `resources.disk_mb` minus 64 MiB).", content_type = "application/problem+json", body = Problem),
+        (status = 422, description = "Invalid job: `errors` lists each field. Codes: `validation_failed`, `unsupported_pool`, `too_large` (the job does not fit its `Lease` frame), `invalid_body`, `unknown_blob` (an `inputs` blob the caller's account does not hold), `inputs_exceed_disk` (blob inputs and inline files over `resources.disk_mb` minus 64 MiB), `unsupported_device` (a name in `resources.devices` outside the closed list).", content_type = "application/problem+json", body = Problem),
     )
 )]
 pub async fn create_job(
@@ -282,6 +286,11 @@ pub async fn create_job(
         && !image_allowed(patterns, &prepared.image)
     {
         return Err(ApiError::image_not_allowed(&prepared.spec.image));
+    }
+    // H2 §11.6 "Who may ask": the caller's current row decides here too, so a key whose list changed, or that was
+    // replaced, is judged as it is now. Before the idempotent replay: a caller that may no longer ask learns that.
+    if let Some(device) = caller.first_device_not_allowed(&prepared.spec.resources.devices) {
+        return Err(ApiError::job_device_not_allowed(device));
     }
     // A replay is answered before the cap: the job already exists and is already counted. Idempotency keys are
     // scoped to the principal (§7, H2 §5.6): only this key's or device's own jobs can answer, so a replay by another
@@ -687,7 +696,8 @@ pub async fn cancel_job(
 /// driver, enough offered capacity and GPUs) and `would_queue` says whether it would wait for room right now (no
 /// matching node is online, connected, not draining and with enough free capacity). With no matching node,
 /// `feasible` is false and `would_queue` true, with a `reason`; a job submitted anyway stays queued, because nothing
-/// expires in v0.1. When the request carries the idempotency key of a job this key already submitted with the same
+/// expires in v0.1. When the only thing missing is a job device no node offers (H2 §11.6), `reason` says which and
+/// how the owner of a node turns it on. When the request carries the idempotency key of a job this key already submitted with the same
 /// body, and that job is held in the queue after 10 failed offers (§8 "Offer cap"), `reason` is that job's reason.
 /// `units_per_hour` is the job's cost per hour, in milli-units.
 #[utoipa::path(
@@ -699,7 +709,7 @@ pub async fn cancel_job(
     responses(
         (status = 200, description = "The estimate.", body = Estimate),
         (status = 401, description = "Missing or invalid key.", content_type = "application/problem+json", body = Problem),
-        (status = 403, description = "`forbidden`: the key lacks `jobs:read`. `image_not_allowed`: the key may not run the image.", content_type = "application/problem+json", body = Problem),
+        (status = 403, description = "`forbidden`: the key lacks `jobs:read`. `image_not_allowed`: the key may not run the image. `job_device_not_allowed`: the caller may not ask for a device in `resources.devices` (H2 §11.6).", content_type = "application/problem+json", body = Problem),
         (status = 422, description = "Invalid job, as in `POST /v1/jobs`.", content_type = "application/problem+json", body = Problem),
     )
 )]
@@ -714,6 +724,11 @@ pub async fn estimate(
         && !image_allowed(patterns, &prepared.image)
     {
         return Err(ApiError::image_not_allowed(&prepared.spec.image));
+    }
+    // H2 §11.6 "Who may ask": the same rule as `POST /v1/jobs`, so an estimate never says a job is feasible that the
+    // caller could not submit.
+    if let Some(device) = p.first_device_not_allowed(&prepared.spec.resources.devices) {
+        return Err(ApiError::job_device_not_allowed(device));
     }
     let found = state.nodes.match_job(p.account_id, &prepared.spec).await;
     let feasible = found.matching_nodes > 0;
@@ -732,6 +747,9 @@ pub async fn estimate(
     let would_queue = found.free_nodes == 0 || stuck.is_some();
     let reason = if let Some(stuck) = stuck {
         Some(stuck)
+    } else if let Some(why) = found.reason.filter(|_| !feasible) {
+        // H2 §11.6: no node offers a device the job asks for; the same text the queued job would carry.
+        Some(why)
     } else if !feasible {
         Some("No enrolled node can run this job (no node matches its requirements, or no node is enrolled yet).".into())
     } else if would_queue {

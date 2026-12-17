@@ -215,6 +215,17 @@ fn decode(row: Row) -> Result<NodeRow, StoreError> {
         enrolled_by_key_id: by_key,
         enrolled_by_device_id: by_device,
     } = row;
+    let features: Vec<String> = serde_json::from_str(&feat).map_err(|_| StoreError::Corrupt("nodes.features"))?;
+    let mut inventory: Inventory = serde_json::from_str(&inv).map_err(|_| StoreError::Corrupt("nodes.inventory"))?;
+    // H2 §11.6 "Protocol": `Inventory.devices` is read only from an agent that declared `job_devices`. Every reader
+    // of a node (the scheduler, `GET /v1/nodes`) goes through this row, so a list from an agent that did not declare
+    // the capability is never believed nor shown.
+    if !features
+        .iter()
+        .any(|f| f == p2pc_proto::protocol::capability::JOB_DEVICES)
+    {
+        inventory.devices.clear();
+    }
     Ok(NodeRow {
         id: parse_col(&id, "nodes.id")?,
         account_id: parse_col(&account, "nodes.account_id")?,
@@ -222,9 +233,9 @@ fn decode(row: Row) -> Result<NodeRow, StoreError> {
         iroh_node_id: iroh,
         name,
         hostname: host,
-        inventory: serde_json::from_str(&inv).map_err(|_| StoreError::Corrupt("nodes.inventory"))?,
+        inventory,
         agent_version: ver,
-        features: serde_json::from_str(&feat).map_err(|_| StoreError::Corrupt("nodes.features"))?,
+        features,
         state: DbState::parse(&state)?,
         draining: drain != 0,
         last_seen_at: from_ts_opt(seen, "nodes.last_seen_at")?,
@@ -609,6 +620,7 @@ pub fn normalized(inventory: &Inventory) -> Inventory {
         sb.runtimes.sort();
         sb.problems.sort();
     }
+    inv.devices.sort();
     inv
 }
 
