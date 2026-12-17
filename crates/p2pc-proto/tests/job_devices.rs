@@ -6,6 +6,9 @@
 //! its node offers it. This file pins the parts every component shares: the JobSpec field and its validation, the
 //! closed list, the wire lists (capability, lease rejection, reason code), the inventory bounds and who may ask.
 
+// The helpers that build a value are not `#[test]` functions, so `allow-unwrap-in-tests` does not cover them.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use p2pc_proto::api::{
     ApiKeyInfo, CreateApiKey, CreatePairingTicket, DeviceInfo, Inventory, JobDevice, JobSpec, JobSpecView, Problem,
     Scope, WhoAmI, reason_code,
