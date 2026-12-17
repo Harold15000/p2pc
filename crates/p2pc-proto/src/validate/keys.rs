@@ -12,7 +12,7 @@ use std::fmt;
 use time::OffsetDateTime;
 
 use super::glob::validate_pattern;
-use super::{Collector, ErrorCode, ValidationErrors};
+use super::{Collector, ErrorCode, ValidationErrors, check_device_names};
 use crate::api::{ApiKeyInfo, CreateApiKey, CreateJoinToken, Scope};
 use crate::auth::MAX_JOIN_TOKEN_TTL;
 
@@ -88,6 +88,24 @@ pub(super) fn check_allowed_images(patterns: Option<&[String]>, c: &mut Collecto
     }
 }
 
+/// `allowed_devices` (H1 §5, H2 §11.6): at most 4 distinct names of the closed list, and none on a key with the
+/// `admin` scope. `admin` already implies every device, and a list there would make the key look restricted while it
+/// is not, so it is refused instead of ignored; the last-admin-key rule then needs no new case.
+pub(super) fn check_allowed_devices(devices: &[String], scopes: &[Scope], c: &mut Collector) {
+    if devices.is_empty() {
+        return;
+    }
+    if scopes.contains(&Scope::Admin) {
+        c.push(
+            "allowed_devices",
+            ErrorCode::NotAllowed,
+            "an admin key may ask for every device and carries no list",
+        );
+        return;
+    }
+    check_device_names("allowed_devices", devices, c);
+}
+
 impl CreateApiKey {
     /// Validates a key-creation request. `now` is injectable, for `expires_at`.
     ///
@@ -95,12 +113,14 @@ impl CreateApiKey {
     /// - `scopes`: not empty, no duplicates (only known values deserialize at all).
     /// - `allowed_images`: at most 32 distinct patterns of 1-256 bytes with valid syntax (`*` and `**` only).
     ///   `None` allows every image; `Some([])` allows none.
+    /// - `allowed_devices`: at most 4 distinct names of the closed list; none on an `admin` key.
     /// - `expires_at`: strictly after `now`.
     pub fn validate(&self, now: OffsetDateTime) -> Result<(), ValidationErrors> {
         let mut c = Collector(Vec::new());
         check_label(self.label.as_deref(), &mut c);
         check_scopes(&self.scopes, &mut c);
         check_allowed_images(self.allowed_images.as_deref(), &mut c);
+        check_allowed_devices(&self.allowed_devices, &self.scopes, &mut c);
         if self.expires_at.is_some_and(|at| at <= now) {
             c.push("expires_at", ErrorCode::OutOfRange, "must be in the future");
         }
@@ -138,7 +158,8 @@ impl CreateJoinToken {
 /// `403` with code [`ESCALATION_DENIED`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct EscalationDenied {
-    /// The request fields that exceed the creator: `scopes`, `daily_unit_cap`, `allowed_images` and/or `expires_at`.
+    /// The request fields that exceed the creator: `scopes`, `daily_unit_cap`, `allowed_images`, `allowed_devices`
+    /// and/or `expires_at`.
     pub fields: Vec<&'static str>,
 }
 
@@ -153,6 +174,7 @@ impl fmt::Display for EscalationDenied {
 /// - if the creator has a `daily_unit_cap`, the new key has one too, at or below it;
 /// - if the creator has `allowed_images`, the new key has a list made only of the creator's patterns, compared
 ///   exactly;
+/// - the new key's `allowed_devices` name only devices the creator may ask for itself (H2 §11.6);
 /// - if the creator has `expires_at`, the new key has one too, at or before the creator's (a longer life is more
 ///   power).
 ///
@@ -178,6 +200,7 @@ mod tests {
             expires_at: Some(datetime!(2027-01-01 00:00:00 UTC)),
             daily_unit_cap: Some(Units::from_units(5)),
             allowed_images: Some(vec!["docker.io/library/python:*".into(), "ghcr.io/me/**".into()]),
+            allowed_devices: Vec::new(),
         }
     }
 
@@ -349,6 +372,7 @@ mod tests {
             scopes,
             daily_unit_cap: cap.map(Units::from_units),
             allowed_images: images.map(|v| v.into_iter().map(String::from).collect()),
+            allowed_devices: Vec::new(),
             created_at: NOW,
             expires_at: None,
             last_used_at: None,
@@ -363,6 +387,7 @@ mod tests {
             expires_at: None,
             daily_unit_cap: cap.map(Units::from_units),
             allowed_images: images.map(|v| v.into_iter().map(String::from).collect()),
+            allowed_devices: Vec::new(),
         }
     }
 

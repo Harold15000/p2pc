@@ -34,8 +34,10 @@ pub const MAX_HUB_NAME_CHARS: usize = 64;
 pub const MAX_LAUNCH_PARAMS: usize = 32;
 
 /// What a principal may do, compared by the no-escalation rule (H1 §5, H2 §5.2): its scopes, daily cap, image
-/// allowlist, expiry and blob quota. Keys have no blob quota.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// allowlist, job devices, expiry and blob quota. Keys have no blob quota, and devices have no job devices.
+///
+/// `Default` is a key with no scope and no limit: build the rest with `..Default::default()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrincipalLimits {
     /// Scopes (`admin` covers every scope).
     pub scopes: Vec<Scope>,
@@ -47,6 +49,29 @@ pub struct PrincipalLimits {
     pub expires_at: Option<OffsetDateTime>,
     /// Blob quota in MiB; `None` is only bound by the account's quota.
     pub blobs_quota_mb: Option<u64>,
+    /// The job devices a key lists (H1 §5 `allowed_devices`, H2 §11.6). Empty: none beyond what `admin` implies.
+    pub allowed_devices: Vec<String>,
+    /// Whether the principal is a paired device (H2 §5.5), not an API key. A device principal never asks for a job
+    /// device in this version, whatever its scopes (H2 §11.6 "Who may ask").
+    pub device_principal: bool,
+}
+
+impl PrincipalLimits {
+    /// Whether this principal may ask for the job device `device` (H2 §11.6 "Who may ask"): a key with the `admin`
+    /// scope, which implies every device, or a key whose `allowed_devices` names it. Never a device principal.
+    ///
+    /// The one rule behind `403 job_device_not_allowed` (job creation and estimate) and behind the `allowed_devices`
+    /// part of the no-escalation check.
+    #[must_use]
+    pub fn may_ask_for_device(&self, device: crate::api::JobDevice) -> bool {
+        self.may_ask_for_device_named(device.as_str())
+    }
+
+    /// [`PrincipalLimits::may_ask_for_device`] for a name as stored on a key, which a newer hub may have written.
+    fn may_ask_for_device_named(&self, name: &str) -> bool {
+        !self.device_principal
+            && (self.scopes.contains(&Scope::Admin) || self.allowed_devices.iter().any(|d| d == name))
+    }
 }
 
 impl From<&ApiKeyInfo> for PrincipalLimits {
@@ -57,6 +82,8 @@ impl From<&ApiKeyInfo> for PrincipalLimits {
             allowed_images: k.allowed_images.clone(),
             expires_at: k.expires_at,
             blobs_quota_mb: None,
+            allowed_devices: k.allowed_devices.clone(),
+            device_principal: false,
         }
     }
 }
@@ -69,6 +96,8 @@ impl From<&CreateApiKey> for PrincipalLimits {
             allowed_images: r.allowed_images.clone(),
             expires_at: r.expires_at,
             blobs_quota_mb: None,
+            allowed_devices: r.allowed_devices.clone(),
+            device_principal: false,
         }
     }
 }
@@ -81,6 +110,8 @@ impl From<&DeviceInfo> for PrincipalLimits {
             allowed_images: d.allowed_images.clone(),
             expires_at: d.expires_at,
             blobs_quota_mb: d.blobs_quota_mb,
+            allowed_devices: Vec::new(),
+            device_principal: true,
         }
     }
 }
@@ -90,6 +121,9 @@ impl From<&DeviceInfo> for PrincipalLimits {
 /// - its scopes are a subset of the creator's (`admin` covers every scope);
 /// - if the creator has a `daily_unit_cap`, `asked` has one too, at or below it;
 /// - if the creator has `allowed_images`, `asked` has a list made only of the creator's patterns, compared exactly;
+/// - `asked`'s `allowed_devices` name only devices the creator may ask for itself
+///   ([`PrincipalLimits::may_ask_for_device`]): any for an `admin` key, its own list for another key, none for a
+///   device principal (H2 §11.6);
 /// - if the creator has `expires_at`, `asked` has one too, at or before it (a longer life is more power);
 /// - if the creator has `blobs_quota_mb`, `asked` has one too, at or below it.
 ///
@@ -117,6 +151,13 @@ pub fn check_limits_no_escalation(creator: &PrincipalLimits, asked: &PrincipalLi
         if !within {
             fields.push("allowed_images");
         }
+    }
+    if !asked
+        .allowed_devices
+        .iter()
+        .all(|name| creator.may_ask_for_device_named(name))
+    {
+        fields.push("allowed_devices");
     }
     if let Some(limit) = creator.expires_at
         && asked.expires_at.is_none_or(|a| a > limit)
@@ -169,6 +210,9 @@ impl CreatePairingTicket {
             allowed_images: self.allowed_images.clone(),
             expires_at: self.device_expires_at(created_at).ok()?,
             blobs_quota_mb: self.blobs_quota_mb,
+            // H2 §5.2: a ticket carries no `allowed_devices`; the device it creates never asks for a job device.
+            allowed_devices: Vec::new(),
+            device_principal: true,
         })
     }
 
@@ -316,10 +360,7 @@ mod tests {
     fn limits(scopes: Vec<Scope>) -> PrincipalLimits {
         PrincipalLimits {
             scopes,
-            daily_unit_cap: None,
-            allowed_images: None,
-            expires_at: None,
-            blobs_quota_mb: None,
+            ..PrincipalLimits::default()
         }
     }
 
