@@ -154,6 +154,12 @@ fn print_who(ctx: &mut Ctx<'_, '_>, who: &WhoAmI) -> Result<(), CliError> {
             .as_ref()
             .map_or_else(|| "any".to_string(), |images| images.join(", ")),
     ));
+    // The job devices it may ask for (H2 §11.6): a paired device never may, whatever its scopes.
+    let paired_device = who.principal.is_some_and(|p| p.device_id().is_some());
+    rows.push((
+        "devices",
+        crate::job_devices::fmt_allowed(&who.scopes, &who.allowed_devices, paired_device),
+    ));
     rows.push(("expires", who.expires_at.map_or_else(|| "never".to_string(), fmt_time)));
     let text = render_kv(&rows);
     write!(ctx.host.out, "{text}")?;

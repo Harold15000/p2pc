@@ -171,6 +171,9 @@ pub(crate) fn draft_spec(args: &JobArgs, env: Env, kind: JobKind) -> Result<JobS
             memory_mb: args.mem,
             gpu: args.gpu,
             disk_mb: args.disk.unwrap_or(DEFAULT_DISK_MB),
+            // H2 §11.6: names of the closed list (the flag takes nothing else). Empty unless asked: the member is
+            // then left out, and the request is the one this command always sent.
+            devices: crate::job_devices::wire_names(&args.devices),
         },
         timeout_s: args.timeout.unwrap_or(kind.default_timeout_s()),
         egress: Egress {

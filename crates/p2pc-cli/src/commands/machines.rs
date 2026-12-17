@@ -78,6 +78,7 @@ fn node_table(nodes: &[Node], now: OffsetDateTime) -> Table {
         "CPU FREE/OFFERED",
         "RAM FREE/OFFERED",
         "GPU FREE/OFFERED",
+        "DEVICES",
         "LAST SEEN",
     ]);
     for n in nodes {
@@ -91,6 +92,7 @@ fn node_table(nodes: &[Node], now: OffsetDateTime) -> Table {
             format!("{}/{}", fmt_cpu(free.cpu), fmt_cpu(offered.cpu)),
             format!("{}/{}", fmt_mib(free.memory_mb), fmt_mib(offered.memory_mb)),
             format!("{}/{}", free.gpu, offered.gpu),
+            crate::job_devices::fmt_offered(&n.inventory.devices, "-"),
             n.last_seen.map_or_else(|| "never".to_string(), |at| fmt_age(now, at)),
         ]);
     }
@@ -193,6 +195,8 @@ fn node_details(n: &Node, now: OffsetDateTime) -> String {
         let vram = gpu.vram_mb.map_or_else(|| "unknown memory".to_string(), fmt_mib);
         rows.push(("gpu", format!("{}, {vram}, driver {}", gpu.name, gpu.driver_version)));
     }
+    // The job devices it offers now (H2 §11.6): what its owner turned on and its own check passes.
+    rows.push(("devices", crate::job_devices::fmt_offered(&inv.devices, "none")));
     for sandbox in &inv.sandbox {
         let ready = if sandbox.ready { "ready" } else { "not ready" };
         rows.push((
