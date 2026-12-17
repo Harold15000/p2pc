@@ -51,6 +51,7 @@ __all__ = [
     "AUDIT_KINDS",
     "GPU_REQUIREMENTS",
     "GPU_STATUS_KINDS",
+    "JOB_DEVICES",
     "JOB_KINDS",
     "LOG_STREAMS",
     "NODE_APPROVALS",
@@ -86,6 +87,7 @@ __all__ = [
     "Inventory",
     "Job",
     "JobAttempt",
+    "JobDevice",
     "JobResources",
     "JobSpec",
     "JobSpecView",
@@ -199,6 +201,11 @@ NODE_APPROVALS = frozenset({"approved", "pending_approval"})
 TEMPLATE_UIS = frozenset({"chat", "transcribe", "none"})
 GPU_REQUIREMENTS = frozenset({"required", "preferred", "none"})
 TEMPLATE_PARAM_TYPES = frozenset({"enum", "int", "bool", "blob"})
+# Job devices (H2 spec §11.6): the host devices a job may ask for. The list is closed and only
+# ``kvm`` is on it. A request names them with the literal type below; a response carries plain
+# strings, so a name a newer hub adds still parses.
+JOB_DEVICES = frozenset({"kvm"})
+MAX_JOB_DEVICES = 4  # the most names `resources.devices` and a key's `allowed_devices` take
 MAX_SERVICE_TIMEOUT_S = 2_592_000  # a service's wall-clock limit: 30 days, the maximum (spec §7.1)
 MILLI = 1000  # milli-units per unit, and milli-vCPUs per vCPU (spec §11)
 MIB = 1024 * 1024
@@ -231,6 +238,21 @@ _ENV_VALUE_FORBIDDEN = ("\x00", "\n", "\r")
 _EGRESS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
+JobDevice = Literal["kvm"]
+"""A host device a job may ask for (H2 spec §11.6): one of :data:`JOB_DEVICES`."""
+
+
+def _distinct_devices(value: list[JobDevice] | None, what: str) -> list[JobDevice] | None:
+    """A device list as it goes on the wire: ``None`` when empty (the member is then left out,
+    so a request without devices keeps the bytes it always had), and no name twice. The message
+    never repeats what the caller wrote."""
+    if not value:
+        return None
+    if len(set(value)) != len(value):
+        raise ValueError(f"{what} must not name a device twice")
+    return value
+
+
 class _Request(BaseModel):
     model_config = _REQUEST_CONFIG
 
@@ -241,12 +263,24 @@ class _Response(BaseModel):
 
 # --- request models ----------------------------------------------------------------------
 class Resources(_Request):
-    """Resources reserved for the job. ``disk_mb=None`` lets the server default (2,048)."""
+    """Resources reserved for the job. ``disk_mb=None`` lets the server default (2,048).
+
+    ``devices`` names the host devices the job asks for (H2 spec §11.6): at most 4 distinct
+    names of :data:`JOB_DEVICES`, which holds only ``kvm``. A job gets a device only if it names
+    it here, its key may ask for it and its node's owner turned it on. ``None`` or an empty
+    list asks for none and is left out of the request.
+    """
 
     cpu: float = Field(default=1, ge=0.25, le=256)
     memory_mb: int = Field(default=1024, ge=128, le=1_048_576)
     gpu: Literal[0, 1] = 0
     disk_mb: int | None = Field(default=None, ge=1)
+    devices: list[JobDevice] | None = Field(default=None, max_length=MAX_JOB_DEVICES)
+
+    @field_validator("devices")
+    @classmethod
+    def _check_devices(cls, value: list[JobDevice] | None) -> list[JobDevice] | None:
+        return _distinct_devices(value, "devices")
 
     @field_validator("cpu")
     @classmethod
@@ -675,12 +709,17 @@ class OutputFile(_Response):
 
 
 class ResourcesView(_Response):
-    """Resources as the server reports them: no request bounds, so a job always parses."""
+    """Resources as the server reports them: no request bounds, so a job always parses.
+
+    ``devices`` lists the host devices the job asked for (H2 spec §11.6), as plain strings;
+    empty for a job that asked for none.
+    """
 
     cpu: float
     memory_mb: int
     gpu: int = 0
     disk_mb: int | None = None
+    devices: list[str] = Field(default_factory=list)
 
 
 JobResources = ResourcesView  # the name 0.1.0 used
@@ -1085,7 +1124,9 @@ class Estimate(_Response):
 class ApiKey(_Response):
     """An API key as listed by ``GET /v1/keys``. Never contains the key itself.
 
-    ``daily_unit_cap`` is in milli-units (1 unit = 1,000).
+    ``daily_unit_cap`` is in milli-units (1 unit = 1,000). ``allowed_devices`` lists the job
+    devices the key may ask for (H2 spec §11.6); it is empty for a key that may ask for none and
+    for an ``admin`` key, whose scope implies every device.
     """
 
     id: str
@@ -1095,6 +1136,7 @@ class ApiKey(_Response):
     label: str | None = None
     daily_unit_cap: int | None = None
     allowed_images: list[str] | None = None
+    allowed_devices: list[str] = Field(default_factory=list)
     expires_at: datetime | None = None
     last_used_at: datetime | None = None
     revoked_at: datetime | None = None
@@ -1134,6 +1176,10 @@ class WhoAmI(_Response):
     ``principal`` is ``None`` from an H1 server, whose callers are always the ``key_id`` key.
     ``key_id`` is the API key's ID; it is ``None`` only when the caller is a paired device (H2
     spec §5.5), which ``principal`` then names. A caller that uses an API key always gets its ID.
+
+    ``allowed_devices`` lists the job devices the caller may ask for (H2 spec §11.6). It is empty
+    for an ``admin`` key (the scope implies every device) and for a paired device, which never
+    asks for one.
     """
 
     account_id: str
@@ -1143,6 +1189,7 @@ class WhoAmI(_Response):
     label: str | None = None
     daily_unit_cap: int | None = None
     allowed_images: list[str] | None = None
+    allowed_devices: list[str] = Field(default_factory=list)
     expires_at: datetime | None = None
     principal: Principal | None = None
 
@@ -1163,13 +1210,31 @@ class AuditEvent(_Response):
 
 
 class CreateApiKey(_Request):
-    """The body of ``POST /v1/keys``. ``daily_unit_cap`` is in milli-units."""
+    """The body of ``POST /v1/keys``. ``daily_unit_cap`` is in milli-units.
+
+    ``allowed_devices`` names the job devices the key may ask for (H2 spec §11.6): at most 4
+    distinct names of :data:`JOB_DEVICES`. ``None`` or an empty list means none and is left out
+    of the request. An ``admin`` key may ask for every device and takes no list.
+    """
 
     scopes: list[str] = Field(min_length=1)
     daily_unit_cap: int | None = Field(default=None, ge=0)
     allowed_images: list[str] | None = None
+    allowed_devices: list[JobDevice] | None = Field(default=None, max_length=MAX_JOB_DEVICES)
     label: str | None = None
     expires_at: datetime | None = None
+
+    @field_validator("allowed_devices")
+    @classmethod
+    def _check_allowed_devices(cls, value: list[JobDevice] | None) -> list[JobDevice] | None:
+        return _distinct_devices(value, "allowed_devices")
+
+    @model_validator(mode="after")
+    def _check_admin_has_no_device_list(self) -> Self:
+        # The hub answers 422 to this: `admin` already implies every device.
+        if self.allowed_devices and "admin" in self.scopes:
+            raise ValueError("allowed_devices: an admin key may ask for every device; leave it out")
+        return self
 
     @field_validator("scopes")
     @classmethod
@@ -1297,7 +1362,11 @@ class Wsl2Health(_Response):
 
 
 class Inventory(_Response):
-    """What a node has, as the agent last reported it."""
+    """What a node has, as the agent last reported it.
+
+    ``devices`` lists the job devices the node offers now (H2 spec §11.6): the ones its owner
+    turned on whose check passes. Empty for a node that offers none and for an older agent.
+    """
 
     agent_version: str
     arch: str
@@ -1308,6 +1377,7 @@ class Inventory(_Response):
     offered: Capacity
     os: str
     platform: str
+    devices: list[str] = Field(default_factory=list)
     disk_total_mb: int | None = None
     dxg: bool = False
     gpus: list[GpuInfo] = Field(default_factory=list)

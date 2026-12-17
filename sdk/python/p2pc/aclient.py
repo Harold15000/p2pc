@@ -32,6 +32,7 @@ from p2pc.models import (
     Egress,
     Estimate,
     InputFile,
+    JobDevice,
     JobStatus,
     JoinToken,
     JoinTokenInfo,
@@ -270,6 +271,7 @@ class AsyncClient:
         memory_mb: int = 1024,
         gpu: int = 0,
         disk_mb: int | None = None,
+        devices: Sequence[JobDevice] | None = None,
         timeout_s: int | None = None,
         egress: Egress | Sequence[str] | None = None,
         outputs_max_mb: int | None = None,
@@ -288,6 +290,7 @@ class AsyncClient:
             memory_mb=memory_mb,
             gpu=gpu,
             disk_mb=disk_mb,
+            devices=devices,
             timeout_s=timeout_s,
             egress=egress,
             outputs_max_mb=outputs_max_mb,
@@ -336,6 +339,7 @@ class AsyncJobsResource:
         memory_mb: int = 1024,
         gpu: int = 0,
         disk_mb: int | None = None,
+        devices: Sequence[JobDevice] | None = None,
         timeout_s: int | None = None,
         egress: Egress | Sequence[str] | None = None,
         outputs_max_mb: int | None = None,
@@ -359,6 +363,7 @@ class AsyncJobsResource:
             memory_mb=memory_mb,
             gpu=gpu,
             disk_mb=disk_mb,
+            devices=devices,
             timeout_s=timeout_s,
             egress=egress,
             outputs_max_mb=outputs_max_mb,
@@ -723,13 +728,17 @@ class AsyncKeysResource:
         *,
         label: str | None = None,
         expires_at: datetime | str | None = None,
+        allowed_devices: Sequence[JobDevice] | None = None,
     ) -> NewApiKey:
         """``POST /v1/keys`` (admin). ``key`` is returned once: store it now.
 
         ``daily_unit_cap`` is in milli-units (1 unit = 1,000). A key cannot be given more power
-        than the key that creates it (``403 escalation_denied``).
+        than the key that creates it (``403 escalation_denied``). ``allowed_devices`` names the
+        job devices the new key may ask for; see :meth:`p2pc.Client.keys`.
         """
-        body = c.key_body(scopes, daily_unit_cap, allowed_images, label, expires_at)
+        body = c.key_body(
+            scopes, daily_unit_cap, allowed_images, label, expires_at, allowed_devices
+        )
         return c.parse_model(NewApiKey, await self._c._request("POST", "/v1/keys", json=body))
 
     async def list(self) -> builtins.list[ApiKey]:
@@ -799,6 +808,7 @@ class AsyncServicesResource:
         memory_mb: int = 1024,
         gpu: int = 0,
         disk_mb: int | None = None,
+        devices: Sequence[JobDevice] | None = None,
         timeout_s: int | None = None,
         egress: Egress | Sequence[str] | None = None,
         placement: Placement | Mapping[str, Any] | None = None,
@@ -816,6 +826,7 @@ class AsyncServicesResource:
             memory_mb=memory_mb,
             gpu=gpu,
             disk_mb=disk_mb,
+            devices=devices,
             timeout_s=timeout_s,
             egress=egress,
             placement=placement,

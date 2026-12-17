@@ -15,9 +15,10 @@ from pydantic import BaseModel, ConfigDict
 
 # The ``code`` of a field error in a 422 (the server's ``ErrorCode``). The ``code`` of the problem
 # itself is open: ``unauthenticated``, ``forbidden``, ``escalation_denied``, ``image_not_allowed``,
-# ``cap_exceeded``, ``idempotency_conflict``, ``last_admin_key``, ``not_found``,
-# ``validation_failed``, ``unsupported_pool``, ``too_large``, ``invalid_body``... and any the SDK
-# does not know yet: the exception class is chosen by HTTP status.
+# ``job_device_not_allowed``, ``cap_exceeded``, ``idempotency_conflict``, ``last_admin_key``,
+# ``not_found``, ``validation_failed``, ``unsupported_pool``, ``unsupported_device``, ``too_large``,
+# ``invalid_body``... and any the SDK does not know yet: the exception class is chosen by HTTP
+# status.
 FIELD_ERROR_CODES = frozenset(
     {
         "out_of_range",
@@ -35,6 +36,8 @@ FIELD_ERROR_CODES = frozenset(
         "volumes_not_allowed",
         "inputs_exceed_disk",
         "unknown_blob",
+        # H2 §11.6: a name in `resources.devices` or `allowed_devices` outside the closed list.
+        "unsupported_device",
     }
 )
 
@@ -100,7 +103,9 @@ class AuthenticationError(P2PCError):
 
 
 class PermissionDeniedError(P2PCError):
-    """403: ``forbidden`` (missing scope), ``image_not_allowed`` or ``escalation_denied``."""
+    """403: ``forbidden`` (missing scope), ``image_not_allowed``, ``escalation_denied`` or
+    ``job_device_not_allowed`` (the caller may not ask for a job device: only an ``admin`` key or
+    a key whose ``allowed_devices`` names it may, and a paired device never)."""
 
 
 class NotFoundError(P2PCError):
@@ -119,7 +124,7 @@ class CapExceededError(P2PCError):
 
 class UnprocessableError(P2PCError):
     """422: the server rejected the request body (``validation_failed``, ``unsupported_pool``,
-    ``too_large``...). ``errors`` says which fields."""
+    ``unsupported_device``, ``too_large``...). ``errors`` says which fields."""
 
 
 class RateLimitError(P2PCError):

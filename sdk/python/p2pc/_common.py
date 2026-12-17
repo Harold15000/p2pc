@@ -50,6 +50,7 @@ from p2pc.models import (
     Egress,
     HealthCheck,
     InputFile,
+    JobDevice,
     JobSpec,
     JobStatus,
     LogLine,
@@ -409,6 +410,7 @@ def build_spec(
     memory_mb: int = 1024,
     gpu: int = 0,
     disk_mb: int | None = None,
+    devices: Sequence[JobDevice] | None = None,
     timeout_s: int | None = None,
     egress: Egress | Sequence[str] | None = None,
     outputs_max_mb: int | None = None,
@@ -447,8 +449,16 @@ def build_spec(
         inputs=build_inputs(inputs),
         service=service,
         volumes=list(volumes) if volumes is not None else None,
+        # `devices` goes to the model as the caller gave it: the model takes names of the closed
+        # list only, so nothing else (a path, a bare string) becomes a request.
         resources=Resources.model_validate(
-            {"cpu": cpu, "memory_mb": memory_mb, "gpu": gpu, "disk_mb": disk_mb}
+            {
+                "cpu": cpu,
+                "memory_mb": memory_mb,
+                "gpu": gpu,
+                "disk_mb": disk_mb,
+                "devices": devices,
+            }
         ),
         timeout_s=timeout_s,
         egress=egress_model,
@@ -1169,13 +1179,18 @@ def key_body(
     allowed_images: Sequence[str] | None,
     label: str | None = None,
     expires_at: datetime | str | None = None,
+    allowed_devices: Sequence[JobDevice] | None = None,
 ) -> dict[str, Any]:
     if isinstance(scopes, str) or not scopes:
         raise ValueError("scopes must be a non-empty list")
-    return CreateApiKey(
-        scopes=list(scopes),
-        daily_unit_cap=daily_unit_cap,
-        allowed_images=None if allowed_images is None else list(allowed_images),
-        label=label,
-        expires_at=expires_at,  # type: ignore[arg-type]  # pydantic parses ISO strings
+    return CreateApiKey.model_validate(
+        {
+            "scopes": list(scopes),
+            "daily_unit_cap": daily_unit_cap,
+            "allowed_images": None if allowed_images is None else list(allowed_images),
+            # As the caller gave it: the model takes names of the closed list only.
+            "allowed_devices": allowed_devices,
+            "label": label,
+            "expires_at": expires_at,  # pydantic parses ISO strings
+        }
     ).to_wire()
