@@ -229,6 +229,7 @@ mod tests {
             memory_mb,
             gpu,
             disk_mb,
+            devices: Vec::new(),
         }
     }
 

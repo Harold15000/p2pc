@@ -1299,3 +1299,162 @@ async fn a_stuck_blocking_probe_is_never_started_twice() {
     assert_eq!(host.flights().started(FLIGHT_HOST_FILES), 2);
     drop(hung);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Job devices (H2 §11.6)
+
+/// The fake machine of `dir` with a scripted `/dev/kvm`.
+fn host_with_kvm(dir: &TempDir, kvm: &crate::devices::FakeDevices) -> Host {
+    Host::with_root(dir.path()).with_devices(std::sync::Arc::new(kvm.clone()))
+}
+
+fn config_with_kvm(data_dir: &Path) -> Config {
+    let mut c = config(data_dir);
+    c.share.devices = vec![p2pc_proto::api::JobDevice::Kvm];
+    c
+}
+
+/// SI-H2-23 (H2 §11.6 "Opt-in per node", "Protocol"): `Inventory.devices` is the devices the owner turned on whose
+/// check passes in this detection. Off by default: a machine with a usable `/dev/kvm` offers nothing until its owner
+/// says so. The check is the same on both profiles.
+#[tokio::test]
+async fn a_device_is_offered_only_when_turned_on_and_usable() {
+    use crate::devices::{DeviceState, FakeDevices, NodeStat};
+    for platform in [Platform::Linux, Platform::Wsl2] {
+        let m = machine(platform, if platform == Platform::Wsl2 { 0 } else { 1001 });
+        let runner = base_runner(platform);
+        let kvm = FakeDevices::usable();
+        let host = host_with_kvm(&m, &kvm);
+        let data_dir = Path::new("/var/lib/p2pc");
+        // Not turned on: nothing is offered, and nothing is said about it.
+        let off = detect(&host, &runner, &config(data_dir)).await.unwrap();
+        assert!(off.inventory.devices.is_empty(), "{platform:?}");
+        assert!(off.local.devices.is_empty(), "{platform:?}");
+        assert!(
+            serde_json::to_value(&off.inventory).unwrap().get("devices").is_none(),
+            "an inventory without devices is the one of before"
+        );
+        // Turned on, and the check passes.
+        let on = detect(&host, &runner, &config_with_kvm(data_dir)).await.unwrap();
+        assert_eq!(on.inventory.devices, ["kvm"], "{platform:?}");
+        assert_eq!(on.local.devices[0].state, DeviceState::Offered);
+        assert!(on.local.share.warnings.is_empty(), "{:?}", on.local.share.warnings);
+        assert_eq!(
+            on.inventory.sandbox, off.inventory.sandbox,
+            "the device changes nothing else"
+        );
+        // Turned on, and each way the check fails: not offered, the owner is told why, the node stays ready.
+        type Break = Box<dyn Fn(&FakeDevices)>;
+        let cases: [(&str, Break); 4] = [
+            ("kvm_missing", Box::new(|k| k.set_node(NodeStat::Missing))),
+            (
+                "kvm_group_only",
+                Box::new(|k| k.set_node(NodeStat::Found(FakeDevices::kvm_node(0o660)))),
+            ),
+            (
+                "kvm_not_device",
+                Box::new(|k| {
+                    let mut node = FakeDevices::kvm_node(0o666);
+                    node.minor = 1;
+                    k.set_node(NodeStat::Found(node));
+                }),
+            ),
+            (
+                "kvm_not_openable",
+                Box::new(|k| k.set_open(Err("Permission denied (os error 13)".into()))),
+            ),
+        ];
+        for (code, break_it) in cases {
+            let kvm = FakeDevices::usable();
+            break_it(&kvm);
+            let report = detect(&host_with_kvm(&m, &kvm), &runner, &config_with_kvm(data_dir))
+                .await
+                .unwrap();
+            assert!(report.inventory.devices.is_empty(), "{platform:?} {code}");
+            let DeviceState::Failed(problem) = &report.local.devices[0].state else {
+                panic!("{platform:?} {code}: {:?}", report.local.devices);
+            };
+            assert_eq!(problem.code, code, "{platform:?}");
+            let warnings = &report.local.share.warnings;
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("device `kvm` is not offered") && w.contains(code)),
+                "{platform:?} {code}: {warnings:?}"
+            );
+            assert_eq!(
+                report.inventory.sandbox, off.inventory.sandbox,
+                "{platform:?} {code}: a device that is not offered never blocks the node"
+            );
+        }
+        // gVisor has no KVM passthrough: turned on, never offered.
+        let mut gvisor = config_with_kvm(data_dir);
+        gvisor.runtime = crate::config::Runtime::Runsc;
+        let report = detect(&host, &runner, &gvisor).await.unwrap();
+        assert!(report.inventory.devices.is_empty(), "{platform:?}");
+        let DeviceState::Failed(problem) = &report.local.devices[0].state else {
+            panic!("{:?}", report.local.devices);
+        };
+        assert_eq!(problem.code, "job_devices_unsupported");
+    }
+}
+
+/// SI-H2-23 (H2 §11.6 "`containers_conf_devices`"): a `devices` default in a `containers.conf` Podman reads would
+/// hand the device to every container, so the node is not ready while one is there, whether or not the owner turned
+/// a device on. The problem names the file and says the fix. Without the line the node is ready again.
+#[tokio::test]
+async fn a_containers_conf_devices_default_makes_the_node_not_ready() {
+    use crate::devices::{CONTAINERS_CONF_DEVICES_FIX, ContainersConfEnv, FakeDevices};
+    for platform in [Platform::Linux, Platform::Wsl2] {
+        let m = machine(platform, if platform == Platform::Wsl2 { 0 } else { 1001 });
+        let runner = base_runner(platform);
+        let host = host_with_kvm(&m, &FakeDevices::usable()).with_containers_conf_env(ContainersConfEnv {
+            home: Some("/home/p2pc".into()),
+            ..ContainersConfEnv::default()
+        });
+        let data_dir = Path::new("/var/lib/p2pc");
+        let ready = |report: &Report| report.inventory.sandbox[0].ready;
+        let clean_machine = detect(&host, &runner, &config(data_dir)).await.unwrap();
+        assert!(
+            ready(&clean_machine),
+            "{:?}",
+            clean_machine.inventory.sandbox[0].problems
+        );
+        for file in [
+            "/etc/containers/containers.conf",
+            "/usr/share/containers/containers.conf",
+            "/etc/containers/containers.conf.d/50-kvm.conf",
+            "/home/p2pc/.config/containers/containers.conf",
+        ] {
+            write(m.path(), file, "[containers]\ndevices = [\"/dev/kvm\"]\n");
+            for cfg in [config(data_dir), config_with_kvm(data_dir)] {
+                let report = detect(&host, &runner, &cfg).await.unwrap();
+                assert!(!ready(&report), "{platform:?} {file}");
+                let problems = &report.inventory.sandbox[0].problems;
+                assert!(
+                    problems
+                        .iter()
+                        .any(|p| p.starts_with("containers_conf_devices: ") && p.contains(file)),
+                    "{platform:?} {file}: {problems:?}"
+                );
+                let local = report
+                    .local
+                    .problems
+                    .iter()
+                    .find(|p| p.code == "containers_conf_devices")
+                    .unwrap();
+                assert!(local.hint.contains(file), "{}", local.hint);
+                assert!(local.hint.contains(CONTAINERS_CONF_DEVICES_FIX), "{}", local.hint);
+            }
+            // The owner follows the fix: the line is gone, the node is ready at the next detection.
+            write(m.path(), file, "[containers]\n# devices = [\"/dev/kvm\"]\n");
+            let report = detect(&host, &runner, &config_with_kvm(data_dir)).await.unwrap();
+            assert!(
+                ready(&report),
+                "{platform:?} {file}: {:?}",
+                report.inventory.sandbox[0].problems
+            );
+            assert_eq!(report.inventory.devices, ["kvm"]);
+        }
+    }
+}

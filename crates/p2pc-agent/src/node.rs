@@ -205,6 +205,9 @@ pub struct NodeFacts {
     /// The node's persistent volumes as found on disk ([`open_volumes`]); `None` when the node is not enrolled or
     /// they could not be opened: no volume is mounted then.
     pub volumes: Option<VolumeStore>,
+    /// The check of job devices at lease acceptance (H2 §11.6), over the owner's live share. `None` (what
+    /// [`NodeFacts::detect`] leaves): no lease ever gets a device. The caller sets it once it follows the share.
+    pub devices: Option<crate::devices::DeviceGate>,
 }
 
 /// Opens the persistent volumes of `owner` under the data dir (H2 §11.3), on the blocking pool. The budget starts
@@ -271,6 +274,7 @@ impl NodeFacts {
             shim: shim_path(),
             cgroups: host_cgroups(platform),
             volumes,
+            devices: None,
         }
     }
 }
@@ -313,6 +317,7 @@ pub fn build(
         shim,
         cgroups,
         volumes,
+        devices,
     } = facts;
     let mut problems = Vec::new();
     match &report {
@@ -359,6 +364,8 @@ pub fn build(
     cfg.volumes = volumes.clone();
     // Blob inputs (H2 §7.5) come over the agent's connection of the moment, as the outputs go.
     cfg.blobs = Some(BlobInputs::new(uplink.clone()));
+    // Job devices (H2 §11.6): checked again at each lease, against the share in force then.
+    cfg.devices = devices;
     let blob_inputs = cfg.blobs.is_some();
     let driver = PodmanDriver::new(
         cfg,
@@ -416,6 +423,7 @@ mod tests {
                 shim: dir.path().join("no-shim"),
                 cgroups: Err("no delegation".into()),
                 volumes: None,
+                devices: None,
             },
             AccountId::generate(),
             Uplink::new(),
@@ -456,6 +464,7 @@ mod tests {
                 shim: dir.path().join("no-shim"),
                 cgroups: Err("no delegation".into()),
                 volumes: None,
+                devices: None,
             },
             AccountId::generate(),
             Uplink::new(),

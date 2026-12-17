@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use p2pc_proto::api::GpuInfo;
+use p2pc_proto::api::{GpuInfo, JobDevice};
 use p2pc_proto::ids::{AccountId, NodeId};
 use p2pc_proto::net::DirectAddresses;
 use p2pc_proto::validate::{MAX_LABEL_VALUE_LEN, MAX_LABELS, is_label_key};
@@ -156,6 +156,11 @@ pub struct Share {
     /// lease is refused with `draining`. Separate from the H1 drain the server sets through the API.
     #[serde(default)]
     pub paused: bool,
+    /// The host devices the owner lets jobs ask for (H2 §11.6), by name from the closed list: only `kvm`. Default:
+    /// none. A listed device is offered only while its check passes ([`crate::devices`]), and only a job that asks
+    /// for it gets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<JobDevice>,
 }
 
 impl std::str::FromStr for GpuShare {
@@ -200,6 +205,8 @@ pub struct ShareUpdate {
     pub volumes_mb: Option<u64>,
     /// `share.paused`.
     pub paused: Option<bool>,
+    /// `share.devices`: the whole list (`Some(vec![])` turns every device off).
+    pub devices: Option<Vec<JobDevice>>,
 }
 
 impl ShareUpdate {
@@ -241,6 +248,9 @@ impl ShareUpdate {
         }
         if let Some(paused) = self.paused {
             s.paused = paused;
+        }
+        if let Some(devices) = &self.devices {
+            s.devices.clone_from(devices);
         }
         s
     }
@@ -651,6 +661,11 @@ pub fn write_share_update(path: &Path, update: &ShareUpdate, env: &Env) -> Resul
         if let Some(paused) = update.paused {
             share.insert("paused", toml_edit::value(paused));
         }
+        if let Some(devices) = &update.devices {
+            // The names of the closed list, never free text. An empty list turns every device off.
+            let names = devices.iter().map(|d| d.as_str()).collect::<toml_edit::Array>();
+            share.insert("devices", toml_edit::value(names));
+        }
         Ok(())
     })
 }
@@ -741,6 +756,11 @@ fn validate_share(share: &Share) -> Result<(), ConfigError> {
             if uuids[..i].contains(uuid) {
                 return Err(invalid("share.gpus", format!("`{uuid}` is listed twice")));
             }
+        }
+    }
+    for (i, device) in share.devices.iter().enumerate() {
+        if share.devices[..i].contains(device) {
+            return Err(invalid("share.devices", format!("`{device}` is listed twice")));
         }
     }
     Ok(())
@@ -1513,6 +1533,7 @@ mod tests {
             disk_mb: Some(10_240),
             volumes_mb: Some(20_480),
             paused: false,
+            devices: Vec::new(),
         };
         assert!(ShareUpdate::default().is_empty());
         assert_eq!(ShareUpdate::default().only_pause(), None);
@@ -1551,6 +1572,7 @@ mod tests {
             disk_mb: Some(1),
             volumes_mb: Some(2),
             paused: Some(false),
+            devices: Some(vec![JobDevice::Kvm]),
         };
         assert_eq!(
             all.apply(&base),
@@ -1561,8 +1583,76 @@ mod tests {
                 disk_mb: Some(1),
                 volumes_mb: Some(2),
                 paused: false,
+                devices: vec![JobDevice::Kvm],
             }
         );
+    }
+
+    /// SI-H2-23 (H2 §11.6 "Opt-in per node, off by default"): `[share] devices` holds names of the closed list. It is
+    /// empty unless the owner writes it; a name the agent does not know, a path or a name twice does not load.
+    #[test]
+    fn share_devices_are_off_by_default_and_a_closed_list() {
+        let parse = |text: &str| Config::parse(text, &env());
+        assert!(Share::default().devices.is_empty());
+        assert!(parse("").unwrap().share.devices.is_empty());
+        assert!(parse("[share]\ncpu_cores = 2.0\n").unwrap().share.devices.is_empty());
+        assert_eq!(
+            parse("[share]\ndevices = [\"kvm\"]\n").unwrap().share.devices,
+            [JobDevice::Kvm]
+        );
+        assert!(parse("[share]\ndevices = []\n").unwrap().share.devices.is_empty());
+        for bad in [
+            "devices = [\"fuse\"]",
+            "devices = [\"/dev/kvm\"]",
+            "devices = [\"/dev/kvm:/dev/kvm:rwm\"]",
+            "devices = [\"KVM\"]",
+            "devices = \"kvm\"",
+            "devices = \"all\"",
+            "devices = [\"kvm\", \"kvm\"]",
+        ] {
+            assert!(parse(&format!("[share]\n{bad}\n")).is_err(), "{bad}");
+        }
+        // Left out of what the agent writes while empty.
+        let text = toml::to_string(&Share::default()).unwrap();
+        assert!(!text.contains("devices"), "{text}");
+    }
+
+    /// SI-H2-23 (H2 §11.6): `share set --devices` writes the names into `[share] devices`, `none` writes an empty
+    /// list, and an update that does not name `devices` keeps what is there.
+    #[test]
+    fn a_share_update_turns_devices_on_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "[share]\ncpu_cores = 2.0 # two\n").unwrap();
+        let load = || Config::load(&ConfigSource::Flag(path.clone()), &env()).unwrap().share;
+        let on = ShareUpdate {
+            devices: Some(vec![JobDevice::Kvm]),
+            ..ShareUpdate::default()
+        };
+        assert!(!on.is_empty());
+        assert_eq!(on.only_pause(), None);
+        write_share_update(&path, &on, &env()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("devices = [\"kvm\"]"), "{text}");
+        assert!(text.contains("# two"), "{text}");
+        assert_eq!(load().devices, [JobDevice::Kvm]);
+        // Another change keeps it.
+        let other = ShareUpdate {
+            memory_mb: Some(4096),
+            ..ShareUpdate::default()
+        };
+        write_share_update(&path, &other, &env()).unwrap();
+        assert_eq!(load().devices, [JobDevice::Kvm]);
+        assert_eq!(other.apply(&load()).devices, [JobDevice::Kvm]);
+        // `none`.
+        let off = ShareUpdate {
+            devices: Some(Vec::new()),
+            ..ShareUpdate::default()
+        };
+        assert!(!off.is_empty());
+        write_share_update(&path, &off, &env()).unwrap();
+        assert!(load().devices.is_empty());
+        assert_eq!(load().memory_mb, Some(4096));
     }
 
     #[test]
