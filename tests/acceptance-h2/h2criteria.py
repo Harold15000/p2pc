@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The registry of criteria: one module per row of spec H2 §16 (AC-H2-1 to AC-H2-14), plus E11 part 2b (§18).
+"""The registry of criteria: one module per row of spec H2 §16 (AC-H2-1 to AC-H2-15), plus E11 part 2b (§18).
 
 Each module ``ach2_NN_<name>.py`` (and ``e11_part2b.py``) has these attributes:
 
@@ -35,6 +35,7 @@ MODULES = (
     "ach2_12_h1_regression",
     "ach2_13_relays",
     "ach2_14_docs",
+    "ach2_15_job_devices",
     "e11_part2b",
 )
 

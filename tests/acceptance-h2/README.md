@@ -1,6 +1,6 @@
 # H2 acceptance harness
 
-This folder checks the H2 beta acceptance criteria, AC-H2-1 to AC-H2-14 of the
+This folder checks the H2 beta acceptance criteria, AC-H2-1 to AC-H2-15 of the
 [H2 spec](../../docs/specs/H2-desktop-app.md) (§16), and E11 part 2b (§18), and writes an evidence report. It follows
 the H1 harness ([`tests/acceptance/`](../acceptance/README.md)): one module per criterion, each run as a list of
 checks with a status and the evidence behind it.
@@ -49,10 +49,11 @@ The output of `run.py --list` (a self-test keeps this table equal to it):
 | AC-H2-8 | Pause, resume, stop sharing, turn off | the tests of §8.4's controls pass: p2pc-agent share set (pause, refusals), a share change sent as InventoryUpdate within seconds, the hub storing it and placing nothing on a paused node, and the desktop app's controls and states | `share-change`, `hub-pc-controls`, `joined-pc-controls` |
 | AC-H2-9 | Uninstall | the tests of §8.7 and §8.8 pass: the cleanup's order and backup rule, only the app's own folders and values removed, the hub PC deleting every other node first, a deleted node's agent told not_enrolled and exiting 7, and the app's 14-day hub_gone count with an injected clock | `inventory-backup-kept`, `inventory-backup-deleted`, `joined-pc-leaves`, `hub-uninstall` |
 | AC-H2-10 | Update from N to N+1 | the tests of SI-H2-14, SI-H2-15 and SI-H2-22 pass (signatures, versions, rollbacks and downgrades refused); the release dry run publishes two test-signed releases into one channel and they verify with the app's and the hub's code; the distro upgrade keeps the hub's and the agent's directories byte for byte; a distro is never downgraded and a joined PC waits for its hub | `n-to-n-plus-1` |
-| AC-H2-11 | Security invariants, headers and pentest | the root workspace's, the desktop app's and the web app's test suites run once (cargo test, vitest and the sink lint); each of SI-H2-1 to SI-H2-22: the tests that cite it exist and pass; each of H1's SI-1 to SI-13: the tests the H1 suite's AC-11 expects exist and pass; with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app, with a CSP that allows at least one relay and every --relay (n0: n0's public relays) | `internal-pentest` |
+| AC-H2-11 | Security invariants, headers and pentest | the root workspace's, the desktop app's and the web app's test suites run once (cargo test, vitest and the sink lint); each of SI-H2-1 to SI-H2-23: the tests that cite it exist and pass; each of H1's SI-1 to SI-13: the tests the H1 suite's AC-11 expects exist and pass; with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app, with a CSP that allows at least one relay and every --relay (n0: n0's public relays) | `internal-pentest` |
 | AC-H2-12 | H1 regression | with --h1-machines: the H1 harness (tests/acceptance/run.py) passes AC-1 to AC-12 with this checkout's hub; with --h1-cli: every command of the v0.1 CLI that needs no node works against a hub of this checkout on loopback; with --h1-cli: the v0.1 CLI's MCP server lists its seven tools and runs machines, estimate, run, status and cancel; with --h1-sdk: the v0.1 Python SDK lists nodes, estimates, creates, reads, lists and cancels a job, and lists keys and join tokens | none |
 | AC-H2-13 | Relays | for each --relay (our relay's https URL, or n0 for n0's public relays): a hub with that relay map and no direct address, and a native test device with no direct address, pair and exchange requests through the relay alone | `phone-n0-relay`, `phone-our-relay`, `egress-gate` |
 | AC-H2-14 | Docs for beta testers and self-hosters | docs/beta-guide.md covers each topic the spec lists (with the app's own words) plus joining a second PC and how to report a problem, and states the free space that the app's disk arithmetic asks for; docs/self-hosting.md covers the web app and the relay; SECURITY.md has its H2 section and its known limits; every button and message the guides quote is still in the app's sources; every relative link of both guides resolves, to its heading when it names one | `fresh-tester` |
+| AC-H2-15 | Job devices (KVM) | the tests of SI-H2-23 pass: a job gets one fixed --device argument only when it asked, the hub refuses unknown names and callers that may not ask, and its scheduler places a device job only on a node that offers the device; on a test node with Podman and a usable /dev/kvm (--include-ignored), the same against real Podman; a hub on loopback with no node: the admin key and a key that lists kvm may ask (the job is queued with the device in its spec, and its estimate is not feasible), a key that does not list it gets 403 job_device_not_allowed, an unknown name or a path gets 422 unsupported_device, and no refused request creates a job; with --kvm-agent, on a native Linux node of the hub this shell's p2pc talks to: `p2pc run --device kvm` prints 12 (KVM_GET_API_VERSION) and the same job without --device kvm finds no /dev/kvm; after `p2pc-agent share set --devices none`, `p2pc estimate --device kvm` is not feasible and a new job stays queued with reason_code device_not_offered; `share set --devices kvm` runs it within 30 s | none |
 | E11-2b | E11 part 2b: the template service in the WSL2 distro | the agent's tests against real Podman pass (on a test node, --include-ignored): a service port reached only through the ingress bridge, --network=none blocking the internet, a volume that persists between jobs and refuses a planted link | `service-in-the-distro` |
 
 Why some parts can only be manual on this machine:
@@ -61,7 +62,8 @@ Why some parts can only be manual on this machine:
   able to reach it), and an agent reaches a hub only through the relay or the hub's direct addresses, which a loopback
   hub does not give. So the hub of a scripted check has a placeholder relay, `https://relay.example.invalid/`, and only
   the native device clients, which dial its loopback sockets directly, reach it. Whatever needs a node (AC-H2-2, the
-  share change of AC-H2-8, a job that runs) is a protocol on the lab's PCs.
+  share change of AC-H2-8, a job that runs) is a protocol on the lab's PCs, or, for AC-H2-15, a scripted run on a node
+  of the lab (`--kvm-agent`, below).
 - **No local relay.** For the same reason, AC-H2-13 checks real relays only (`--relay`).
 
 ## Options
@@ -80,6 +82,7 @@ Why some parts can only be manual on this machine:
 | `--h1-machines FILE` | AC-H2-12: the H1 harness's machines file; the H1 harness then runs AC-1 to AC-12 against the lab. |
 | `--h1-cli FILE` | AC-H2-12: the `p2pc` binary of the v0.1 release, to run against a hub of this checkout. |
 | `--h1-sdk DIR` | AC-H2-12: the `sdk/python` folder of the v0.1 release, run with `uv` against a hub of this checkout. |
+| `--kvm-agent COMMAND` | AC-H2-15: the command that runs `p2pc-agent` on this machine, a native Linux node, as the agent's user. The harness then runs the criterion's jobs through the hub of `P2PC_SERVER` and turns the node's `kvm` on, off and on again. |
 | `--no-cargo` | Does not run the workspace's tests (AC-H2-11 and the criteria that name tests then skip). |
 | `--include-ignored` | Also runs the `#[ignore]`d tests, which need a real Podman: only on a test node that has it. |
 
@@ -123,8 +126,27 @@ key, a join token, a pairing ticket or an invite.
 ## On the lab
 
 - **Test nodes with Podman.** `--include-ignored` runs the `#[ignore]`d tests too: the agent's tests against real
-  Podman (AC-H2-6, E11 part 2b), which need a node with rootless Podman (`crates/p2pc-agent/tests/podman_real.rs` says
-  how to run them).
+  Podman (AC-H2-6, AC-H2-15, E11 part 2b), which need a node with rootless Podman
+  (`crates/p2pc-agent/tests/podman_real.rs` says how to run them). The ones of AC-H2-15 also need a `/dev/kvm` that
+  the user who runs them can open.
+- **A native Linux node with KVM** (AC-H2-15): the one criterion that the harness runs on a node. On a Linux PC with
+  hardware virtualization, installed with `deploy/linux/install-node.sh` and enrolled in the lab's hub, as a user who
+  may run commands as the agent's user:
+
+  ```sh
+  cargo build -p p2pc-server -p p2pc-cli
+  export P2PC_SERVER=https://hub.example.com   # the lab's hub
+  export P2PC_API_KEY=...                      # an admin key, or one from `p2pc keys create --device kvm`
+  python3 tests/acceptance-h2/run.py --only AC-H2-15 \
+      --kvm-agent 'sudo -n runuser -u p2pc -- /usr/local/bin/p2pc-agent'
+  ```
+
+  It runs the criterion's job with and without `--device kvm`, then `p2pc-agent share set --devices none`, an estimate
+  and a job that must stay queued with `device_not_offered`, then `share set --devices kvm` and the 30 s limit. It
+  leaves the node opted in to `kvm`, as the criterion found it, and cancels a job it could not see end. **No other
+  node of that hub may offer `kvm`** (the check fails, saying so, when the estimate stays feasible), and the first job
+  pulls `docker.io/library/python:3.12-slim`. The command is split into arguments and never goes through a shell; the
+  report says only that the option was given. WSL2 is O-18: the same run inside a real WSL2 node's distro.
 - **The H1 harness** (AC-H2-12): give it the lab's machines file with `--h1-machines`; set up the lab as
   [`tests/acceptance/README.md`](../acceptance/README.md) says, with this checkout's hub.
 - **The v0.1 clients** (AC-H2-12): build the v0.1 CLI from its tag, and take its SDK folder. Extract the tag outside
@@ -156,7 +178,7 @@ cover the statuses, the sheet and its privacy rules, the recorder, the report, t
 spec row, every test a criterion names still in the sources, `MANUAL.md` and the table above still generated), the
 local hub's config, and real runs of the scripted criteria against the built binaries.
 
-The real runs (AC-H2-3 and AC-H2-7) start a hub and test devices on loopback, but their iroh endpoints look names up,
+The real runs (AC-H2-3, AC-H2-7 and AC-H2-15's hub) start a hub and test devices on loopback, but their iroh endpoints look names up,
 at public DNS-over-HTTPS resolvers when there is no local resolver, so they run only when asked to:
 
 ```sh
