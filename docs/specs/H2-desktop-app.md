@@ -202,7 +202,7 @@ slice is defined in §12). The Linux installers are unchanged.
 | Agent config | Share limits can change at run time (`p2pc-agent share set`), sent as `InventoryUpdate`. | §8.2 |
 | MCP server | One new tool, `p2pc_blob_put`, which reads a local file only from one upload directory, never through a symbolic link (SI-H2-21). `p2pc_run` takes blob digests, never local paths. The H1 tools are unchanged. | §7.8 |
 | `install.ps1` | Kept for developers. The app does not call it; `p2pc-wsl` reimplements its install, upgrade and uninstall rules with the same checks and the same state layout, and a parity test pins them (§8.3). | §8.3 |
-| Job devices (added 2026-12-17, from a real pilot) | Additive: `resources.devices` (only `kvm`), the owner's opt-in `[share] devices` (`p2pc-agent share set --devices`), the capability `job_devices` with `Inventory.devices`, placement only on nodes that offer every requested device (`reason_code` `device_not_offered`, error `unsupported_device`), the lease rejection `device_unavailable`, and one `--device` argument for the job that asked and no other (H1 §8, §9). Native Linux nodes only for now (O-18). | §11.6 |
+| Job devices (added 2026-12-17, from a real pilot) | Additive: `resources.devices` (only `kvm`), the owner's opt-in `[share] devices` (`p2pc-agent share set --devices`), the capability `job_devices` with `Inventory.devices`, placement only on nodes that offer every requested device (`reason_code` `device_not_offered`, error `unsupported_device`), the lease rejection `device_unavailable`, a key's `allowed_devices` (`403 job_device_not_allowed`; never a device principal), and one `--device` argument for the job that asked and no other (H1 §5, §8, §9). The same check on every profile; WSL2 is announced only after AC-H2-15 passes there (O-18). | §11.6 |
 
 ## 5. Identities, pairing and devices
 
@@ -226,7 +226,8 @@ A device key is never derived from, or sent to, anything else. Losing it means p
   (§5.5). `expires_in_s` defaults to 600 and is at most 3,600. `daily_unit_cap` and `allowed_images` have H1's meaning
   and no-escalation rule as for API keys (H1 §5): if the creator has a cap, the ticket must carry one at or below it,
   and if the creator has an image list, the ticket's list must be made only of its patterns, else
-  `403 escalation_denied`. `device_expires_in_s` (optional; absent: the device never expires) sets the device's
+  `403 escalation_denied`. A ticket carries no `allowed_devices`: a device never asks for a job device in this version
+  (§11.6, added 2026-12-17). `device_expires_in_s` (optional; absent: the device never expires) sets the device's
   `expires_at`, counted from the ticket's creation with `checked_add`; it must be a positive integer greater than
   `expires_in_s`, so a device is never born expired (else, or on overflow, `422 out_of_range`); if the creator has an
   `expires_at`, the ticket must set one at or before it (H1 §5: a longer life is more power), else
@@ -1195,7 +1196,8 @@ The chat UI is part of the web app (§9.4): it uses exactly the template's `allo
 `node_offline`, `read_only_field`, `unknown_template`, `invalid_params`, `templates_unavailable`, `singleton_running`,
 `join_request_closed`,
 `invalid_join_request`, `too_many_join_requests`, `web_app_origin_unset`, `upgrade_required`, `invalid_request`,
-`length_required`, `invalid_content_length`, `body_length_mismatch`, `too_many_uploads`, `unsupported_device` (§11.6).
+`length_required`, `invalid_content_length`, `body_length_mismatch`, `too_many_uploads`, `unsupported_device` and
+`job_device_not_allowed` (§11.6).
 `invalid_ticket` and
 `not_paired` are answered only on `p2pc/pair/1` and `p2pc/device/1` and have no HTTP status; every other one is in the
 OpenAPI document with its HTTP status. H1's `last_admin_key` stays,
@@ -1263,9 +1265,11 @@ output) apply to every new command.
   `p2pc_blob_put` is the only such place. The interactive `p2pc blobs put` and `p2pc run --input` read the path the
   user typed, as any CLI command does.
 - **Job devices** (§11.6, added 2026-12-17). `p2pc run`, `p2pc estimate` and `p2pc service run` take `--device <name>`
-  (repeatable), and `p2pc machines` shows the devices each node offers. The Python SDK's `jobs.run(...)` and estimate
-  take `devices=[...]`, and its `Resources` and `Inventory` models gain `devices`. MCP: `p2pc_run` and `p2pc_estimate`
-  take `devices`, an array whose input schema lists the closed names, and `p2pc_machines` shows them.
+  (repeatable), and `p2pc machines` shows the devices each node offers. `p2pc keys create --device <name>`
+  (repeatable) sets a key's `allowed_devices`, which `p2pc whoami` and `p2pc keys` show. The Python SDK's
+  `jobs.run(...)` and estimate take `devices=[...]`, key creation takes `allowed_devices`, and its `Resources`,
+  `Inventory` and key models gain them. MCP: `p2pc_run` and `p2pc_estimate` take `devices`, an array whose input schema
+  lists the closed names, and `p2pc_machines` shows them; an agent's key needs `--device kvm` to run KVM jobs.
 
 ## 8. Desktop app
 
@@ -1375,7 +1379,7 @@ output) apply to every new command.
 - **Share changes** run `p2pc-agent share set --cpu … --memory-mb … --gpu all|none --disk-mb … --volumes-mb …`. The
   agent validates (never above hardware, H1 §6), writes `agent.toml` atomically and sends `InventoryUpdate` within 10 s.
   Leases already running keep their reservation; lowering the share below what runs only stops new placements.
-  `--devices kvm|none` (§11.6) is for the owner of a native Linux node; the app has no control for it.
+  `--devices kvm|none` (§11.6) has no control in the app.
 - **Stop sharing** (joined PC) is H1 `-Stop`: disable the task, `wsl --terminate p2pc-node`. Running work is lost and
   retried elsewhere (H1 §9 "no checkpointing"); the app asks for confirmation when something runs.
 - **On the hub PC** the choices are "Pause", "Stop sharing this PC" (pause, then cancel this node's running jobs; the
@@ -2014,23 +2018,28 @@ only the job that asked gets it. They are host devices, unrelated to the paired 
 - **Opt-in per node, off by default.** `[share] devices = ["kvm"]` in `agent.toml`, or `p2pc-agent share set --devices
   kvm` (`none` turns it off), applied live like any share change (§8.4); running jobs keep their device. `share set`
   refuses a name it does not know; when the check below fails, it keeps the opt-in and prints doctor's fix.
-- **The `kvm` check.** The agent offers `kvm` only while all of these hold, checked at each detection (every `Hello`,
-  every 10 minutes), after a share change, and again when it accepts a lease:
-  - the native Linux profile (H1 §9.0) with crun. Nothing is offered on WSL2 (O-18), nor with `runtime = "runsc"`,
-    which no run has tried;
+- **The `kvm` check,** the same on every profile. The agent offers `kvm` only while all of these hold, checked at each
+  detection (every `Hello`, every 10 minutes), after a share change, and again when it accepts a lease:
+  - its runtime is not `runsc`, which no run has tried;
   - `/dev/kvm`, read with `lstat`, is a character device numbered 10:232 (a symbolic link fails);
-  - its mode lets others read and write it. Rootless Podman gives the job the container's own supplementary groups,
-    not the service user's (that would take `--group-add keep-groups`, which P2PC does not use), and maps non-root
-    users of the container to subordinate uids, so only those bits reach every job. A `/dev/kvm` open only to a group,
-    such as `0660 root:kvm`, is not offered (O-18);
-  - the agent, as its service user, opens it read-write.
-- **Doctor** shows each opted-in device as offered, or the check that failed with its fix: `kvm_missing` (virtualization
-  off in the firmware, the module not loaded, or nested virtualization off), `kvm_not_device`, `kvm_group_only` (also
-  saying whether the service user is in that group), `kvm_not_openable`, `job_devices_unsupported` (WSL2, runsc). Run
-  as another user, it shows the open check as not checked, like the egress socket check. **`containers_conf_devices`**
-  is blocking: a `devices` default in any `containers.conf` that Podman reads for the user that runs it (the system
-  files, their `.d` drop-ins and the user's own, containers.conf(5)) reaches every container, so while one is set the
-  agent reports its sandbox not ready (H1 §9.0) and the node gets no job. The pilot's workaround is one: remove it.
+  - its mode lets others read and write it. Podman gives a job the container's own groups, not the service user's
+    (P2PC does not use `--group-add keep-groups`), and runs it as unprivileged host uids that do not own the device,
+    so only those bits reach every job. A `/dev/kvm` open only to a group is not offered: a Windows 11 test PC's WSL2
+    distro with systemd-udev showed `crw-rw---- root kvm 10, 232`, so a WSL2 node offers `kvm` only once it is 0666;
+  - the agent opens it read-write as its own user.
+- **Doctor** shows each opted-in device as offered, or the check that failed with its fix: `kvm_missing`
+  (virtualization off in the firmware, the module not loaded, or nested virtualization off), `kvm_not_device`,
+  `kvm_not_openable`, `job_devices_unsupported` (runsc) and `kvm_group_only`, which also says whether the agent's user
+  is in that group. The fix for `kvm_group_only`: on native Linux, a udev rule `KERNEL=="kvm", MODE="0666"`, which
+  gives KVM to every local user; on WSL2, a boot step in the node distro that sets 0666, with the warning that the WSL2
+  VM's `/dev` may be shared by every distro of that Windows user, so the change would reach all of them (not
+  verified). The agent never changes the mode itself. Run as another user, doctor shows the open check as not checked,
+  like the egress socket check.
+- **`containers_conf_devices`** is blocking: a `devices` default in any `containers.conf` that Podman reads for the
+  user that runs it (the system files, their `.d` drop-ins and the user's own, containers.conf(5)) reaches every
+  container, so while one is set the agent reports its sandbox not ready (H1 §9.0) and the node gets no job. Doctor
+  names each such file and gives the fix: delete that `devices` line and use `p2pc-agent share set --devices kvm`
+  instead; the node is ready again at the agent's next detection. The pilot's workaround is such a default.
 - **Protocol** (H1 §6 "Compatibility"). An agent that implements this section declares `job_devices` (§6.1) and sends
   `Inventory.devices`, the names it offers now (at most 8; absent or empty: none). A change goes out as an
   `InventoryUpdate` (within 10 s of a `share set`) and is a node change for H1's offer cap (H1 §8). The hub reads
@@ -2042,8 +2051,12 @@ only the job that asked gets it. They are host devices, unrelated to the paired 
   accounting, unlike GPUs; any number of device jobs may run on a node within its CPU, memory and disk, and best fit
   and metering ignore devices. A node that declared the capability without offering a requested device is ineligible
   with `reason_code` `device_not_offered` (§7.2) and the `reason` "no node offers device `<name>`: turn it on for a
-  Linux node with `p2pc-agent share set --devices <name>`"; `POST /v1/estimate` then answers `feasible: false` with
-  the same `reason`. A node without the capability is `missing_capability` (§6.1).
+  node with `p2pc-agent share set --devices <name>`"; `POST /v1/estimate` then answers `feasible: false` with the
+  same `reason`. A node without the capability is `missing_capability` (§6.1).
+- **Who may ask** (H1 §5). A key may ask for a device only if it has the `admin` scope, which implies every device, or
+  if its `allowed_devices` (stored with the key, an additive migration) names the device. A device principal (§5.5)
+  never may in this version, whatever its scopes. Otherwise `POST /v1/jobs` and `POST /v1/estimate` answer
+  `403 job_device_not_allowed`.
 - **Lease acceptance.** The agent parses the names strictly (one it does not know: `invalid_job`) and runs the check of
   each requested device again. If one fails or is no longer opted in, it answers `LeaseRejected{reason:
   "device_unavailable"}` (a rejected offer, never an attempt; only a hub that sends device leases gets this reason) and
@@ -2052,15 +2065,16 @@ only the job that asked gets it. They are host devices, unrelated to the paired 
   from a JobSpec string: `--device=/dev/kvm:/dev/kvm:rw` for `kvm` (no `m`: with `--cap-drop=all` no job creates a
   device node anyway), after the GPU's `--device` and before the `--` that ends Podman's options. Nothing else changes:
   no `--group-add`, no capability, no `--privileged`. A job that did not ask gets no device on any node, opted in or
-  not: its argv is the one it had before this section, byte for byte. A device is not a host path in the sense of hard
-  rule 3 and H1 §9's "Never" line: like the CDI GPU, it is a device node, passed only from this list.
+  not: its argv is the one it had before this section, byte for byte. With the CDI GPU (H1 §9), this list is the
+  closed list of device nodes a job can get, which CONTRIBUTING hard rule 3 names.
 - **Security.** `kvm` gives a job the host kernel's KVM interface (§11.5). That is acceptable only because a node runs
   its owner's jobs alone (SI-1), in pool `mine`, the only pool that may carry `resources.devices`. A shared or
   community pool, if one ever exists, refuses them (`422 unsupported_device`) unless a VM-class sandbox provides the
   device inside its guest, never the host's own `/dev/kvm` (hard rule 1). Tests: SI-H2-23. Acceptance: AC-H2-15.
 - **Docs.** `docs/cli.md`: a `--device NAME` row in the `p2pc run` flags table (for `p2pc estimate` and `p2pc service
-  run` too) and the devices in `p2pc machines`. `docs/mcp.md`: `devices` among the `p2pc_run` and `p2pc_estimate`
-  parameters. `deploy/README.md`: turning `kvm` on for a Linux node, the mode `/dev/kvm` needs, and removing a
+  run` too), `--device` for `p2pc keys create`, and the devices in `p2pc machines`. `docs/mcp.md`: `devices` among the
+  `p2pc_run` and `p2pc_estimate` parameters, and `--device kvm` in the agent key's table, which an agent needs for KVM
+  jobs. `deploy/README.md`: turning `kvm` on, the mode `/dev/kvm` needs on Linux and on WSL2, and removing a
   `containers.conf` `devices` default. `docs/security/residual-risks.md`: the §11.5 entry.
 
 ## 12. Metering
@@ -2310,7 +2324,7 @@ H1's SI-1 to SI-13 stay in force and keep their tests.
 | SI-H2-20 | Ledger and caps stay exact with two kinds of principal and daily slices (§5.6, §12). Every row of `jobs`, `usage_records` and `join_tokens` names exactly one principal (`CHECK`); idempotency deduplicates per principal for keys and for devices alike; the ledger stays append-only after the rebuild; `spent(P, D)` never counts a service's reservation and the slices written against it twice, and gives H1's numbers for batch jobs. Tests: inserts with both or neither principal column set fail; two submissions with one idempotency key from one device give one job, and from two devices or from a device and a key give two; `UPDATE` and `DELETE` on `usage_records` fail after the migration; the migration test of §5.6; a property test with an injectable clock over batch and service jobs of key and device principals crossing midnights (reservations, slices, requeues, cancels), checking after every step that `spent(P, D)` equals the reference sum of §12, that a service's rows for a day exceed that day's `cap_reserved_units` only by an estimated slice of an attempt the hub could not reach at `cap_deadline` (up to the end it observed), by a slice that ran on while the hub was down (until its catch-up at start), or by the stop grace of a service stopped at a day boundary or a new attempt, and that ledger invariant 6 (one row per finished slice) holds; H1's cap tests pass unchanged. `GET /v1/usage` over the same histories: `attempts` counts last slices only (a service that crossed three midnights is one attempt), `estimated_attempts` and `estimated_slices` match the reference, `group_by=key` with device rows present returns key groups only and never fails to decode, `group_by=principal` covers every row, and a midnight slice's `max_rss_mb` is the attempt's peak so far. |
 | SI-H2-21 | The MCP tool `p2pc_blob_put` reads only regular, non-hidden files inside the configured upload directory, of at most `max_blob_mb`, through no symbolic link in any component, from one descriptor (§7.8). `p2pc mcp` creates the directory 0700 and refuses an unsafe one. Tests (each refused with `path_not_allowed` and nothing uploaded): `../` traversal and a `..` component in the middle; an absolute path outside the directory (`/etc/passwd`, the CLI's credentials file); a symbolic link inside the directory to a file outside it, one to a directory outside it used as a middle component, and the upload directory itself replaced by a link; a hidden file and a file under a hidden directory; a FIFO (the call does not block), a socket and a device node; a sparse file over `max_blob_mb`; a file that grows during the upload. Start-up tests: an upload directory with group or other access, one that is the home directory, and one that contains the credentials directory are refused. |
 | SI-H2-22 | The desktop app's web app verification (§9.6) accepts a deployed build only with a manifest signed by the release key and a `web_version` at or above its persisted high-water mark, which starts at its own release's web build version and never goes down; a newer valid build is a notice, never the tampering warning. Tests with test-signed fixtures: the app's own build (verified); a newer valid build (verified, a notice, the mark rises); then the previous build, validly signed (the rollback warning, also after an app restart); a missing manifest, a bad signature and a manifest signed with another key (the unsigned warning offering a self-hosted copy; "Not verified: self-built copy" when `web_app_origin` is not the official origin); a valid manifest with one changed file (the red tampering warning); a valid build whose `min_hub_version` is above the local hub (the update-the-hub notice). |
-| SI-H2-23 | A job gets a host device only when it asked for it and its node offers it (§11.6, added 2026-12-17): each requested name maps to one fixed argument and the agent passes no other device; a node offers a device only once its owner listed it and while its check passes; the hub places a device job only on a node that declared `job_devices` and offers every requested name. Tests: golden argv with and without `resources.devices` (without it, unchanged byte for byte); `POST /v1/jobs` and `POST /v1/estimate` with an unknown name, a path such as `/dev/sda`, a name twice and five names get `422` and create nothing; a scheduler property test never places a device job on a node without the capability or without the device, and `device_not_offered` is the reason when only such nodes exist; the agent answers `invalid_job` to an unknown name and `device_unavailable` to a device it does not offer (not listed, `/dev/kvm` missing, a symbolic link, a block device, a group-only mode), and starts nothing; on a real rootless node opted in to `kvm`, a job without the request finds no `/dev/kvm`; a `devices` default in a test `containers.conf` fails doctor and makes the sandbox not ready. |
+| SI-H2-23 | A job gets a host device only when it asked for it, its principal may ask for it and its node offers it (§11.6, added 2026-12-17): each requested name maps to one fixed argument and the agent passes no other device; a node offers a device only once its owner listed it and while its check passes; the hub places a device job only on a node that declared `job_devices` and offers every requested name; a key asks only with `admin` or a matching `allowed_devices`, and a device principal never does. Tests: golden argv with and without `resources.devices` (without it, unchanged byte for byte); `POST /v1/jobs` and `POST /v1/estimate` with an unknown name, a path such as `/dev/sda`, a name twice and five names get `422` and create nothing; a non-`admin` key without `kvm` in `allowed_devices`, and a device principal, an `admin` one included, get `403 job_device_not_allowed`, while an `admin` key and a key that lists `kvm` pass; creating or revoking a key whose `allowed_devices` name a device the caller may not ask for gets `403 escalation_denied`, and `allowed_devices` on an `admin` key gets `422`; a scheduler property test never places a device job on a node without the capability or without the device, and `device_not_offered` is the reason when only such nodes exist; the agent answers `invalid_job` to an unknown name and `device_unavailable` to a device it does not offer (not listed, `/dev/kvm` missing, a symbolic link, a block device, a group-only mode, runsc), and starts nothing; on a real node opted in to `kvm`, a job without the request finds no `/dev/kvm`; a `devices` default in a test `containers.conf` fails doctor and makes the sandbox not ready. |
 
 ### 15.2 Threat model additions
 
@@ -2469,7 +2483,7 @@ T2-14 and must land before T2-15. The desktop lane (T2-40 → T2-45) is about 14
 | O-15 | Windows 10 support in the app. | Owner | Not in the beta. |
 | O-16 | Putting the two proposed hard-rule exceptions of §4.3 in force: persistent volumes (ADR-015) and inbound iroh connections on the hub PC (ADR-016, §10.5). | Architect | **Closed (2026-11-11).** The architect accepted this spec after E11 part 1 (2026-11-10, §18 E11: an Ollama GPU service ran in the WSL2 node distro under Podman 4.9.3 with `--userns=auto`, `--cap-drop=all`, `no-new-privileges` and a CDI GPU, and `:U` did not follow a planted symlink to a root-owned file outside the volume). One separate change ("docs: put the H2 hard-rule exceptions in force (O-16)") amended CONTRIBUTING hard rule 3 and H1 §9's "Never" line, and hard rule 4 and H1 §10, together, and marked ADR-015 and ADR-016 Accepted; T2-22, T2-11, T2-41, T2-43 and T2-44 are no longer blocked by it (§17). The invite-listener clause of the listening exception is subject to E10, whose invite-listener check passed on 2026-12-05 (§18, E10 part 1). If that check fails in any later run, that clause lapses until one reviewed change amends hard rule 4, H1 §10 and ADR-016 together. A joining-PC listener with an IP transport is never covered. E11 part 2a (2026-11-12, done) showed that `:U` re-owns no target outside the volume, through links to a file and to a directory and across a remount, and that `:idmap` is not usable there, so `:U` stays; T2-22 and T2-50 wait on nothing more from E11. E11 part 2b runs after T2-22 as part of T2-60 and is a precondition of nothing. |
 | O-17 | Loopback path from the app to its hub (§10.1). | Architect | H3, after a reviewed change of §4.3 and ADR-016. |
-| O-18 | Job devices beyond a native Linux node whose `/dev/kvm` is open to others (§11.6): the WSL2 profile (root Podman with `--userns=auto`; the pilot found `/dev/kvm` present in WSL2 with nested virtualization, but no job used it there), and a `/dev/kvm` open only to a group, which needs `--group-add keep-groups` (crun only; it hands the job every supplementary group of the service user). | Architect | Not offered (added 2026-12-17); a real run of each decides. |
+| O-18 | Job devices on WSL2 (§11.6): run AC-H2-15 on a real WSL2 node (Windows 11, nested virtualization), with `/dev/kvm` set to 0666 by a boot step in the node distro. | Architect | The architect runs it on a test machine (added 2026-12-17). It does not block the merge for native Linux; the release notes list WSL2 only after it passes. |
 
 ## 19. Sources
 
