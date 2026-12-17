@@ -714,7 +714,7 @@ fn si_h2_23_a_lease_gets_the_device_only_when_it_asks_and_the_check_passes() {
     use p2pc_proto::api::JobDevice;
 
     use crate::config::Share;
-    use crate::devices::{DeviceGate, FakeDevices, NodeStat};
+    use crate::devices::{DeviceGate, FakeDevices, FileKind, NodeStat};
     use crate::host::Host;
 
     const KVM_ARG: &str = "--device=/dev/kvm:/dev/kvm:rw";
@@ -797,8 +797,25 @@ fn si_h2_23_a_lease_gets_the_device_only_when_it_asks_and_the_check_passes() {
             };
         // The check fails now, whatever the last inventory said.
         type Break = Box<dyn Fn(&FakeDevices)>;
-        let broken: [(&str, Break); 4] = [
+        let broken: [(&str, Break); 6] = [
             ("gone", Box::new(|k| k.set_node(NodeStat::Missing))),
+            (
+                "a symbolic link",
+                Box::new(|k| {
+                    let mut node = FakeDevices::kvm_node(0o777);
+                    node.kind = FileKind::Symlink;
+                    k.set_node(NodeStat::Found(node));
+                }),
+            ),
+            (
+                // `lstat` reports a block device as "not a character device", with the same numbers or not.
+                "a block device",
+                Box::new(|k| {
+                    let mut node = FakeDevices::kvm_node(0o666);
+                    node.kind = FileKind::Other;
+                    k.set_node(NodeStat::Found(node));
+                }),
+            ),
             (
                 "group only",
                 Box::new(|k| k.set_node(NodeStat::Found(FakeDevices::kvm_node(0o660)))),
