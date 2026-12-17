@@ -543,10 +543,13 @@ impl DeviceGate {
 
 // --- containers.conf ---------------------------------------------------------------------------------------------
 
-/// The fix of `containers_conf_devices` (H2 §11.6). The agent never applies it.
+/// The fix of `containers_conf_devices` (H2 §11.6). The agent never applies it. An agent builds its sandbox driver
+/// once, at start (`node::build`): one that started while the line was there reports the node ready again at its
+/// next detection, but takes leases only after a restart, as with every other §9.0 problem.
 pub const CONTAINERS_CONF_DEVICES_FIX: &str = "delete that `devices` line and use `p2pc-agent share set --devices kvm` \
      instead: a job then gets the device only when it asks for it. The node is ready again at the agent's next \
-     detection (at most 10 minutes, or restart the agent)";
+     detection (at most 10 minutes); an agent that started while the line was there runs jobs again only after a \
+     restart, so restart it";
 
 /// Most drop-in files read from one directory.
 const MAX_DROP_INS: usize = 256;
