@@ -643,6 +643,7 @@ mod tests {
                 &FakeRunner::new(),
                 crate::config::Runtime::Crun,
                 Path::new("/var/lib/p2pc"),
+                &[],
                 std::time::Duration::from_secs(crate::config::DEFAULT_DETECT_TIMEOUT_S),
             ));
         (dir, probe)

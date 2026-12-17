@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 use p2pc_proto::api::{
-    Capacity, CpuInfo, GpuInfo, GpuStatus, GpuStatusKind, Inventory, Platform, SandboxCapability, Wsl2Health,
+    Capacity, CpuInfo, GpuInfo, GpuStatus, GpuStatusKind, Inventory, JobDevice, Platform, SandboxCapability, Wsl2Health,
 };
 use p2pc_proto::protocol::{MAX_TEXT_LEN, ProtocolViolation, validate_inventory};
 use serde::Serialize;
@@ -222,17 +222,31 @@ pub struct Report {
 /// Probes the machine and builds a validated inventory. Never cached. A GPU UUID in `share.gpus` that is not on the
 /// machine is an error: use this at start and in `doctor`, where it is most likely a typo.
 pub async fn detect(host: &Host, runner: &impl CommandRunner, config: &Config) -> Result<Report, DetectError> {
-    probe(host, runner, config.runtime, &config.data_dir, config.detect_timeout())
-        .await
-        .report(config)
+    probe(
+        host,
+        runner,
+        config.runtime,
+        &config.data_dir,
+        &config.share.devices,
+        config.detect_timeout(),
+    )
+    .await
+    .report(config)
 }
 
 /// [`detect`] for the periodic re-detection (every 10 minutes, and on every `Hello`): a listed GPU that is not
 /// there any more (an unplugged eGPU) is skipped with a warning, so it never stops the whole detection.
 pub async fn detect_periodic(host: &Host, runner: &impl CommandRunner, config: &Config) -> Result<Report, DetectError> {
-    probe(host, runner, config.runtime, &config.data_dir, config.detect_timeout())
-        .await
-        .report_with(config, MissingGpu::Skip)
+    probe(
+        host,
+        runner,
+        config.runtime,
+        &config.data_dir,
+        &config.share.devices,
+        config.detect_timeout(),
+    )
+    .await
+    .report_with(config, MissingGpu::Skip)
 }
 
 /// What the plain file reads of one detection found (`/proc`, `/etc`, `/dev`).
@@ -297,6 +311,9 @@ impl HostFacts {
 /// Why a fact is unknown when the detection's file reads did not finish.
 const UNREAD: &str = "the machine's files could not be read in time";
 
+/// Why the `kvm` facts are unknown on a node whose owner did not turn the device on: nothing looked at it.
+const NOT_TURNED_ON: &str = "the device is not turned on, so it was not looked at";
+
 /// Why a check that must run as the agent's user would not: the data dir belongs to someone else, so this process
 /// (`sudo p2pc-agent doctor`) is not the agent's user. The same test as doctor's egress socket check.
 fn not_the_agent(data_dir: &Path) -> Option<String> {
@@ -313,8 +330,9 @@ fn not_the_agent(data_dir: &Path) -> Option<String> {
 }
 
 /// Blocking: reads the machine's files. Run it only from `spawn_blocking`. `data_dir` is the real path of the agent's
-/// data dir: its owner says whether this process is the agent's user.
-fn read_host_facts(host: &Host, data_dir: &Path) -> HostFacts {
+/// data dir: its owner says whether this process is the agent's user. `kvm_on`: whether the owner turned `kvm` on; only
+/// then is `/dev/kvm` looked at.
+fn read_host_facts(host: &Host, data_dir: &Path, kvm_on: bool) -> HostFacts {
     let cpu = host.read("/proc/cpuinfo").map(|t| parse::cpuinfo(&t)).ok();
     let platform = platform::detect(host);
     HostFacts {
@@ -347,7 +365,11 @@ fn read_host_facts(host: &Host, data_dir: &Path) -> HostFacts {
         wsl_conf: host.read("/etc/wsl.conf").ok(),
         windows_path: host.path_var().map(parse::windows_path_entries).unwrap_or_default(),
         binfmt_interop: platform::binfmt_interop_visible(host),
-        kvm: devices::kvm_facts(host, not_the_agent(data_dir).as_deref()),
+        kvm: if kvm_on {
+            devices::kvm_facts(host, not_the_agent(data_dir).as_deref())
+        } else {
+            KvmFacts::unknown(NOT_TURNED_ON)
+        },
         containers_conf: devices::containers_conf_devices(host, host.containers_conf_env()),
     }
 }
@@ -410,11 +432,15 @@ async fn blocking_until<T: Send + 'static>(
 /// Reads and runs everything the inventory needs, within one overall `timeout`. Never fails; missing things are
 /// reported in the result. A part that has not answered by the deadline is reported as unknown, with a note in
 /// [`Probe::notes`]; the rest of the inventory is still reported. The file reads run on the blocking pool.
+///
+/// `devices` is the owner's `[share] devices` (H2 §11.6): a device is looked at, and opened, only when its owner turned
+/// it on. On a node that did not, the agent never touches `/dev/kvm`.
 pub async fn probe(
     host: &Host,
     runner: &impl CommandRunner,
     runtime: Runtime,
     data_dir: &Path,
+    devices: &[JobDevice],
     timeout: Duration,
 ) -> Probe {
     let start = Instant::now();
@@ -434,8 +460,9 @@ pub async fn probe(
     let mut facts = {
         let h = host.clone();
         let data_path = host.path(data_dir);
+        let kvm_on = devices.contains(&JobDevice::Kvm);
         blocking_until(host, FLIGHT_HOST_FILES, deadline, move || {
-            read_host_facts(&h, &data_path)
+            read_host_facts(&h, &data_path, kvm_on)
         })
         .await
         .or_note("reading /proc and /etc", timeout, &mut notes)

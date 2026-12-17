@@ -612,6 +612,7 @@ async fn wsl2_binfmt_entry_alone_is_only_a_note() {
             &base_runner(Platform::Wsl2),
             Runtime::Crun,
             Path::new("/var/lib/p2pc"),
+            &[],
             Duration::from_secs(15),
         )
         .await;
@@ -1326,8 +1327,13 @@ async fn a_device_is_offered_only_when_turned_on_and_usable() {
         let kvm = FakeDevices::usable();
         let host = host_with_kvm(&m, &kvm);
         let data_dir = Path::new("/var/lib/p2pc");
-        // Not turned on: nothing is offered, and nothing is said about it.
+        // Not turned on: nothing is offered, nothing is said about it, and the agent did not touch the device.
         let off = detect(&host, &runner, &config(data_dir)).await.unwrap();
+        assert_eq!(
+            (kvm.lstats(), kvm.opens()),
+            (0, 0),
+            "{platform:?}: off means not looked at"
+        );
         assert!(off.inventory.devices.is_empty(), "{platform:?}");
         assert!(off.local.devices.is_empty(), "{platform:?}");
         assert!(
@@ -1336,6 +1342,11 @@ async fn a_device_is_offered_only_when_turned_on_and_usable() {
         );
         // Turned on, and the check passes.
         let on = detect(&host, &runner, &config_with_kvm(data_dir)).await.unwrap();
+        assert_eq!(
+            (kvm.lstats(), kvm.opens()),
+            (1, 1),
+            "{platform:?}: one look for each detection"
+        );
         assert_eq!(on.inventory.devices, ["kvm"], "{platform:?}");
         assert_eq!(on.local.devices[0].state, DeviceState::Offered);
         assert!(on.local.share.warnings.is_empty(), "{:?}", on.local.share.warnings);

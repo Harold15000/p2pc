@@ -744,6 +744,7 @@ struct FakeState {
     node: NodeStat,
     open: Result<(), String>,
     groups: Option<Vec<u32>>,
+    lstats: u64,
     opens: u64,
 }
 
@@ -756,6 +757,7 @@ impl FakeDevices {
                 node,
                 open: Ok(()),
                 groups: Some(vec![1000, 100]),
+                lstats: 0,
                 opens: 0,
             })),
         }
@@ -803,11 +805,19 @@ impl FakeDevices {
     pub fn opens(&self) -> u64 {
         self.lock().opens
     }
+
+    /// How many times the device was looked at (`lstat`).
+    #[must_use]
+    pub fn lstats(&self) -> u64 {
+        self.lock().lstats
+    }
 }
 
 impl DeviceAccess for FakeDevices {
     fn lstat(&self, _path: &Path) -> NodeStat {
-        self.lock().node.clone()
+        let mut state = self.lock();
+        state.lstats += 1;
+        state.node.clone()
     }
 
     fn open_read_write(&self, _path: &Path) -> Result<(), String> {

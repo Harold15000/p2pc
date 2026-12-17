@@ -239,6 +239,7 @@ fn doctor_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         &SystemRunner::default(),
         config.runtime,
         &config.data_dir,
+        &config.share.devices,
         config.detect_timeout(),
     ))?;
     let report = probe.clone().report(&config);
