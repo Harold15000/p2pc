@@ -1272,6 +1272,14 @@ impl<E: Engine, C: Cgroups, X: Egress> Sandbox for PodmanDriver<E, C, X> {
         }
     }
 
+    fn memory_in_use_mb(&self, lease: &LeaseId) -> Option<u64> {
+        // Rounded down: what is added back to the free memory is never more than the lease uses.
+        self.shared
+            .cgroups
+            .memory_current(lease)
+            .map(|bytes| bytes / (1024 * 1024))
+    }
+
     async fn prepare(
         &self,
         enrolled: &AccountId,

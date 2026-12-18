@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use p2pc_agent::config::{Config, ConfigSource, Env, GpuShare, Hardware, ShareUpdate, ShareWatcher};
+use p2pc_agent::config::{
+    Config, ConfigSource, Env, GpuShare, Hardware, MemoryMode, OnBattery, ResolvedShare, ShareUpdate, ShareWatcher,
+};
 use p2pc_agent::connection::daemon::Daemon;
 use p2pc_agent::connection::endpoint::{IrohConnector, relay_mode, server_addr};
 use p2pc_agent::connection::exit;
@@ -32,8 +34,10 @@ use p2pc_agent::doctor::{self, Findings, IdentityState};
 use p2pc_agent::executor::SystemClock;
 use p2pc_agent::executor::status::{LeasesFile, render_leases};
 use p2pc_agent::host::Host;
+use p2pc_agent::host_report;
 use p2pc_agent::identity::{IDENTITY_FILE, Identity};
 use p2pc_agent::inventory;
+use p2pc_agent::live::monitor::{self, HostSource, LeaseMemory, LiveFile, LiveStatus, Monitor};
 use p2pc_agent::node::{self, Node, NodeFacts, lock_data_dir};
 use p2pc_agent::runner::SystemRunner;
 use p2pc_net::relays::{HttpProber, RELAY_PROBE_TIMEOUT, Role, check_relay_map};
@@ -99,6 +103,10 @@ enum Command {
     },
     /// Check that this machine is ready to run jobs, with a fix hint for each problem. Never applies a fix.
     Doctor,
+    /// Take Windows' free memory and power state from the desktop app (WSL2). Run by the app, which writes one JSON
+    /// line every 5 s to this command's standard input; each accepted line replaces `host-report.json` in the data
+    /// dir, and the running agent then offers no more memory than Windows has free and pauses on battery.
+    HostReport,
 }
 
 #[derive(Debug, Subcommand)]
@@ -132,6 +140,15 @@ enum ShareAction {
         /// Pause sharing (`true`: new work is refused, running work continues) or resume it (`false`).
         #[arg(long, value_name = "true|false")]
         paused: Option<bool>,
+        /// What the memory offer follows: `available` offers the memory that is free right now, minus a margin for
+        /// the owner and never above the cap; `fixed` offers the cap whatever is free. It takes no figure: the cap is
+        /// `--memory-mb`.
+        #[arg(long, value_name = "available|fixed")]
+        memory: Option<MemoryMode>,
+        /// On battery: `pause` takes no new job while this machine runs on its battery (running work continues);
+        /// `run` keeps sharing.
+        #[arg(long, value_name = "pause|run")]
+        on_battery: Option<OnBattery>,
     },
 }
 
@@ -166,10 +183,9 @@ fn block_on<F: std::future::Future>(f: F) -> anyhow::Result<F::Output> {
     Ok(rt.block_on(f))
 }
 
-fn config_show(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
-    let (source, mut config) = load(cli, env)?;
-    // Fill the hardware-dependent defaults from /proc only; GPUs are checked by `inventory`, which runs nvidia-smi.
-    let host = Host::system();
+/// The share in force with its hardware-dependent defaults filled from `/proc` only; GPUs are checked by `inventory`,
+/// which runs nvidia-smi.
+fn share_from_proc(config: &Config, host: &Host) -> anyhow::Result<ResolvedShare> {
     let probe_cpu = host
         .read("/proc/cpuinfo")
         .map(|t| p2pc_agent::parse::cpuinfo(&t).logical);
@@ -179,13 +195,35 @@ fn config_show(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         .ok()
         .and_then(|t| p2pc_agent::parse::meminfo_total_mb(&t))
         .context("cannot read the RAM size from /proc/meminfo")?;
-    let resolved = config.share.resolve(&Hardware {
+    Ok(config.share.resolve(&Hardware {
         cores,
         memory_mb,
         disk_mb: None,
         gpus: &[],
         gpu_detection_ok: false,
-    })?;
+    })?)
+}
+
+/// Live capacity for `status --json` and `doctor` (H2 §8.10 "Where it shows"): one read of this machine, and where
+/// the running agent's rules stand when one runs. `cap_mb`: the memory cap when the caller detected it.
+fn live_status(config: &Config, cap_mb: Option<u64>) -> anyhow::Result<LiveStatus> {
+    let host = Host::system();
+    let platform = p2pc_agent::platform::detect(&host);
+    let cap_mb = cap_mb.or_else(|| share_from_proc(config, &host).ok().map(|share| share.memory_mb));
+    // Only the running agent keeps the file current: an earlier run's file says nothing about now.
+    let agent = node::agent_running(&config.data_dir)
+        .then(|| LiveFile::in_dir(&config.data_dir).read())
+        .flatten();
+    let source = HostSource::new(host, platform, &config.data_dir);
+    block_on(monitor::status(&source, &config.share, platform, cap_mb, agent))
+}
+
+fn config_show(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
+    let (source, mut config) = load(cli, env)?;
+    let resolved = share_from_proc(&config, &Host::system())?;
+    let (psi_high, psi_low) = config.share.memory_psi();
+    config.share.memory_psi_high = Some(psi_high);
+    config.share.memory_psi_low = Some(psi_low);
     config.share.cpu_cores = Some(resolved.cpu_cores);
     config.share.memory_mb = Some(resolved.memory_mb);
     config.share.disk_mb = Some(resolved.disk_mb);
@@ -246,6 +284,8 @@ fn doctor_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         &config.relays(),
         config.server.is_some(),
     ))?;
+    // H2 §8.10: what the node offers of its memory right now, and why. Information, never a verdict.
+    let live = live_status(&config, report.as_ref().ok().map(|r| r.local.share.memory_mb))?;
     let (text, ready) = doctor::render(&Findings {
         config_source: describe(&source),
         config_error,
@@ -254,6 +294,7 @@ fn doctor_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         report: &report,
         egress_socket,
         relays,
+        live: Some(&live),
     });
     print!("{text}");
     Ok(if ready { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -376,12 +417,16 @@ fn run_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         let gate_file = GateFile::in_dir(&config.data_dir);
         gate_file.reset();
         tokio::spawn(gate_file.keep(connector.egress_report(), time::OffsetDateTime::now_utc));
+        // Live capacity leaves where its rules stand for `status` and `doctor` (H2 §8.10); the same holds for its file.
+        let live_file = LiveFile::in_dir(&config.data_dir);
+        live_file.reset();
         let host = Host::system();
         let ttl = std::time::Duration::from_secs(config.agent_lease_ttl_s);
         // The lease executor (T10a): the sandbox driver as this node can build it now, the executor on top of it, the
         // leftovers of an earlier process swept before the first Hello (no checkpointing in v0.1, §9).
         let uplink = Uplink::new();
         let facts = NodeFacts::detect(&host, &config).await;
+        let platform = facts.platform;
         let Node {
             executor,
             offers,
@@ -405,6 +450,16 @@ fn run_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         // Volume upkeep (H2 §11.3): retries the removal of containers that still hold a volume, and expires unused
         // volumes.
         tokio::spawn(node::keep_volumes(executor.clone()));
+        // Live capacity (H2 §8.10): the monitor reads this machine every 5 s, answers the executor at each admission
+        // and tells the session what to send. It reads the leases' memory use; it never touches a lease.
+        let leases = Arc::downgrade(&executor);
+        let leases: std::sync::Weak<dyn LeaseMemory> = leases;
+        let live = Monitor::new(
+            Arc::new(HostSource::new(host.clone(), platform, &config.data_dir).with_leases(leases)),
+            share.clone(),
+        )
+        .with_file(live_file);
+        executor.set_admission(Arc::new(live.clone()));
         let shared = Shared {
             owner: server.account_id,
             agent_lease_ttl: ttl,
@@ -433,6 +488,8 @@ fn run_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
             volumes,
             // Whether the driver fetches blob inputs over this connection: `node::build` says (H2 §7.5).
             blob_inputs,
+            // The live memory offer and the pause on battery (H2 §8.10).
+            live: Some(live.clone()),
         };
         let daemon = Daemon {
             shared,
@@ -448,6 +505,7 @@ fn run_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
             tracing::info!("stopping");
             let _ = stop_tx.send(true);
         });
+        tokio::spawn(live.run(stop_rx.clone()));
         let (net_tx, net_rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(watch_network(config.iroh.direct_addresses.clone(), bind, net_tx));
         tracing::info!(node_id = %id.node_id(), server = %server.node_id, "p2pc-agent running");
@@ -518,7 +576,8 @@ fn status_cmd(cli: &Cli, env: &Env, json: bool) -> anyhow::Result<ExitCode> {
         let running = p2pc_agent::node::agent_running(&config.data_dir);
         let node_id = identity.as_ref().map(Identity::node_id);
         let leases = LeasesFile::in_dir(&config.data_dir).read();
-        let status = status_json(&config, state.as_ref(), node_id.as_ref(), running, leases.as_ref());
+        let mut status = status_json(&config, state.as_ref(), node_id.as_ref(), running, leases.as_ref());
+        status.live_capacity = Some(live_status(&config, None)?);
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(ExitCode::SUCCESS);
     }
@@ -554,7 +613,8 @@ fn status_cmd(cli: &Cli, env: &Env, json: bool) -> anyhow::Result<ExitCode> {
 fn share_set_cmd(cli: &Cli, env: &Env, update: &ShareUpdate) -> anyhow::Result<ExitCode> {
     if update.is_empty() {
         eprintln!(
-            "error: nothing to change: give at least one of --cpu, --memory-mb, --gpu, --disk-mb, --volumes-mb, --paused"
+            "error: nothing to change: give at least one of --cpu, --memory-mb, --memory, --gpu, --disk-mb, \
+             --volumes-mb, --paused, --on-battery"
         );
         return Ok(ExitCode::from(exit::FAILURE));
     }
@@ -573,6 +633,23 @@ fn share_set_cmd(cli: &Cli, env: &Env, update: &ShareUpdate) -> anyhow::Result<E
             },
             source.path().display()
         );
+        return Ok(ExitCode::SUCCESS);
+    }
+    // The memory mode and the battery rule offer nothing beyond the limits in force either (H2 §8.10).
+    if !update.changes_limits() {
+        p2pc_agent::config::write_share_update(source.path(), update, env)?;
+        if let Some(paused) = update.paused {
+            println!(
+                "Sharing {}.",
+                if paused {
+                    "paused: new work is refused, running work continues"
+                } else {
+                    "resumed"
+                }
+            );
+        }
+        print_live_choices(update);
+        println!("Saved in {}.", source.path().display());
         return Ok(ExitCode::SUCCESS);
     }
     let report = match block_on(inventory::detect(&Host::system(), &SystemRunner::default(), &config))? {
@@ -596,6 +673,7 @@ fn share_set_cmd(cli: &Cli, env: &Env, update: &ShareUpdate) -> anyhow::Result<E
     for warning in &share.warnings {
         println!("warning: {warning}");
     }
+    print_live_choices(update);
     // What a running agent cannot take up live: its sandbox driver serves the GPUs it was started with, and it
     // declares `volumes` at start (review P2 and P3 of T2-23, round 2).
     if update.gpus.is_some() {
@@ -608,6 +686,41 @@ fn share_set_cmd(cli: &Cli, env: &Env, update: &ShareUpdate) -> anyhow::Result<E
         );
     }
     println!("Saved in {}.", source.path().display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What `share set --memory` and `--on-battery` just chose (H2 §8.10), in a sentence each.
+fn print_live_choices(update: &ShareUpdate) {
+    match update.memory_mode {
+        Some(MemoryMode::Available) => println!(
+            "Memory: the node offers what is free right now, within the cap (`--memory-mb`), minus a margin for you; \
+             running jobs are never touched."
+        ),
+        Some(MemoryMode::Fixed) => println!("Memory: the node offers its cap, whatever is free."),
+        None => {}
+    }
+    match update.on_battery {
+        Some(OnBattery::Pause) => {
+            println!("On battery: the node pauses for new jobs; running work continues.");
+        }
+        Some(OnBattery::Run) => println!("On battery: the node keeps taking new jobs."),
+        None => {}
+    }
+}
+
+/// `p2pc-agent host-report` (H2 §8.10 "WSL2"): the desktop app's lines on stdin, each accepted one stored in the data
+/// dir. A refused line is said on stderr with the reason, never with its content, and the next one is read.
+fn host_report_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
+    let (_, config) = load(cli, env)?;
+    host_report::serve(
+        std::io::stdin().lock(),
+        &config.data_dir,
+        host_report::boottime,
+        |why| {
+            eprintln!("warning: a host report line was refused: {why}");
+        },
+    )
+    .with_context(|| format!("cannot keep the host report in {}", config.data_dir.display()))?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -715,6 +828,8 @@ fn main() -> ExitCode {
                     disk_mb,
                     volumes_mb,
                     paused,
+                    memory,
+                    on_battery,
                 },
         } => share_set_cmd(
             &cli,
@@ -726,6 +841,8 @@ fn main() -> ExitCode {
                 disk_mb: *disk_mb,
                 volumes_mb: *volumes_mb,
                 paused: *paused,
+                memory_mode: *memory,
+                on_battery: *on_battery,
             },
         ),
         Command::Leave { reason } => leave_cmd(&cli, &env, reason),
@@ -735,6 +852,7 @@ fn main() -> ExitCode {
         Command::Identity => identity(&cli, &env),
         Command::Inventory { json } => inventory_cmd(&cli, &env, *json),
         Command::Doctor => doctor_cmd(&cli, &env),
+        Command::HostReport => host_report_cmd(&cli, &env),
     };
     result.unwrap_or_else(|e| {
         eprintln!("error: {e:#}");
@@ -822,6 +940,45 @@ mod tests {
         ));
     }
 
+    /// H2 §8.10: `share set --memory available|fixed` and `--on-battery pause|run`; there is no `--memory <MiB>`
+    /// shortcut (`--memory-mb` sets the cap); and `host-report` takes no argument.
+    #[test]
+    fn share_set_parses_the_memory_mode_and_the_battery_rule() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+        let set = |args: &[&str]| {
+            let mut line = vec!["p2pc-agent", "share", "set"];
+            line.extend_from_slice(args);
+            match parse(&line) {
+                Ok(Command::Share {
+                    action:
+                        ShareAction::Set {
+                            memory,
+                            on_battery,
+                            memory_mb,
+                            ..
+                        },
+                }) => Ok((memory, on_battery, memory_mb)),
+                Ok(other) => panic!("parsed as {other:?}"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        assert_eq!(
+            set(&["--memory", "available", "--on-battery", "run", "--memory-mb", "8192"]),
+            Ok((Some(MemoryMode::Available), Some(OnBattery::Run), Some(8192)))
+        );
+        assert_eq!(
+            set(&["--memory", "fixed", "--on-battery", "pause"]),
+            Ok((Some(MemoryMode::Fixed), Some(OnBattery::Pause), None))
+        );
+        assert_eq!(set(&["--paused", "true"]), Ok((None, None, None)));
+        let refused = set(&["--memory", "4096"]).unwrap_err();
+        assert!(refused.contains("--memory-mb"), "{refused}");
+        assert!(set(&["--memory", "auto"]).is_err());
+        assert!(set(&["--on-battery", "sometimes"]).is_err());
+        assert!(matches!(parse(&["p2pc-agent", "host-report"]), Ok(Command::HostReport)));
+        assert!(parse(&["p2pc-agent", "host-report", "extra"]).is_err());
+    }
+
     /// H2 §8.4: the desktop app's command lines.
     #[test]
     fn share_set_parses_the_apps_options() {
@@ -835,6 +992,7 @@ mod tests {
                     disk_mb,
                     volumes_mb,
                     paused,
+                    ..
                 },
         }) = parse(&[
             "p2pc-agent",

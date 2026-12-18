@@ -147,6 +147,22 @@ impl Ledger {
         offer: &Offer,
         resources: &Resources,
     ) -> Result<Reservation, LeaseRejectReason> {
+        self.reserve_within(key, offer, resources, None)
+    }
+
+    /// Like [`Ledger::reserve`], and then against the memory that is free right now (H2 §8.10 "Lease acceptance"):
+    /// `live_memory_mb` is the node's live memory offer from a fresh sample, `None` in `fixed` mode.
+    ///
+    /// # Errors
+    /// Those of [`Ledger::reserve`], for everything that does not fit the offered capacity; then `memory_unavailable`
+    /// when only the live memory is short.
+    pub fn reserve_within(
+        &mut self,
+        key: LeaseKey,
+        offer: &Offer,
+        resources: &Resources,
+        live_memory_mb: Option<u64>,
+    ) -> Result<Reservation, LeaseRejectReason> {
         let (mut cpu, mut memory_mb, mut disk_mb) = (0.0, 0u64, 0u64);
         for r in self.held.values() {
             cpu += r.cpu;
@@ -180,6 +196,11 @@ impl Ledger {
             }
             _ => return Err(LeaseRejectReason::InsufficientCapacity),
         };
+        // Last, so that it is the answer only when nothing else fails: the memory that is free right now, minus what
+        // the held leases reserved (the live offer counts their use back in).
+        if live_memory_mb.is_some_and(|live| memory_mb.saturating_add(resources.memory_mb) > live) {
+            return Err(LeaseRejectReason::MemoryUnavailable);
+        }
         let reservation = Reservation {
             cpu: resources.cpu,
             memory_mb: resources.memory_mb,
@@ -188,6 +209,18 @@ impl Ledger {
         };
         self.held.insert(key, reservation.clone());
         Ok(reservation)
+    }
+
+    /// The memory each lease holds, in MiB. Two epochs of one lease share its cgroup: the lease is listed once, with
+    /// the larger reservation.
+    #[must_use]
+    pub fn memory_by_lease(&self) -> HashMap<LeaseId, u64> {
+        let mut by_lease: HashMap<LeaseId, u64> = HashMap::new();
+        for ((lease, _), reservation) in &self.held {
+            let held = by_lease.entry(*lease).or_default();
+            *held = (*held).max(reservation.memory_mb);
+        }
+        by_lease
     }
 
     /// Releases what `key` held. Releasing twice is harmless.
@@ -258,6 +291,71 @@ mod tests {
         l.release(&a);
         assert_eq!(l.len(), 3);
         l.reserve(key(), &o, &res(2.7, 6141, 20_477, 0)).unwrap();
+    }
+
+    /// SI-H2-24, H2 §8.10 "Lease acceptance": the job's memory is checked against the live offer minus the held
+    /// reservations; only when nothing else fails is the answer `memory_unavailable`.
+    #[test]
+    fn memory_is_checked_against_the_live_offer_after_everything_else() {
+        use LeaseRejectReason::{InsufficientCapacity, MemoryUnavailable};
+        let mut l = Ledger::default();
+        // 3 vCPUs, 6144 MiB (the cap), 20 480 MiB of disk, one GPU.
+        let o = offer(&["GPU-a"]);
+        assert_eq!(
+            l.reserve_within(key(), &o, &res(1.0, 4096, 1, 0), Some(4095)),
+            Err(MemoryUnavailable),
+            "within the cap, 1 MiB above what is free now"
+        );
+        assert!(l.is_empty(), "nothing is held for a refused lease");
+        l.reserve_within(key(), &o, &res(1.0, 4096, 1, 1), Some(4096)).unwrap();
+        assert_eq!(
+            l.reserve_within(key(), &o, &res(1.0, 1, 1, 0), Some(4096)),
+            Err(MemoryUnavailable),
+            "the held reservations count against the live offer"
+        );
+        // Anything else that does not fit stays `insufficient_capacity`, also when the live memory is short too.
+        for over in [
+            res(2.5, 1, 1, 0),
+            res(1.0, 1, 20_480, 0),
+            res(1.0, 2049, 1, 0),
+            res(1.0, 1, 1, 1),
+            res(1.0, 1, 1, 2),
+        ] {
+            assert_eq!(
+                l.reserve_within(key(), &o, &over, Some(4096)),
+                Err(InsufficientCapacity),
+                "{over:?}"
+            );
+        }
+        let mut wsl = offer(&["GPU-a", "GPU-b"]);
+        wsl.platform = Platform::Wsl2;
+        assert_eq!(
+            Ledger::default().reserve_within(key(), &wsl, &res(0.5, 1, 1, 1), Some(0)),
+            Err(LeaseRejectReason::GpuSelectionUnsupported)
+        );
+        // No live figure (`fixed` mode): the cap alone. And a live figure above the cap adds no room.
+        l.reserve_within(key(), &o, &res(1.0, 2048, 1, 0), None).unwrap();
+        assert_eq!(
+            l.reserve_within(key(), &o, &res(0.5, 1, 1, 0), Some(u64::MAX)),
+            Err(InsufficientCapacity)
+        );
+        assert_eq!(l.len(), 2);
+    }
+
+    /// H2 §8.10: the leases' memory use is counted per lease cgroup, so two epochs of one lease are one entry.
+    #[test]
+    fn the_reservations_are_listed_by_lease() {
+        let mut l = Ledger::default();
+        let o = offer(&[]);
+        let lease = LeaseId::generate();
+        l.reserve((lease, 1), &o, &res(0.5, 1024, 1, 0)).unwrap();
+        l.reserve((lease, 2), &o, &res(0.5, 2048, 1, 0)).unwrap();
+        let other = key();
+        l.reserve(other, &o, &res(0.5, 512, 1, 0)).unwrap();
+        assert_eq!(l.memory_by_lease(), HashMap::from([(lease, 2048), (other.0, 512)]));
+        l.release(&(lease, 2));
+        assert_eq!(l.memory_by_lease(), HashMap::from([(lease, 1024), (other.0, 512)]));
+        assert!(Ledger::default().memory_by_lease().is_empty());
     }
 
     #[test]

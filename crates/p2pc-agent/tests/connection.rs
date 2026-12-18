@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use p2pc_agent::config::Share;
+use p2pc_agent::config::{MemoryMode, OnBattery, Share};
 use p2pc_agent::connection::daemon::{Daemon, DaemonExit};
 use p2pc_agent::connection::lease::{LeaseDecision, LeaseHandler, LeaseOffer, LeaseSupervisor, NotReady};
 use p2pc_agent::connection::load::LoadSource;
@@ -26,12 +26,15 @@ use p2pc_agent::connection::streams::{HubRecv, HubSend, HubStream, PortIo, PortO
 use p2pc_agent::connection::transport::{ConnectError, Connector, Link};
 use p2pc_agent::connection::watchdog::Watchdog;
 use p2pc_agent::connection::{BoxFuture, Uplink, exit};
-use p2pc_agent::executor::SystemClock;
+use p2pc_agent::executor::{Admission, SystemClock};
+use p2pc_agent::live::monitor::{Monitor, Parts, Reading, Source};
+use p2pc_agent::live::{Psi, Sample};
+use p2pc_agent::parse::MemInfo;
 use p2pc_agent::volumes::{StoreConfig, VolumeStore, dir_name};
 use p2pc_proto::api::Inventory;
 use p2pc_proto::ids::{AccountId, LeaseId, NodeId};
 use p2pc_proto::net::{AddressChange, SelectedAddr};
-use p2pc_proto::protocol::{Load, MAX_FRAME_LEN, PortOpen, RunningLease, read_frame, write_frame};
+use p2pc_proto::protocol::{LeaseRejectReason, Load, MAX_FRAME_LEN, PortOpen, RunningLease, read_frame, write_frame};
 use serde_json::{Value, json};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
@@ -319,6 +322,8 @@ struct Options {
     volumes: Option<VolumeStore>,
     /// Whether the node fetches blob inputs (H2 §7.5); `false` is an agent that declares no `blob_inputs`.
     blob_inputs: bool,
+    /// Live capacity (H2 §8.10); `None` is an agent from before it.
+    live: Option<Monitor>,
 }
 
 impl Default for Options {
@@ -334,6 +339,7 @@ impl Default for Options {
             owner: None,
             volumes: None,
             blob_inputs: false,
+            live: None,
         }
     }
 }
@@ -385,6 +391,7 @@ fn start(opts: Options) -> World {
         node: opts.node,
         volumes: opts.volumes,
         blob_inputs: opts.blob_inputs,
+        live: opts.live,
     };
     let daemon = Daemon {
         shared,
@@ -2325,4 +2332,628 @@ async fn volume_reports_follow_the_welcome_and_answer_volume_delete() {
     );
     let (_task, _rx) = s.serve(true);
     assert_eq!(w.shutdown().await, DaemonExit::Shutdown);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Live capacity (H2 §8.10, SI-H2-24)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The machine as the test sets it: what every sample of the monitor reads.
+#[derive(Debug)]
+struct Machine(Mutex<Sample>);
+
+impl Machine {
+    fn set(&self, sample: Sample) {
+        *self.0.lock().unwrap() = sample;
+    }
+}
+
+impl Source for Machine {
+    fn sample(&self, _parts: Parts) -> BoxFuture<'_, Reading> {
+        let sample = *self.0.lock().unwrap();
+        Box::pin(async move { Reading::of(sample) })
+    }
+}
+
+/// The 8 GiB machine of [`inventory`] (it offers 6144 MiB at most) with `available_mb` free: calm, on mains.
+fn machine(available_mb: u64) -> Sample {
+    Sample {
+        meminfo: Some(MemInfo {
+            total_mb: 8192,
+            available_mb,
+        }),
+        leases_mb: 0,
+        psi: Psi::Value(0.0),
+        host: None,
+        on_battery: false,
+    }
+}
+
+fn available_mode() -> Share {
+    Share {
+        memory_mode: MemoryMode::Available,
+        ..Share::default()
+    }
+}
+
+struct LiveWorld {
+    w: World,
+    machine: Arc<Machine>,
+    share: watch::Sender<Share>,
+    monitor: Monitor,
+    _stop_monitor: watch::Sender<bool>,
+}
+
+/// An agent with live capacity: its monitor samples `machine` every 5 s, as in `p2pc-agent run`.
+fn live_world(share: Share, sample: Sample, handler: impl FnOnce(&Monitor) -> Arc<dyn LeaseHandler>) -> LiveWorld {
+    let (node, share_tx) = node_controls();
+    share_tx.send_replace(share);
+    let machine = Arc::new(Machine(Mutex::new(sample)));
+    let monitor = Monitor::new(machine.clone(), node.share.clone());
+    let (stop_monitor, stop_rx) = watch::channel(false);
+    tokio::spawn(monitor.clone().run(stop_rx));
+    let w = start(Options {
+        handler: handler(&monitor),
+        node: Some(node),
+        live: Some(monitor.clone()),
+        ..Options::default()
+    });
+    LiveWorld {
+        w,
+        machine,
+        share: share_tx,
+        monitor,
+        _stop_monitor: stop_monitor,
+    }
+}
+
+fn recorder(_: &Monitor) -> Arc<dyn LeaseHandler> {
+    Arc::new(Recorder::default())
+}
+
+/// Serves the connection until `until`, acknowledging heartbeats: every `InventoryUpdate` with the (virtual) time it
+/// arrived at, and every other message that is not a heartbeat.
+async fn updates_until(s: &mut ServerEnd, until: Instant) -> (Vec<(Instant, Value)>, Vec<Value>) {
+    let (mut updates, mut others) = (Vec::new(), Vec::new());
+    while let Ok(Some(m)) = tokio::time::timeout_at(until, s.recv_raw()).await {
+        if m["type"] == "heartbeat" {
+            let seq = m["seq"].clone();
+            s.send(json!({"type": "heartbeat_ack", "seq": seq})).await;
+        } else if m["type"] == "inventory_update" {
+            updates.push((Instant::now(), m));
+        } else {
+            others.push(m);
+        }
+    }
+    (updates, others)
+}
+
+/// The `Hello` of an H2 agent from before §8.10 on the same machine.
+async fn hello_before_live_capacity() -> Value {
+    let (node, _share) = node_controls();
+    let mut w = start(Options {
+        node: Some(node),
+        ..Options::default()
+    });
+    let mut s = w.next_connection().await;
+    let hello = s.handshake(w.owner).await;
+    let (_task, _rx) = s.serve(true);
+    w.shutdown().await;
+    hello
+}
+
+/// SI-H2-24, H2 §8.10: a node in `fixed` mode with no battery behaves as before: its `Hello` and its
+/// `InventoryUpdate` are H1's, apart from the capability `live_capacity` and `battery_paused: false`. Whatever its
+/// memory does, it sends nothing for it.
+#[tokio::test(start_paused = true)]
+async fn a_fixed_node_without_a_battery_sends_what_it_sent_before_plus_the_capability_and_battery_paused() {
+    let before = hello_before_live_capacity().await;
+    let LiveWorld {
+        mut w,
+        machine: m,
+        share,
+        monitor: _monitor,
+        _stop_monitor,
+    } = live_world(Share::default(), machine(7000), recorder);
+    let t0 = Instant::now();
+    let mut s = w.next_connection().await;
+    let mut hello = s.handshake(w.owner).await;
+    assert_eq!(
+        hello["features"],
+        json!(["leave", "share_update", "live_capacity", "approval"])
+    );
+    assert_eq!(
+        hello["inventory"].as_object_mut().unwrap().remove("battery_paused"),
+        Some(json!(false))
+    );
+    hello["features"] = before["features"].clone();
+    assert_eq!(hello, before, "nothing else differs");
+    // The memory runs out, pressure is high: a `fixed` node offers its cap all the same, and says nothing.
+    m.set(Sample {
+        psi: Psi::Value(80.0),
+        ..machine(100)
+    });
+    let (updates, others) = updates_until(&mut s, t0 + Duration::from_secs(120)).await;
+    assert!(updates.is_empty(), "{updates:?}");
+    assert!(others.is_empty(), "{others:?}");
+    // A share change is sent as before, with the same one field more.
+    w.inventory.0.lock().unwrap().offered =
+        serde_json::from_value(json!({"cpu": 2.0, "memory_mb": 4096, "gpu": 0})).unwrap();
+    share.send_replace(Share {
+        cpu_cores: Some(2.0),
+        memory_mb: Some(4096),
+        ..Share::default()
+    });
+    let (updates, _) = updates_until(&mut s, t0 + Duration::from_secs(130)).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let mut expected = before["inventory"].clone();
+    expected["offered"] = json!({"cpu": 2.0, "memory_mb": 4096, "gpu": 0});
+    expected["battery_paused"] = json!(false);
+    assert_eq!(updates[0].1, json!({"type": "inventory_update", "inventory": expected}));
+    assert_eq!(w.connector.attempts.lock().unwrap().len(), 1);
+    let (_task, _rx) = s.serve(true);
+    w.shutdown().await;
+}
+
+/// SI-H2-24, H2 §8.10 "What the hub learns": a node in `available` mode, under memory pressure and on battery, sends
+/// the offer, the cap, one reason and one bool, and nothing else: its `Hello` and its `InventoryUpdate` hold exactly
+/// the fields of H1's inventory plus `memory_cap_mb`, `memory_limited_by` and `battery_paused`. No PSI value, no
+/// `MemAvailable`, no battery level.
+#[tokio::test(start_paused = true)]
+async fn an_available_node_sends_the_offer_the_cap_one_reason_and_one_bool_and_nothing_else() {
+    let before = hello_before_live_capacity().await;
+    let LiveWorld {
+        mut w,
+        machine: m,
+        share: _share,
+        monitor: _monitor,
+        _stop_monitor,
+    } = live_world(
+        available_mode(),
+        Sample {
+            psi: Psi::Value(55.5),
+            on_battery: true,
+            leases_mb: 300,
+            ..machine(7000)
+        },
+        recorder,
+    );
+    let t0 = Instant::now();
+    let mut s = w.next_connection().await;
+    let hello = s.handshake(w.owner).await;
+    assert_eq!(
+        hello["features"],
+        json!(["leave", "share_update", "live_capacity", "approval"])
+    );
+    let expected = |memory_mb: u64, limited_by: &str, battery_paused: bool| {
+        let mut inventory = before["inventory"].clone();
+        inventory["offered"]["memory_mb"] = json!(memory_mb);
+        inventory["memory_cap_mb"] = json!(6144);
+        inventory["memory_limited_by"] = json!(limited_by);
+        inventory["battery_paused"] = json!(battery_paused);
+        inventory
+    };
+    assert_eq!(hello["inventory"], expected(0, "memory_pressure", true));
+    // Calm and plugged in from now on. The pressure rule lets go after 30 s of calm in a row: the free memory, 7000 +
+    // 300 − 2048 MiB rounded down to 256. The battery pause holds for 60 s of power.
+    m.set(Sample {
+        leases_mb: 300,
+        ..machine(7000)
+    });
+    let (updates, others) = updates_until(&mut s, t0 + Duration::from_secs(121)).await;
+    assert!(others.is_empty(), "{others:?}");
+    let sent: Vec<&Value> = updates.iter().map(|(_, m)| &m["inventory"]).collect();
+    assert_eq!(
+        sent,
+        [
+            &expected(5120, "free_memory", true),
+            &expected(5120, "free_memory", false)
+        ]
+    );
+    assert_eq!(updates[0].0 - t0, Duration::from_secs(35), "5 s, then 30 s of calm");
+    assert_eq!(updates[1].0 - t0, Duration::from_secs(65), "5 s, then 60 s of power");
+    // All of it free from second 121 on (the sample of second 125 is the first to see it): the cap, and the reason
+    // says so.
+    m.set(machine(8192));
+    let (updates, _) = updates_until(&mut s, t0 + Duration::from_secs(180)).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].1["inventory"], expected(6144, "share", false));
+    assert_eq!(
+        updates[0].0 - t0,
+        Duration::from_secs(155),
+        "a rise counts once it has held for 30 s"
+    );
+    let (_task, _rx) = s.serve(true);
+    w.shutdown().await;
+}
+
+/// SI-H2-24, H2 §8.10 "When it is sent": never more than one `InventoryUpdate` every 5 s, whatever the cause. A fall
+/// goes out as soon as that allows; a share change that comes within the 5 s waits for them to pass and carries the
+/// latest state.
+#[tokio::test(start_paused = true)]
+async fn inventory_updates_keep_5_s_apart_whatever_their_cause() {
+    let LiveWorld {
+        mut w,
+        machine: m,
+        share,
+        monitor: _monitor,
+        _stop_monitor,
+    } = live_world(available_mode(), machine(8192), recorder);
+    let t0 = Instant::now();
+    let mut s = w.next_connection().await;
+    let hello = s.handshake(w.owner).await;
+    assert_eq!(hello["inventory"]["offered"]["memory_mb"], 6144);
+    assert_eq!(hello["inventory"]["memory_limited_by"], "share");
+    let inventory = w.inventory.clone();
+    tokio::spawn(async move {
+        // 1 s after `Hello` the memory falls by 4 GiB: 4000 − 2048 MiB, rounded down to 256, is 1792.
+        tokio::time::sleep_until(t0 + Duration::from_secs(1)).await;
+        m.set(machine(4000));
+        // 1 s after that update, the owner lowers the CPU share…
+        tokio::time::sleep_until(t0 + Duration::from_secs(6)).await;
+        inventory.0.lock().unwrap().offered =
+            serde_json::from_value(json!({"cpu": 2.0, "memory_mb": 6144, "gpu": 0})).unwrap();
+        share.send_replace(Share {
+            cpu_cores: Some(2.0),
+            ..available_mode()
+        });
+        // …and the memory falls again: 3000 − 2048, rounded down, is 768.
+        tokio::time::sleep_until(t0 + Duration::from_secs(7)).await;
+        m.set(machine(3000));
+        // Twice more within one 5 s window.
+        tokio::time::sleep_until(t0 + Duration::from_secs(21)).await;
+        inventory.0.lock().unwrap().offered =
+            serde_json::from_value(json!({"cpu": 1.0, "memory_mb": 6144, "gpu": 0})).unwrap();
+        share.send_replace(Share {
+            cpu_cores: Some(1.0),
+            ..available_mode()
+        });
+        tokio::time::sleep_until(t0 + Duration::from_secs(22)).await;
+        inventory.0.lock().unwrap().offered =
+            serde_json::from_value(json!({"cpu": 1.5, "memory_mb": 6144, "gpu": 0})).unwrap();
+        share.send_replace(Share {
+            cpu_cores: Some(1.5),
+            ..available_mode()
+        });
+        std::future::pending::<()>().await;
+    });
+    let (updates, others) = updates_until(&mut s, t0 + Duration::from_secs(60)).await;
+    assert!(others.is_empty(), "{others:?}");
+    let at: Vec<u64> = updates.iter().map(|(at, _)| (*at - t0).as_secs()).collect();
+    let mut last = t0;
+    for (when, update) in &updates {
+        assert!(
+            *when - last >= Duration::from_secs(5),
+            "two inventories within 5 s: {at:?} ({update})"
+        );
+        last = *when;
+    }
+    // The fall, as soon as the 5 s since `Hello` allow.
+    assert_eq!(at[0], 5, "{at:?}");
+    assert_eq!(
+        updates[0].1["inventory"]["offered"],
+        json!({"cpu": 3.0, "memory_mb": 1792, "gpu": 0})
+    );
+    // The share change of second 6 waited for second 10. By second 15 the hub has both it and the second fall.
+    assert_eq!(at[1], 10, "{at:?}");
+    assert_eq!(updates[1].1["inventory"]["offered"]["cpu"], json!(2.0));
+    let by_15 = updates
+        .iter()
+        .rfind(|(when, _)| *when - t0 <= Duration::from_secs(15))
+        .unwrap();
+    assert_eq!(
+        by_15.1["inventory"]["offered"],
+        json!({"cpu": 2.0, "memory_mb": 768, "gpu": 0})
+    );
+    assert_eq!(by_15.1["inventory"]["memory_limited_by"], "free_memory");
+    // The two share changes of seconds 21 and 22: the first at once (the last inventory is older than 5 s), the
+    // second 5 s after it, and nothing after that.
+    let late: Vec<(u64, &Value)> = updates
+        .iter()
+        .filter(|(when, _)| *when - t0 > Duration::from_secs(15))
+        .map(|(when, m)| ((*when - t0).as_secs(), &m["inventory"]["offered"]["cpu"]))
+        .collect();
+    assert_eq!(late, [(21, &json!(1.0)), (26, &json!(1.5))]);
+    assert_eq!(w.connector.attempts.lock().unwrap().len(), 1);
+    let (_task, _rx) = s.serve(true);
+    w.shutdown().await;
+}
+
+/// What the executor does with a lease that does not fit the memory free right now: it asks live capacity, answers
+/// `memory_unavailable` and tells live capacity so ([`Admission`]).
+#[derive(Debug)]
+struct ShortOfMemory(Monitor);
+
+impl LeaseHandler for ShortOfMemory {
+    fn lease(&self, _offer: LeaseOffer) -> BoxFuture<'_, LeaseDecision> {
+        Box::pin(async move {
+            let _gate = self.0.check(6144).await;
+            self.0.refused_for_memory();
+            LeaseDecision::Reject(LeaseRejectReason::MemoryUnavailable)
+        })
+    }
+
+    fn cancel(&self, _lease_id: LeaseId, _epoch: u64, _reason: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// SI-H2-24, H2 §8.10 "Lease acceptance": after `LeaseRejected{reason: "memory_unavailable"}` the agent sends its
+/// lower offer as soon as the 5 s rule allows, also for a change it would otherwise keep for a minute.
+#[tokio::test(start_paused = true)]
+async fn a_lease_refused_for_memory_is_followed_by_the_lower_offer() {
+    let LiveWorld {
+        mut w,
+        machine: m,
+        share: _share,
+        monitor: _monitor,
+        _stop_monitor,
+    } = live_world(available_mode(), machine(8192), |monitor| {
+        Arc::new(ShortOfMemory(monitor.clone()))
+    });
+    let t0 = Instant::now();
+    let mut s = w.next_connection().await;
+    let hello = s.handshake(w.owner).await;
+    assert_eq!(hello["inventory"]["offered"]["memory_mb"], 6144);
+    // 512 MiB less: a small change (not above max(512 MiB, 5 %)), which the agent keeps for up to a minute.
+    m.set(machine(7892));
+    let (updates, _) = updates_until(&mut s, t0 + Duration::from_secs(12)).await;
+    assert!(updates.is_empty(), "{updates:?}");
+    // A lease that does not fit what is free now.
+    let (id, lease) = lease_msg(w.owner, good_job());
+    s.send(lease).await;
+    let (updates, others) = updates_until(&mut s, t0 + Duration::from_secs(13)).await;
+    assert_eq!(
+        others,
+        [json!({"type": "lease_rejected", "lease_id": id, "epoch": 1, "reason": "memory_unavailable"})]
+    );
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(
+        updates[0].0 - t0,
+        Duration::from_secs(12),
+        "at once: the last inventory is 12 s old"
+    );
+    assert_eq!(updates[0].1["inventory"]["offered"]["memory_mb"], 5632);
+    assert_eq!(updates[0].1["inventory"]["memory_limited_by"], "free_memory");
+    // Another one a second later, with still less free (the admission's own fresh sample sees it): the update waits
+    // for the 5 s since the last one.
+    m.set(machine(7592));
+    let (id, lease) = lease_msg(w.owner, good_job());
+    s.send(lease).await;
+    let (updates, others) = updates_until(&mut s, t0 + Duration::from_secs(30)).await;
+    assert_eq!(
+        others,
+        [json!({"type": "lease_rejected", "lease_id": id, "epoch": 1, "reason": "memory_unavailable"})]
+    );
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].0 - t0, Duration::from_secs(17));
+    assert_eq!(updates[0].1["inventory"]["offered"]["memory_mb"], 5376);
+    let (_task, _rx) = s.serve(true);
+    w.shutdown().await;
+}
+
+/// SI-H2-24, H2 §8.10 "Battery": on battery the node pauses itself for new jobs (`battery_paused`, in `fixed` mode
+/// too) and answers a lease with `draining`; it shares again 60 s after power is back, on the same connection. What
+/// runs is never touched: no drain, no stop, no cancel. `on_battery = "run"` turns the rule off at once.
+#[tokio::test(start_paused = true)]
+async fn on_battery_the_node_pauses_for_new_leases_and_never_touches_what_runs() {
+    let rec = Arc::new(Recorder::default());
+    let handler = rec.clone();
+    let LiveWorld {
+        mut w,
+        machine: m,
+        share,
+        monitor,
+        _stop_monitor,
+    } = live_world(Share::default(), machine(7000), move |_| handler);
+    let t0 = Instant::now();
+    let mut s = w.next_connection().await;
+    let hello = s.handshake(w.owner).await;
+    assert_eq!(hello["inventory"]["battery_paused"], false);
+    assert!(hello["inventory"].get("memory_cap_mb").is_none(), "`fixed` mode");
+    let at = |secs: u64| t0 + Duration::from_secs(secs);
+    // Unplugged at second 1: the sample of second 5 sees it.
+    tokio::time::sleep_until(at(1)).await;
+    m.set(Sample {
+        on_battery: true,
+        ..machine(7000)
+    });
+    let (updates, _) = updates_until(&mut s, at(9)).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].0, at(5));
+    assert_eq!(updates[0].1["inventory"]["battery_paused"], true);
+    assert_eq!(
+        updates[0].1["inventory"]["owner_paused"], false,
+        "not the owner's pause"
+    );
+    assert_eq!(updates[0].1["inventory"]["offered"]["memory_mb"], 6144);
+    assert!(monitor.battery_paused());
+    let (_, lease) = lease_msg(AccountId::generate(), good_job());
+    s.send(lease).await;
+    let (id, lease) = lease_msg(w.owner, good_job());
+    s.send(lease).await;
+    let (updates, others) = updates_until(&mut s, at(19)).await;
+    assert!(updates.is_empty(), "{updates:?}");
+    assert_eq!(others[0]["reason"], "not_owner", "SI-1 before the pause");
+    assert_eq!(
+        others[1],
+        json!({"type": "lease_rejected", "lease_id": id, "epoch": 1, "reason": "draining"})
+    );
+    assert!(rec.offers.lock().unwrap().is_empty());
+    // Plugged in at second 19: the sample of second 20 is the first with power, the one of second 80 the first with
+    // 60 s of it.
+    m.set(machine(7000));
+    let (updates, _) = updates_until(&mut s, at(100)).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].0, at(80));
+    assert_eq!(updates[0].1["inventory"]["battery_paused"], false);
+    let (id, lease) = lease_msg(w.owner, good_job());
+    s.send(lease).await;
+    let (_, others) = updates_until(&mut s, at(101)).await;
+    assert_eq!(others, [json!({"type": "lease_accepted", "lease_id": id, "epoch": 1})]);
+    // Unplugged again; then the owner lets the node run on battery.
+    m.set(Sample {
+        on_battery: true,
+        ..machine(7000)
+    });
+    let (updates, _) = updates_until(&mut s, at(112)).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].1["inventory"]["battery_paused"], true);
+    share.send_replace(Share {
+        on_battery: OnBattery::Run,
+        ..Share::default()
+    });
+    let (updates, _) = updates_until(&mut s, at(113)).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0].0, at(112), "at once");
+    assert_eq!(updates[0].1["inventory"]["battery_paused"], false);
+    // Nothing was done to the leases: no drain, no stop, no cancel; and it is the same connection.
+    assert!(w.events.try_recv().is_err());
+    assert_eq!(w.supervisor.stops.load(Ordering::SeqCst), 0);
+    assert!(rec.cancels.lock().unwrap().is_empty());
+    assert_eq!(w.connector.attempts.lock().unwrap().len(), 1);
+    let (_task, _rx) = s.serve(true);
+    w.shutdown().await;
+}
+
+/// One step of the property test below: after `dt` seconds, the machine is so.
+#[derive(Debug, Clone)]
+struct MachineStep {
+    dt: u64,
+    available_mb: Option<u64>,
+    psi: Option<f64>,
+    on_battery: bool,
+    leases_mb: u64,
+    /// The owner changes the CPU share at this step.
+    share_change: bool,
+}
+
+fn machine_steps() -> impl proptest::strategy::Strategy<Value = Vec<MachineStep>> {
+    use proptest::prelude::*;
+    let step = (
+        1u64..=40,
+        prop_oneof![1 => Just(None), 6 => (0u64..=8192).prop_map(Some)],
+        prop_oneof![2 => Just(None), 5 => (0.0f64..=100.0).prop_map(Some)],
+        prop::bool::weighted(0.25),
+        prop_oneof![3 => Just(0u64), 1 => 0u64..=4096],
+        prop::bool::weighted(0.15),
+    )
+        .prop_map(
+            |(dt, available_mb, psi, on_battery, leases_mb, share_change)| MachineStep {
+                dt,
+                available_mb,
+                psi,
+                on_battery,
+                leases_mb,
+                share_change,
+            },
+        );
+    prop::collection::vec(step, 1..24)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// SI-H2-24, on the wire: whatever the memory, the pressure, the power and the owner's share do, (1) nothing is
+    /// ever done to a lease: no cancel, no drain, no stop, and the connection stays; (2) two inventories are never less
+    /// than 5 s apart; (3) every inventory holds the offer within the cap, the cap, one known reason and one bool; (4)
+    /// once the machine is quiet, the hub has what the node offers.
+    #[test]
+    fn whatever_the_machine_does_the_agent_only_changes_its_offer(steps in machine_steps()) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let failure: Result<(), String> = rt.block_on(async move {
+            let rec = Arc::new(Recorder::default());
+            let handler = rec.clone();
+            let LiveWorld {
+        mut w,
+        machine: m,
+        share,
+        monitor,
+        _stop_monitor,
+    } =
+                live_world(available_mode(), machine(8192), move |_| handler);
+            let t0 = Instant::now();
+            let mut s = w.next_connection().await;
+            let hello = s.handshake(w.owner).await;
+            let total: u64 = steps.iter().map(|s| s.dt).sum();
+            let inventory = w.inventory.clone();
+            tokio::spawn(async move {
+                let mut lowered = false;
+                for step in steps {
+                    tokio::time::sleep(Duration::from_secs(step.dt)).await;
+                    m.set(Sample {
+                        meminfo: step.available_mb.map(|available_mb| MemInfo { total_mb: 8192, available_mb }),
+                        leases_mb: step.leases_mb,
+                        psi: step.psi.map_or(Psi::Unreadable, Psi::Value),
+                        host: None,
+                        on_battery: step.on_battery,
+                    });
+                    if step.share_change {
+                        lowered = !lowered;
+                        let cpu = if lowered { 2.0 } else { 3.0 };
+                        inventory.0.lock().unwrap().offered =
+                            serde_json::from_value(json!({"cpu": cpu, "memory_mb": 6144, "gpu": 0})).unwrap();
+                        share.send_replace(Share { cpu_cores: Some(cpu), ..available_mode() });
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            // The script, then 200 s of a quiet machine: every hold has run out (30 s, 60 s), and a small change is
+            // sent within 60 s of the last inventory.
+            let (updates, others) = updates_until(&mut s, t0 + Duration::from_secs(total + 200)).await;
+            if !others.is_empty() {
+                return Err(format!("the agent sent something else: {others:?}"));
+            }
+            let mut last = t0;
+            for (when, update) in std::iter::once(&(t0, json!({"inventory": hello["inventory"]}))).chain(&updates) {
+                let inv = &update["inventory"];
+                if *when != t0 && *when - last < Duration::from_secs(5) {
+                    return Err(format!("two inventories {:?} apart: {update}", *when - last));
+                }
+                last = *when;
+                let offered = inv["offered"]["memory_mb"].as_u64().unwrap();
+                let reason = inv["memory_limited_by"].as_str().unwrap_or("none");
+                let ok = inv["memory_cap_mb"] == 6144
+                    && offered <= 6144
+                    && (offered % 256 == 0)
+                    && ["share", "free_memory", "memory_pressure"].contains(&reason)
+                    && (reason == "share") == (offered == 6144)
+                    && inv["battery_paused"].is_boolean()
+                    && inv["owner_paused"] == false;
+                if !ok {
+                    return Err(format!("an inventory outside the rules: {inv}"));
+                }
+                let known = [
+                    "hostname", "platform", "cpu", "memory_mb", "os", "arch", "gpus", "gpu_status", "dxg", "sandbox",
+                    "offered", "agent_version", "labels", "owner_paused", "volumes_mb", "memory_cap_mb",
+                    "memory_limited_by", "battery_paused",
+                ];
+                if let Some(extra) = inv.as_object().unwrap().keys().find(|k| !known.contains(&k.as_str())) {
+                    return Err(format!("the hub learns `{extra}`: {inv}"));
+                }
+            }
+            let now = monitor.offered(6144);
+            let has = updates.last().map_or(&hello["inventory"], |(_, update)| &update["inventory"]);
+            if has["offered"]["memory_mb"].as_u64() != now.memory_mb || has["battery_paused"] != now.battery_paused {
+                return Err(format!("the node offers {now:?}, and the hub was last told {has}"));
+            }
+            if w.events.try_recv().is_ok() || w.supervisor.stops.load(Ordering::SeqCst) != 0 {
+                return Err("a drain or a stop reached the leases".into());
+            }
+            if !rec.cancels.lock().unwrap().is_empty() {
+                return Err("a lease was cancelled".into());
+            }
+            if w.connector.attempts.lock().unwrap().len() != 1 {
+                return Err("the agent reconnected".into());
+            }
+            let (_task, _rx) = s.serve(true);
+            w.shutdown().await;
+            Ok(())
+        });
+        proptest::prop_assert!(failure.is_ok(), "{}", failure.unwrap_err());
+    }
 }

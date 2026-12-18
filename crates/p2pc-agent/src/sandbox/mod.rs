@@ -361,6 +361,13 @@ pub trait Sandbox: Send + Sync {
         Ok(())
     }
 
+    /// What the lease uses of the node's memory now, in MiB (H2 §8.10: its cgroup's `memory.current`), for the live
+    /// memory offer. `None` when it cannot be told; the offer then counts it as 0. It only reads: nothing of the
+    /// lease is changed. Blocking (a file read).
+    fn memory_in_use_mb(&self, _lease: &LeaseId) -> Option<u64> {
+        None
+    }
+
     /// Checks the lease (SI-1 first), creates the job directory, inputs, env file and cgroup, starts the egress
     /// proxy if asked, pulls the image and creates the container.
     fn prepare(

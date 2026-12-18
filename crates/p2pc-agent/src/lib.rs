@@ -12,6 +12,10 @@
 //! - [`config`]: `agent.toml`, the owner's share limits (U9), `[iroh]` and the `[server]` written by `join`.
 //! - [`identity`]: the persistent Ed25519 node key, iroh-compatible (§5).
 //! - [`inventory`]: CPU, RAM, OS, GPUs, Podman, CDI and gVisor, built into `p2pc_proto`'s `Inventory` (§6).
+//! - [`live`]: live capacity (H2 §8.10): the memory that is free right now, memory pressure and the battery pause,
+//!   as a pure state machine, and the monitor that samples the machine for it.
+//! - [`host_report`]: what the desktop app tells a WSL2 node about Windows' free memory and power (H2 §8.10): the
+//!   strict reader of `p2pc-agent host-report`, its file, and the agent's careful read of it.
 //! - [`platform`]: the §9.0 platform profiles and their readiness checks.
 //! - [`doctor`]: human-readable readiness with fix hints.
 //! - [`egress`]: the per-job egress proxy (T09, §9). Besides [`connection`], it is the one module that opens network connections,
@@ -32,8 +36,10 @@ pub mod doctor;
 pub mod egress;
 pub mod executor;
 pub mod host;
+pub mod host_report;
 pub mod identity;
 pub mod inventory;
+pub mod live;
 pub mod node;
 pub mod parse;
 pub mod platform;

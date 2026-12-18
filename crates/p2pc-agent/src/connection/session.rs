@@ -49,6 +49,11 @@
 //!   come with `share_update` ([`Shared::share_fields`]); a session without node controls sends neither;
 //! - while the owner paused sharing (`share.paused`, `owner_paused`), every new lease is refused with `draining`,
 //!   after the owner check; running leases continue, and the H1 drain of the server stays separate;
+//! - with live capacity ([`Shared::live`], H2 §8.10) it also declares `live_capacity`, every inventory carries
+//!   `battery_paused` and, in the `available` memory mode, the live memory offer with `memory_cap_mb` and
+//!   `memory_limited_by`; an `InventoryUpdate` follows the offer ([`Shared::update_inventory`]), never less than 5 s
+//!   after the last inventory, and a lease is refused with `draining` while the node is paused on battery. None of
+//!   it reaches a running lease (SI-H2-24);
 //! - a share change re-detects the inventory at once, so a new offer, or the pause itself, goes out as
 //!   `InventoryUpdate` in seconds.
 //!
@@ -92,6 +97,7 @@ use super::uplink::{Acks, JOB_QUEUE, JobFrame, Port, Uplink};
 use super::watchdog::Watchdog;
 use crate::config::Share;
 use crate::inventory::AGENT_VERSION;
+use crate::live::monitor::Monitor;
 use crate::volumes::{self, VolumeStore};
 
 /// How long the server has to answer `Hello`.
@@ -162,6 +168,9 @@ pub struct Shared {
     /// declares `blob_inputs` and takes leases whose job has blob `inputs`. `false` is an H1 agent: such a lease is
     /// `invalid_job`.
     pub blob_inputs: bool,
+    /// Live capacity (H2 §8.10): what the node offers of its memory right now, and its pause on battery. `None` is an
+    /// agent from before it: it declares no `live_capacity` and sends none of its fields.
+    pub live: Option<Monitor>,
 }
 
 /// What an H2 node adds to a session (H2 §5.5, §6.1, §8.4).
@@ -236,6 +245,11 @@ impl Shared {
         if self.node.is_some() {
             features.push(capability::LEAVE.to_string());
             features.push(capability::SHARE_UPDATE.to_string());
+        }
+        if self.live.is_some() {
+            features.push(capability::LIVE_CAPACITY.to_string());
+        }
+        if self.node.is_some() {
             features.push(capability::APPROVAL.to_string());
         }
         features
@@ -260,6 +274,49 @@ impl Shared {
     /// Whether the owner paused sharing (`owner_paused`).
     fn owner_paused(&self) -> bool {
         self.node.as_ref().is_some_and(|n| n.share.borrow().paused)
+    }
+
+    /// Whether the node paused itself for new jobs because it runs on battery (`battery_paused`, H2 §8.10).
+    fn battery_paused(&self) -> bool {
+        self.live.as_ref().is_some_and(Monitor::battery_paused)
+    }
+
+    /// Sends `base`, an inventory as detected with the share fields set, as `InventoryUpdate` if the hub should have
+    /// it and may have it now. `sent` is the detected part the hub has.
+    ///
+    /// Without live capacity: whenever the detected part changed, at once (H1, H2 §8.4). With it (H2 §8.10 "When it
+    /// is sent"): also when the live offer says so ([`Monitor::wants_update`]), and never within 5 s of the last
+    /// inventory, whatever the cause: `retry` is then when to look again, and what goes out then is the state of then.
+    fn update_inventory(
+        &self,
+        io: &Io,
+        base: &Inventory,
+        sent: &mut serde_json::Value,
+        retry: &mut Option<Instant>,
+    ) -> Option<SessionEnd> {
+        *retry = None;
+        let now = normalized(base);
+        let mut inventory = base.clone();
+        if let Some(live) = &self.live {
+            // Right after the owner changed the memory mode: the monitor samples at once and wakes the session.
+            if !live.settled() {
+                return None;
+            }
+            if now == *sent && !live.wants_update(base.offered.memory_mb) {
+                return None;
+            }
+            if !live.may_update() {
+                *retry = live.update_allowed_at();
+                return None;
+            }
+            let offered = live.apply(&mut inventory);
+            live.sent(offered);
+        } else if now == *sent {
+            return None;
+        }
+        tracing::info!("the inventory changed; sending InventoryUpdate");
+        *sent = now;
+        queue(io, AgentMsg::InventoryUpdate { inventory })
     }
 
     /// The limits a lease's job is parsed with: the agent's, with service jobs, volumes and blob inputs understood
@@ -615,9 +672,21 @@ async fn drive(
     on_welcome: impl FnOnce(&Welcomed),
 ) -> SessionEnd {
     // 1. Hello at once, with the inventory detected just before the dial.
-    let mut inventory = inventory;
-    shared.share_fields(&mut inventory);
-    let mut last_inventory = normalized(&inventory);
+    let mut base = inventory;
+    shared.share_fields(&mut base);
+    let mut last_inventory = normalized(&base);
+    // What the node offers of its memory right now, and its pause on battery (H2 §8.10), go in as the last step:
+    // `base` keeps the owner's cap.
+    let mut inventory = base.clone();
+    if let Some(live) = &shared.live {
+        // The monitor samples from the agent's start; a session that comes before its first sample waits for one
+        // (bounded: a sample has a deadline), rather than say "nothing to offer".
+        if !live.settled() {
+            live.sample().await;
+        }
+        let offered = live.apply(&mut inventory);
+        live.sent(offered);
+    }
     // Whether the owner had paused sharing when this `Hello` went out: a resume after it ends the session (below).
     let mut paused = shared.owner_paused();
     let hello = AgentMsg::Hello {
@@ -748,6 +817,8 @@ async fn drive(
     let mut detection: Option<JoinHandle<Result<Inventory, String>>> = None;
     // A share change that came while a detection was running: detect again once it ends, with the new share.
     let mut detect_again = false;
+    // An `InventoryUpdate` that waits for the 5 s since the last inventory to pass (H2 §8.10): when to look again.
+    let mut retry: Option<Instant> = None;
     // The owner's share (H2 §8.4). The clone has not seen any change since the agent started, on purpose: `Hello`'s
     // inventory may predate a change (it was detected before the dial, and may be reused for a minute), so once a share
     // was changed, every session re-detects once after its `Welcome`. That costs a detection; it never misses a change.
@@ -818,6 +889,28 @@ async fn drive(
                     detect_again = true;
                 }
             }
+            // Live capacity (H2 §8.10): a sample was taken, or a lease was refused for memory; or the 5 s since the
+            // last inventory have passed. Only ever an `InventoryUpdate` comes of it: nothing here reaches a lease.
+            () = async {
+                match &shared.live {
+                    Some(live) => live.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if shared.live.is_some() => {
+                if let Some(end) = shared.update_inventory(io, &base, &mut last_inventory, &mut retry) {
+                    return end;
+                }
+            }
+            () = async {
+                match retry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if retry.is_some() => {
+                if let Some(end) = shared.update_inventory(io, &base, &mut last_inventory, &mut retry) {
+                    return end;
+                }
+            }
             result = async {
                 match detection.as_mut() {
                     Some(handle) => handle.await,
@@ -828,13 +921,9 @@ async fn drive(
                 match result {
                     Ok(Ok(mut inventory)) => {
                         shared.share_fields(&mut inventory);
-                        let now = normalized(&inventory);
-                        if now != last_inventory {
-                            tracing::info!("the inventory changed; sending InventoryUpdate");
-                            last_inventory = now;
-                            if let Some(end) = queue(io, AgentMsg::InventoryUpdate { inventory }) {
-                                return end;
-                            }
+                        base = inventory;
+                        if let Some(end) = shared.update_inventory(io, &base, &mut last_inventory, &mut retry) {
+                            return end;
                         }
                     }
                     Ok(Err(e)) => tracing::warn!(error = %e, "inventory re-detection failed; keeping the last one"),
@@ -895,6 +984,11 @@ async fn route(shared: &Shared, io: &Io, decisions: &mut JoinSet<()>, msg: Serve
             // H2 §6.1: while the owner paused sharing, no new lease; running ones continue.
             if shared.owner_paused() {
                 tracing::info!(%lease_id, "lease refused: the owner paused sharing (draining)");
+                return queue(io, reject(LeaseRejectReason::Draining));
+            }
+            // H2 §8.10: the same while the node runs on battery. The running leases are not looked at.
+            if shared.battery_paused() {
+                tracing::info!(%lease_id, "lease refused: the node runs on battery (draining)");
                 return queue(io, reject(LeaseRejectReason::Draining));
             }
             // §6 "must understand": strict parse; a failure is a rejected offer, never a closed connection.

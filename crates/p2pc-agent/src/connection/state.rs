@@ -346,7 +346,7 @@ pub fn render_node(config: &Config, state: Option<&AgentState>, iroh_node_id: Op
 
 /// `p2pc-agent status --json`, read by the desktop app (H2 §5.4 step 2, §8.4, §8.8, §14.2). Every key is always
 /// present, `null` when unknown. Holds no secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusJson {
     /// This agent's version.
     pub agent_version: String,
@@ -383,6 +383,10 @@ pub struct StatusJson {
     pub pending_approval: Option<bool>,
     /// Whether the owner paused sharing (`owner_paused`, H2 §8.4).
     pub owner_paused: bool,
+    /// Live capacity (H2 §8.10): the memory mode, the cap, the offer now and what limits it, the reserve,
+    /// `MemAvailable`, PSI and its state, the power state, the pause on battery and, on WSL2, the host report's age.
+    /// [`status_json`] leaves it `null`; `p2pc-agent status --json` fills it in, since it takes a read of the machine.
+    pub live_capacity: Option<crate::live::monitor::LiveStatus>,
 }
 
 /// Builds [`StatusJson`] from the config, the state file, the identity and the leases file (`leases`: `None` when it
@@ -418,6 +422,7 @@ pub fn status_json(
         server_version: state.and_then(|s| s.server_version.clone()),
         pending_approval: state.and_then(|s| s.pending_approval),
         owner_paused: config.share.paused,
+        live_capacity: None,
     }
 }
 
@@ -529,11 +534,13 @@ mod tests {
             "last_welcome_at",
             "server_version",
             "pending_approval",
+            // H2 §8.10: `status --json` fills it in from a read of the machine.
+            "live_capacity",
         ] {
             assert!(v.get(key).is_some_and(serde_json::Value::is_null), "{key}: {v}");
         }
         // Nothing secret: the only key material is the public NodeId.
-        assert_eq!(v.as_object().unwrap().len(), 15);
+        assert_eq!(v.as_object().unwrap().len(), 16);
     }
 
     fn leases(n: usize) -> LeasesState {

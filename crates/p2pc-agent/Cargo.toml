@@ -27,7 +27,8 @@ p2pc-proto = { version = "0.2.0-beta.1", path = "../p2pc-proto" }
 rand.workspace = true
 # `p2pc-agent join` reads the token from a hidden prompt when stdin is a terminal (§7, SI-6).
 rpassword.workspace = true
-rustix = { workspace = true, features = ["fs", "param", "process"] }
+# `time`: CLOCK_BOOTTIME, the stamp of the host report (H2 §8.10).
+rustix = { workspace = true, features = ["fs", "param", "process", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 # SHA-256 of collected outputs (SI-9, T10 uploads them with it).

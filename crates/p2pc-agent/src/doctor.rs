@@ -23,7 +23,12 @@ use p2pc_net::relays::{
 use p2pc_proto::api::{GpuStatusKind, Inventory, Platform};
 use p2pc_proto::ids::LeaseId;
 
+use crate::config::MemoryMode;
 use crate::inventory::{BootStatus, DetectError, Probe, Report, clean};
+use crate::live::PressureState;
+use crate::live::monitor::{
+    LiveStatus, NOTE_HOST_REPORT_STALE, NOTE_MEMINFO_UNREADABLE, NOTE_PSI_UNAVAILABLE, PowerNow,
+};
 use crate::platform::Problem;
 use crate::sandbox::jobdir::{JOBS_DIR, JobDir};
 
@@ -55,6 +60,8 @@ pub struct Findings<'a> {
     pub egress_socket: EgressSocketState,
     /// The relays: the map's rules and each relay's probe ([`check_relays`]).
     pub relays: RelayState,
+    /// Live capacity (H2 §8.10): what the node offers of its memory now, and its power state. `None`: not looked at.
+    pub live: Option<&'a LiveStatus>,
 }
 
 /// What [`check_relays`] found (H2 §10.2-§10.3).
@@ -426,6 +433,9 @@ pub fn render(f: &Findings<'_>) -> (String, bool) {
             let _ = writeln!(out, "      fix: adjust [share] in the config file");
         }
     }
+    if let Some(live) = f.live {
+        live_lines(&mut out, live);
+    }
     // Parts of the detection that hit the deadline (or are still stuck): their own block, since they can concern
     // any section (T07b review, carry-over 5).
     if !probe.notes.is_empty() {
@@ -446,6 +456,98 @@ pub fn render(f: &Findings<'_>) -> (String, bool) {
         );
     }
     (out, blocking == 0)
+}
+
+/// Live capacity (H2 §8.10 "Where it shows"): the mode, the offer and what limits it, the figures behind it, the power
+/// state and the notes. Information only: none of it makes the node not ready.
+fn live_lines(out: &mut String, live: &LiveStatus) {
+    let available = live.memory_mode == MemoryMode::Available;
+    let mb = |v: Option<u64>| v.map_or_else(|| "unknown".to_string(), |v| format!("{v} MiB"));
+    let _ = writeln!(
+        out,
+        "Live capacity: memory mode {}, on battery: {}",
+        live.memory_mode.as_str(),
+        live.on_battery.as_str()
+    );
+    if available {
+        let _ = writeln!(
+            out,
+            "  Memory offered now: {} of {} (limited by {})",
+            mb(live.offered_memory_mb),
+            mb(live.memory_cap_mb),
+            live.memory_limited_by.map_or("unknown", |by| by.as_str())
+        );
+        let _ = writeln!(
+            out,
+            "  MemAvailable: {}; reserve for the owner: {}",
+            mb(live.mem_available_mb),
+            mb(live.reserve_mb)
+        );
+        let state = match live.pressure {
+            Some(PressureState::Calm) => "calm",
+            Some(PressureState::High) => "high",
+            Some(PressureState::Unavailable) => "unavailable",
+            Some(PressureState::Unreadable) => "unreadable",
+            None => "unknown",
+        };
+        match live.psi_some_avg10 {
+            Some(psi) => {
+                let _ = writeln!(out, "  Memory pressure: {state} (PSI some avg10 {psi:.2})");
+            }
+            None => {
+                let _ = writeln!(out, "  Memory pressure: {state}");
+            }
+        }
+    } else {
+        let _ = writeln!(out, "  Memory offered now: {} (the cap)", mb(live.offered_memory_mb));
+    }
+    let power = match live.power {
+        PowerNow::NoBattery => "no system battery",
+        PowerNow::External => "external power",
+        PowerNow::Battery => "on battery",
+        PowerNow::Unknown => "unknown",
+    };
+    let _ = writeln!(
+        out,
+        "  Power: {power}{}",
+        if live.battery_paused {
+            "; paused for new jobs (running work continues)"
+        } else {
+            ""
+        }
+    );
+    if let Some(report) = &live.host_report {
+        match report.age_s {
+            Some(age_s) => {
+                let _ = writeln!(out, "  Host report: {}, {age_s} s old", report.state);
+            }
+            None => {
+                let _ = writeln!(out, "  Host report: {}", report.state);
+            }
+        }
+    }
+    for note in &live.notes {
+        let (what, fix) = match *note {
+            NOTE_PSI_UNAVAILABLE => (
+                "this kernel has no /proc/pressure/memory; the memory pressure rule is off",
+                None,
+            ),
+            NOTE_MEMINFO_UNREADABLE => (
+                "/proc/meminfo cannot be read; no memory is offered until it can (the offer fails closed)",
+                None,
+            ),
+            NOTE_HOST_REPORT_STALE => (
+                "no fresh report from the desktop app; the node follows the VM's memory alone and does not pause on \
+                 battery",
+                Some("keep the P2PC app running"),
+            ),
+            _ => ("", None),
+        };
+        let _ = writeln!(out, "  [!] {note}: {what}");
+        if let Some(fix) = fix {
+            let _ = writeln!(out, "      fix: {fix}");
+        }
+    }
 }
 
 fn gpu_status_name(kind: GpuStatusKind) -> &'static str {
@@ -624,6 +726,7 @@ mod tests {
             report: &report,
             egress_socket: EgressSocketState::Ok,
             relays: RelayState::NotEnrolled,
+            live: None,
         };
         let (text, ready) = render(&findings);
         assert!(!ready);
@@ -660,6 +763,7 @@ mod tests {
             report: &report,
             egress_socket,
             relays: RelayState::NotEnrolled,
+            live: None,
         };
         let (text, ready) = render(&findings(EgressSocketState::Failed(
             "bind (through /proc/self/fd) /proc/self/fd/9/egress.sock: Operation not permitted".into(),
@@ -771,6 +875,7 @@ mod tests {
             report: &report,
             egress_socket: EgressSocketState::Ok,
             relays: RelayState::NotEnrolled,
+            live: None,
         };
         let (text, ready) = render(&ok);
         assert!(ready, "{text}");
@@ -811,6 +916,7 @@ mod tests {
             report: &report,
             egress_socket: EgressSocketState::NotChecked("test".into()),
             relays: RelayState::NotEnrolled,
+            live: None,
         };
         let (text, _) = render(&findings);
         assert!(text.contains("RTX"), "the name is still shown:\n{text}");
@@ -832,6 +938,7 @@ mod tests {
             report: &report,
             egress_socket: EgressSocketState::NotChecked("test".into()),
             relays: RelayState::NotEnrolled,
+            live: None,
         })
         .0
     }
@@ -882,7 +989,128 @@ mod tests {
             report: &report,
             egress_socket: EgressSocketState::Ok,
             relays,
+            live: None,
         })
+    }
+
+    fn render_live(live: &LiveStatus) -> (String, bool) {
+        let (_dir, mut probe) = fake_probe("Linux version 6.8.0-48-generic\n");
+        probe.problems.clear();
+        let report = probe.clone().report(&config());
+        render(&Findings {
+            config_source: "x".into(),
+            config_error: None,
+            identity: IdentityState::Missing,
+            probe: &probe,
+            report: &report,
+            egress_socket: EgressSocketState::Ok,
+            relays: RelayState::NotEnrolled,
+            live: Some(live),
+        })
+    }
+
+    /// H2 §8.10 "Where it shows" (SI-H2-24): doctor shows the mode, the cap, the offer now and what limits it, the
+    /// reserve, `MemAvailable`, PSI and its state, the power state and, on WSL2, the host report's age. Its notes are
+    /// `psi_unavailable`, `meminfo_unreadable` and `host_report_stale`, each with what it means; none of them makes
+    /// the node not ready.
+    #[test]
+    fn doctor_shows_live_capacity_and_its_notes_without_blocking() {
+        use crate::config::{MemoryMode, OnBattery};
+        use crate::live::PressureState;
+        use crate::live::monitor::{
+            HostReportView, NOTE_HOST_REPORT_STALE, NOTE_MEMINFO_UNREADABLE, NOTE_PSI_UNAVAILABLE, PowerNow,
+        };
+        use p2pc_proto::api::MemoryLimitedBy;
+
+        let live = LiveStatus {
+            memory_mode: MemoryMode::Available,
+            on_battery: OnBattery::Pause,
+            memory_cap_mb: Some(12_288),
+            offered_memory_mb: Some(6656),
+            memory_limited_by: Some(MemoryLimitedBy::FreeMemory),
+            reserve_mb: Some(2048),
+            mem_available_mb: Some(8800),
+            psi_some_avg10: Some(1.25),
+            pressure: Some(PressureState::Calm),
+            power: PowerNow::External,
+            battery_paused: false,
+            host_report: Some(HostReportView {
+                state: "fresh",
+                age_s: Some(4),
+            }),
+            notes: Vec::new(),
+        };
+        let (text, ready) = render_live(&live);
+        assert!(ready, "{text}");
+        for line in [
+            "Live capacity: memory mode available, on battery: pause",
+            "  Memory offered now: 6656 MiB of 12288 MiB (limited by free_memory)",
+            "  MemAvailable: 8800 MiB; reserve for the owner: 2048 MiB",
+            "  Memory pressure: calm (PSI some avg10 1.25)",
+            "  Power: external power",
+            "  Host report: fresh, 4 s old",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "`{line}` missing in:\n{text}");
+        }
+        assert!(!text.contains("[!] psi_unavailable"), "{text}");
+        // Everything that can be wrong at once: still ready, each note with what it means.
+        let worst = LiveStatus {
+            offered_memory_mb: Some(0),
+            memory_limited_by: Some(MemoryLimitedBy::MemoryPressure),
+            reserve_mb: None,
+            mem_available_mb: None,
+            psi_some_avg10: None,
+            pressure: Some(PressureState::Unavailable),
+            power: PowerNow::Battery,
+            battery_paused: true,
+            host_report: Some(HostReportView {
+                state: "stale",
+                age_s: None,
+            }),
+            notes: vec![NOTE_PSI_UNAVAILABLE, NOTE_MEMINFO_UNREADABLE, NOTE_HOST_REPORT_STALE],
+            ..live.clone()
+        };
+        let (text, ready) = render_live(&worst);
+        assert!(ready, "none of the notes is blocking:\n{text}");
+        assert!(text.contains("Result: ready."), "{text}");
+        for line in [
+            "  Memory offered now: 0 MiB of 12288 MiB (limited by memory_pressure)",
+            "  MemAvailable: unknown; reserve for the owner: unknown",
+            "  Memory pressure: unavailable",
+            "  Power: on battery; paused for new jobs (running work continues)",
+            "  Host report: stale",
+            "  [!] psi_unavailable: ",
+            "  [!] meminfo_unreadable: ",
+            "  [!] host_report_stale: ",
+            "      fix: keep the P2PC app running",
+        ] {
+            assert!(text.contains(line), "`{line}` missing in:\n{text}");
+        }
+        // `fixed` mode: the cap is the offer, and only the power state is told.
+        let fixed = LiveStatus {
+            memory_mode: MemoryMode::Fixed,
+            on_battery: OnBattery::Run,
+            offered_memory_mb: Some(12_288),
+            memory_limited_by: None,
+            reserve_mb: None,
+            mem_available_mb: None,
+            psi_some_avg10: None,
+            pressure: None,
+            power: PowerNow::NoBattery,
+            host_report: None,
+            ..live
+        };
+        let (text, _) = render_live(&fixed);
+        assert!(
+            text.contains("Live capacity: memory mode fixed, on battery: run\n"),
+            "{text}"
+        );
+        assert!(text.contains("  Memory offered now: 12288 MiB (the cap)\n"), "{text}");
+        assert!(text.contains("  Power: no system battery\n"), "{text}");
+        assert!(
+            !text.contains("MemAvailable") && !text.contains("Host report"),
+            "{text}"
+        );
     }
 
     /// H2 §10.2-§10.3: each relay with its reachability, latency and whether it offers address discovery; the official
