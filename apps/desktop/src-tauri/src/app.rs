@@ -67,7 +67,7 @@ use crate::setup::hub::{NoDevice, OwnerDevice};
 use crate::setup::record::{RecordFile, ShareRecord};
 use crate::setup::starting_machine;
 use crate::setup::wsl_host::{WslHost, WslHostParts, compiled_image_pin};
-use crate::state::{Control, Event, Machine, Role, State as AppState};
+use crate::state::{Control, Event, Machine, Role, State as AppState, TrayColor};
 use crate::tray::{self as tray_model, Effect, ICON_SIZE, MenuEntry};
 use crate::update::distro::Choice;
 use crate::update::glue::{self as updates, AppFacts, UpdateView, Updates, WebShown};
@@ -405,17 +405,33 @@ fn current_machine(app: &AppHandle) -> Machine {
     }
 }
 
-fn tray_icon(machine: &Machine) -> Image<'static> {
-    Image::new_owned(
-        tray_model::icon_rgba(machine.state().tray_color()),
-        ICON_SIZE,
-        ICON_SIZE,
-    )
+/// What the tray shows: the machine, and the words and colour of the shown state (`paused` with "On battery" while
+/// only the agent's battery pause holds, §8.10).
+struct TrayView {
+    machine: Machine,
+    label: &'static str,
+    color: TrayColor,
 }
 
-fn build_menu(app: &AppHandle, machine: &Machine) -> tauri::Result<Menu<Wry>> {
+fn current_tray(app: &AppHandle) -> TrayView {
+    let core = app
+        .try_state::<Shared>()
+        .and_then(|shared| shared.core.lock().ok().map(|c| c.clone()));
+    let core = core.unwrap_or_default();
+    TrayView {
+        machine: core.machine().clone(),
+        label: core.shown_label(),
+        color: core.shown_state().tray_color(),
+    }
+}
+
+fn tray_icon(view: &TrayView) -> Image<'static> {
+    Image::new_owned(tray_model::icon_rgba(view.color), ICON_SIZE, ICON_SIZE)
+}
+
+fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
-    for entry in tray_model::menu(machine) {
+    for entry in tray_model::menu(&view.machine, view.label) {
         match entry {
             MenuEntry::Text(text) => menu.append(&MenuItem::new(app, text, false, None::<&str>)?)?,
             MenuEntry::Separator => menu.append(&PredefinedMenuItem::separator(app)?)?,
@@ -428,11 +444,11 @@ fn build_menu(app: &AppHandle, machine: &Machine) -> tauri::Result<Menu<Wry>> {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let machine = current_machine(app);
-    let menu = build_menu(app, &machine)?;
+    let view = current_tray(app);
+    let menu = build_menu(app, &view)?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(tray_icon(&machine))
-        .tooltip(tray_model::tooltip(&machine))
+        .icon(tray_icon(&view))
+        .tooltip(tray_model::tooltip(view.label))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
@@ -466,13 +482,13 @@ fn sync_keep_awake(app: &AppHandle) {
 
 fn refresh_tray(app: &AppHandle) {
     sync_keep_awake(app);
-    let machine = current_machine(app);
+    let view = current_tray(app);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    let _ = tray.set_icon(Some(tray_icon(&machine)));
-    let _ = tray.set_tooltip(Some(tray_model::tooltip(&machine)));
-    if let Ok(menu) = build_menu(app, &machine) {
+    let _ = tray.set_icon(Some(tray_icon(&view)));
+    let _ = tray.set_tooltip(Some(tray_model::tooltip(view.label)));
+    if let Ok(menu) = build_menu(app, &view) {
         let _ = tray.set_menu(Some(menu));
     }
 }

@@ -111,14 +111,15 @@ pub fn state_label(state: State) -> &'static str {
     }
 }
 
-/// The tray icon's tooltip.
-pub fn tooltip(machine: &Machine) -> String {
-    format!("P2PC: {}", state_label(machine.state()))
+/// The tray icon's tooltip, with the words of the state shown ([`crate::core::Core::shown_label`]: "On battery" while
+/// only the agent's battery pause holds, §8.10).
+pub fn tooltip(label: &str) -> String {
+    format!("P2PC: {label}")
 }
 
-/// The tray menu for the current state.
-pub fn menu(machine: &Machine) -> Vec<MenuEntry> {
-    let mut entries = vec![MenuEntry::Text(tooltip(machine))];
+/// The tray menu for the current state, headed by the tooltip's words (`label`).
+pub fn menu(machine: &Machine, label: &str) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::Text(tooltip(label))];
     if machine.role() == Some(Role::Hub) {
         entries.push(MenuEntry::Text(HUB_NOTICE.to_owned()));
         if machine.node_removed() {
@@ -195,6 +196,11 @@ mod tests {
         Machine::settled(role, State::Sharing).expect("settled")
     }
 
+    /// The menu with the machine's own words, as the app shows it when no battery pause holds.
+    fn menu_of(machine: &Machine) -> Vec<MenuEntry> {
+        menu(machine, state_label(machine.state()))
+    }
+
     fn items(entries: &[MenuEntry]) -> Vec<(MenuAction, String)> {
         entries
             .iter()
@@ -219,7 +225,7 @@ mod tests {
 
     #[test]
     fn during_setup_the_menu_offers_only_open_and_quit() {
-        let entries = menu(&Machine::new());
+        let entries = menu_of(&Machine::new());
         assert_eq!(entries[0], MenuEntry::Text("P2PC: Setting up".into()));
         let actions: Vec<_> = items(&entries).into_iter().map(|(a, _)| a).collect();
         assert_eq!(actions, vec![MenuAction::Open, MenuAction::Quit]);
@@ -227,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_joined_pc_menu_lists_its_controls_without_the_hub_notice() {
-        let entries = menu(&sharing(Role::Joined));
+        let entries = menu_of(&sharing(Role::Joined));
         assert!(!entries.contains(&MenuEntry::Text(HUB_NOTICE.into())));
         assert_eq!(
             items(&entries),
@@ -242,7 +248,7 @@ mod tests {
 
     #[test]
     fn the_hub_pc_menu_shows_the_hub_notice_and_its_three_choices() {
-        let entries = menu(&sharing(Role::Hub));
+        let entries = menu_of(&sharing(Role::Hub));
         assert_eq!(entries[1], MenuEntry::Text(HUB_NOTICE.into()));
         let labels: Vec<_> = items(&entries).into_iter().map(|(_, l)| l).collect();
         assert_eq!(
@@ -256,7 +262,7 @@ mod tests {
             ]
         );
         let stopped = Machine::settled(Role::Hub, State::Stopped).expect("settled");
-        assert!(items(&menu(&stopped)).contains(&(MenuAction::Control(Control::Start), "Turn on my cloud".into())));
+        assert!(items(&menu_of(&stopped)).contains(&(MenuAction::Control(Control::Start), "Turn on my cloud".into())));
     }
 
     #[test]
@@ -264,7 +270,7 @@ mod tests {
         let mut m = sharing(Role::Hub);
         // No `FaultCleared`: the removed node settles the hub PC in `paused` by itself.
         m.apply(Event::Fault(AttentionCode::NodeRemoved)).expect("fault");
-        let entries = menu(&m);
+        let entries = menu_of(&m);
         assert_eq!(entries[0], MenuEntry::Text("P2PC: Paused".into()));
         assert_eq!(entries[1], MenuEntry::Text(HUB_NOTICE.into()));
         assert_eq!(entries[2], MenuEntry::Text(NODE_REMOVED_HUB_NOTICE.into()));
@@ -273,7 +279,7 @@ mod tests {
         // A joined PC never shows it.
         let mut joined = sharing(Role::Joined);
         joined.apply(Event::Fault(AttentionCode::NodeRemoved)).expect("fault");
-        assert!(!menu(&joined).contains(&MenuEntry::Text(NODE_REMOVED_HUB_NOTICE.into())));
+        assert!(!menu_of(&joined).contains(&MenuEntry::Text(NODE_REMOVED_HUB_NOTICE.into())));
     }
 
     #[test]
@@ -281,7 +287,7 @@ mod tests {
         for role in [Role::Hub, Role::Joined] {
             for state in [State::Sharing, State::Paused, State::Stopped] {
                 let m = Machine::settled(role, state).expect("settled");
-                let offered: Vec<_> = items(&menu(&m))
+                let offered: Vec<_> = items(&menu_of(&m))
                     .into_iter()
                     .filter_map(|(a, _)| match a {
                         MenuAction::Control(c) => Some(c),
@@ -323,7 +329,7 @@ mod tests {
             let mut m = sharing(role);
             m.apply(Event::Fault(AttentionCode::DistroUnhealthy)).expect("fault");
             assert!(
-                items(&menu(&m)).contains(&(MenuAction::Control(stop), label.into())),
+                items(&menu_of(&m)).contains(&(MenuAction::Control(stop), label.into())),
                 "{role:?}"
             );
             assert_eq!(on_menu(&m, &MenuAction::Control(stop).id()), Effect::Confirm(stop));
@@ -338,6 +344,20 @@ mod tests {
         assert_eq!(on_menu(&m, "control:pause"), Effect::Nothing);
         assert_eq!(on_menu(&m, "control:turn_off_cloud"), Effect::Nothing);
         assert_eq!(on_menu(&m, "something-else"), Effect::Nothing);
+    }
+
+    #[test]
+    fn on_battery_the_tooltip_and_the_menu_say_so() {
+        let m = sharing(Role::Joined);
+        assert_eq!(tooltip(crate::live::ON_BATTERY_LABEL), "P2PC: On battery");
+        let entries = menu(&m, crate::live::ON_BATTERY_LABEL);
+        assert_eq!(entries[0], MenuEntry::Text("P2PC: On battery".into()));
+        // The controls are the machine's: no "Resume" while the owner has not paused.
+        assert!(
+            !items(&entries)
+                .iter()
+                .any(|(a, _)| *a == MenuAction::Control(Control::Resume))
+        );
     }
 
     #[test]

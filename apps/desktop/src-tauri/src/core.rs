@@ -16,9 +16,16 @@
 //! An action that is not a control (a share change, "Join again", a Settings change that restarts the node) takes
 //! the same slot through [`run_reserved`], and the status poll ([`crate::node::monitor`]) stays out while the slot is
 //! taken and drops what it saw when [`Core::epoch`] moved meanwhile.
+//!
+//! The poll also leaves here what the node said about live capacity (§8.10, [`NodeSeen`]). Two things follow from it:
+//! - **"On battery"**: while only the agent's battery pause holds, the window and the tray show `paused` with "On
+//!   battery", yellow, and no "Resume" (it would not end that pause). The state machine stays in `sharing`: the
+//!   battery pause is the agent's, not the owner's, and ends by itself about a minute after the PC is plugged in;
+//! - **the host reporter's gate** ([`Core::reporter_allowed`]).
 
 use serde::Serialize;
 
+use crate::live::{LiveCapacity, LiveView, ON_BATTERY_LABEL, ON_BATTERY_NOTICE};
 use crate::state::{AttentionCode, Control, Event, Machine, Role, State, TrayColor};
 use crate::tray::{HUB_NOTICE, JOIN_PENDING_NOTICE, NODE_REMOVED_HUB_NOTICE, needs_confirmation, state_label};
 
@@ -110,6 +117,11 @@ pub struct StatusView {
     pub busy: bool,
     /// A control the user picked in the tray that the window must now ask to confirm (§8.4).
     pub ask_confirm: Option<Control>,
+    /// "On battery" (§8.10): what the window says instead of offering "Resume".
+    pub battery_notice: Option<&'static str>,
+    /// Live capacity as the node last said it (§8.10). `None` for an agent from before it (or before the first
+    /// look): the window then hides the two switches.
+    pub live: Option<LiveView>,
 }
 
 /// `join_pending` (§8.8): the node is enrolled and waits to be approved on the hub PC.
@@ -157,6 +169,15 @@ impl Ticket {
     }
 }
 
+/// What one look of the status poll found out about the node's live capacity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeSeen {
+    /// The look did not read the agent's status (the distro does not run, or the status could not be read).
+    NotRead,
+    /// The look read it: with its `live_capacity`, or `None` for an agent from before §8.10.
+    Read(Option<LiveCapacity>),
+}
+
 /// The state machine plus the one control in flight.
 #[derive(Debug, Clone, Default)]
 pub struct Core {
@@ -168,6 +189,10 @@ pub struct Core {
     epoch: u64,
     /// The node waits to be approved on the hub PC, as the status poll found it.
     join_pending: Option<JoinPending>,
+    /// Live capacity as the node last said it. Kept when a look cannot read the status, for the window.
+    live: Option<LiveCapacity>,
+    /// The last look read the agent's status. Cleared whenever the state leaves the ones where the node runs.
+    node_read: bool,
 }
 
 impl Core {
@@ -179,6 +204,8 @@ impl Core {
             pending_confirm: None,
             epoch: 0,
             join_pending: None,
+            live: None,
+            node_read: false,
         }
     }
 
@@ -204,6 +231,61 @@ impl Core {
         &self.machine
     }
 
+    /// Only the agent's battery pause holds: the app is `sharing` and the node says `battery_paused` (§8.10). When the
+    /// owner's pause holds too, the app is `paused` and shows that pause, with its "Resume".
+    pub fn on_battery(&self) -> bool {
+        self.machine.state() == State::Sharing && self.live.as_ref().is_some_and(|l| l.battery_paused)
+    }
+
+    /// The state the window and the tray show: `paused` while [`Core::on_battery`], else the machine's.
+    pub fn shown_state(&self) -> State {
+        if self.on_battery() {
+            State::Paused
+        } else {
+            self.machine.state()
+        }
+    }
+
+    /// The tray's tooltip words for the shown state.
+    pub fn shown_label(&self) -> &'static str {
+        if self.on_battery() {
+            ON_BATTERY_LABEL
+        } else {
+            state_label(self.machine.state())
+        }
+    }
+
+    /// Live capacity as the node last said it.
+    pub fn live(&self) -> Option<&LiveCapacity> {
+        self.live.as_ref()
+    }
+
+    /// Whether the host reporter (§8.10 "WSL2", [`crate::host_report`]) may run now: first run has finished, the
+    /// state is `sharing`, `paused` or `attention` (not after a final error), no action holds the slot (a control, a
+    /// share change, a join or a restart of the node), the last look read the agent's status, and that agent has live
+    /// capacity. Never in `setup`, `stopped` or `updating`: starting `wsl.exe -d p2pc-node` starts a stopped distro.
+    pub fn reporter_allowed(&self) -> bool {
+        let state_allows = match self.machine.state() {
+            State::Sharing | State::Paused => true,
+            State::Attention => !self.machine.attention().is_some_and(AttentionCode::is_terminal),
+            State::Setup | State::Stopped | State::Updating => false,
+        };
+        state_allows && self.machine.role().is_some() && !self.busy && self.node_read && self.live.is_some()
+    }
+
+    /// Records what a look of the status poll found. Returns whether that changed what the window or the tray show.
+    pub fn set_node_seen(&mut self, seen: NodeSeen) -> bool {
+        let before = (self.shown_state(), self.live.as_ref().map(LiveCapacity::view));
+        match seen {
+            NodeSeen::NotRead => self.node_read = false,
+            NodeSeen::Read(live) => {
+                self.node_read = true;
+                self.live = live;
+            }
+        }
+        before != (self.shown_state(), self.live.as_ref().map(LiveCapacity::view))
+    }
+
     /// What the window shows.
     pub fn status(&self) -> StatusView {
         let m = &self.machine;
@@ -220,9 +302,9 @@ impl Core {
             _ => Vec::new(),
         };
         StatusView {
-            state: m.state(),
-            label: state_label(m.state()),
-            tray: m.state().tray_color(),
+            state: self.shown_state(),
+            label: self.shown_label(),
+            tray: self.shown_state().tray_color(),
             role: m.role(),
             attention: m.attention(),
             controls,
@@ -233,6 +315,8 @@ impl Core {
             busy: self.busy,
             // Only while the state still offers it (a stale request is dropped).
             ask_confirm: self.pending_confirm.filter(|c| !self.busy && m.allows(*c)),
+            battery_notice: self.on_battery().then_some(ON_BATTERY_NOTICE),
+            live: self.live.as_ref().map(LiveCapacity::view),
         }
     }
 
@@ -261,13 +345,16 @@ impl Core {
         self.machine
             .apply(Event::Control(ticket.control))
             .map_err(|_| CommandError::NotAllowed)?;
+        self.state_changed();
         Ok(self.status())
     }
 
     /// Applies an event that does not come from the user (setup done, update, fault).
     pub fn apply(&mut self, event: Event) -> Result<State, crate::state::IllegalTransition> {
         self.moved();
-        self.machine.apply(event)
+        let applied = self.machine.apply(event);
+        self.state_changed();
+        applied
     }
 
     /// Whether an action runs now.
@@ -283,6 +370,14 @@ impl Core {
 
     fn moved(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// After the machine moved: a state where the node does not run forgets that the status was read, so that the
+    /// host reporter waits for a new look after the node is started again.
+    fn state_changed(&mut self) {
+        if !matches!(self.machine.state(), State::Sharing | State::Paused | State::Attention) {
+            self.node_read = false;
+        }
     }
 
     /// Takes the slot for an action that is not a control (a share change, "Join again", a Settings change that
@@ -307,6 +402,7 @@ impl Core {
         self.moved();
         if let Some(event) = event {
             let _ = self.machine.apply(event);
+            self.state_changed();
         }
         self.status()
     }
@@ -493,6 +589,8 @@ mod tests {
                 "join_pending": null,
                 "busy": false,
                 "ask_confirm": null,
+                "battery_notice": null,
+                "live": null,
             })
         );
     }
@@ -695,5 +793,150 @@ mod tests {
             serde_json::to_value(CommandError::NotAvailable).expect("serialize"),
             serde_json::json!("not_available")
         );
+    }
+
+    fn live(battery_paused: bool) -> LiveCapacity {
+        LiveCapacity {
+            memory_mode: crate::live::MemoryMode::Available,
+            on_battery: crate::live::OnBattery::Pause,
+            memory_cap_mb: Some(12288),
+            offered_memory_mb: Some(6656),
+            memory_limited_by: Some(crate::live::LimitedBy::FreeMemory),
+            battery_paused,
+            host_report_stale: false,
+        }
+    }
+
+    #[test]
+    fn on_battery_the_app_shows_paused_without_resume_and_says_when_it_ends() {
+        for (role, controls) in [
+            (Role::Joined, vec![Control::Pause, Control::StopSharing]),
+            (
+                Role::Hub,
+                vec![Control::Pause, Control::StopSharingThisPc, Control::TurnOffCloud],
+            ),
+        ] {
+            let mut core = sharing(role);
+            assert!(
+                core.set_node_seen(NodeSeen::Read(Some(live(true)))),
+                "the window and the tray change"
+            );
+            let view = core.status();
+            assert_eq!(
+                (view.state, view.label, view.tray),
+                (State::Paused, "On battery", TrayColor::Yellow)
+            );
+            assert_eq!(view.battery_notice, Some(ON_BATTERY_NOTICE));
+            let ids: Vec<_> = view.controls.iter().map(|c| c.id).collect();
+            assert!(!ids.contains(&Control::Resume), "Resume would not end a battery pause");
+            assert_eq!(ids, controls);
+            // The state machine stays where the owner left it: the pause is the agent's.
+            assert_eq!(core.machine().state(), State::Sharing);
+            assert_eq!(core.shown_label(), "On battery");
+            // Plugged in: the agent says so, and the app shows sharing again.
+            assert!(core.set_node_seen(NodeSeen::Read(Some(live(false)))));
+            let view = core.status();
+            assert_eq!(
+                (view.state, view.label, view.battery_notice),
+                (State::Sharing, "Sharing", None)
+            );
+        }
+    }
+
+    #[test]
+    fn with_both_pauses_the_owner_s_pause_shows_with_its_resume() {
+        let mut core = Core::new(Machine::settled(Role::Joined, State::Paused).expect("settled"));
+        core.set_node_seen(NodeSeen::Read(Some(live(true))));
+        let view = core.status();
+        assert_eq!(
+            (view.state, view.label, view.battery_notice),
+            (State::Paused, "Paused", None)
+        );
+        assert!(view.controls.iter().any(|c| c.id == Control::Resume));
+        // An agent from before §8.10 never shows it.
+        let mut old = sharing(Role::Joined);
+        assert!(!old.set_node_seen(NodeSeen::Read(None)));
+        assert_eq!((old.status().state, old.status().live), (State::Sharing, None));
+    }
+
+    #[test]
+    fn a_look_that_cannot_read_the_status_keeps_what_the_window_shows() {
+        let mut core = sharing(Role::Joined);
+        core.set_node_seen(NodeSeen::Read(Some(live(true))));
+        assert!(!core.set_node_seen(NodeSeen::NotRead));
+        assert!(core.on_battery());
+        assert!(core.status().live.is_some());
+    }
+
+    #[test]
+    fn the_host_reporter_runs_only_where_the_node_runs_and_its_status_was_read() {
+        let allowed = |core: &Core| core.reporter_allowed();
+        for role in [Role::Hub, Role::Joined] {
+            for state in State::ALL {
+                let mut core = match state {
+                    State::Setup => Core::default(),
+                    State::Sharing | State::Paused | State::Stopped => {
+                        Core::new(Machine::settled(role, state).expect("settled"))
+                    }
+                    State::Updating => {
+                        let mut core = sharing(role);
+                        core.apply(Event::UpdateStarted).expect("update");
+                        core
+                    }
+                    State::Attention => {
+                        let mut core = sharing(role);
+                        core.apply(Event::Fault(AttentionCode::HubUnreachable)).expect("fault");
+                        core
+                    }
+                };
+                core.set_node_seen(NodeSeen::Read(Some(live(false))));
+                let runs = matches!(state, State::Sharing | State::Paused | State::Attention);
+                assert_eq!(allowed(&core), runs, "{role:?} {state:?}");
+                // Never without a status read by the last look, nor for an agent from before §8.10.
+                core.set_node_seen(NodeSeen::NotRead);
+                assert!(!allowed(&core), "{role:?} {state:?}: not read");
+                core.set_node_seen(NodeSeen::Read(None));
+                assert!(!allowed(&core), "{role:?} {state:?}: an old agent");
+            }
+        }
+    }
+
+    #[test]
+    fn the_host_reporter_waits_while_an_action_holds_the_slot_and_after_a_final_error() {
+        let mut core = sharing(Role::Joined);
+        core.set_node_seen(NodeSeen::Read(Some(live(false))));
+        assert!(core.reporter_allowed());
+        let ticket = core.begin("pause").expect("offered");
+        assert!(!core.reporter_allowed(), "a control runs");
+        core.finish(ticket, Ok(())).expect("paused");
+        assert!(core.reporter_allowed(), "paused: the node runs");
+        let reserved = core.reserve(|_| true).expect("free");
+        assert!(!core.reporter_allowed(), "a share change, a join or a restart runs");
+        let _ = core.release(reserved, None);
+        assert!(core.reporter_allowed());
+        for code in [AttentionCode::HubGone, AttentionCode::NodeRemoved] {
+            let mut core = sharing(Role::Joined);
+            core.set_node_seen(NodeSeen::Read(Some(live(false))));
+            core.apply(Event::Fault(code)).expect("fault");
+            assert!(!core.reporter_allowed(), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn stopping_forgets_the_status_so_a_start_waits_for_a_new_look() {
+        let mut core = sharing(Role::Joined);
+        core.set_node_seen(NodeSeen::Read(Some(live(false))));
+        let ticket = core.begin("stop_sharing").expect("offered");
+        core.finish(ticket, Ok(())).expect("stopped");
+        assert!(!core.reporter_allowed());
+        let ticket = core.begin("start").expect("offered");
+        core.finish(ticket, Ok(())).expect("started");
+        assert_eq!(core.machine().state(), State::Sharing);
+        assert!(
+            !core.reporter_allowed(),
+            "the node has not been looked at since it started"
+        );
+        core.set_node_seen(NodeSeen::Read(Some(live(false))));
+        assert!(core.reporter_allowed());
     }
 }

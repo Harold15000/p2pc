@@ -13,6 +13,7 @@ use p2pc_wsl::runner::{Host, in_distro};
 use semver::Version;
 use serde_json::Value;
 
+use crate::live::LiveCapacity;
 use crate::setup::wsl_host::{AGENT_BIN, AGENT_CONFIG};
 
 /// `p2pc-agent status --json`, inside the distro.
@@ -88,6 +89,9 @@ pub struct AgentStatus {
     pub server_version: Option<Version>,
     /// How many leases run on this node, when the agent says.
     pub running_leases: RunningLeases,
+    /// Live capacity (§8.10), from the `live_capacity` object. `None` for an agent from before it: the app then
+    /// sends none of its flags and starts no host reporter.
+    pub live: Option<LiveCapacity>,
 }
 
 impl AgentStatus {
@@ -111,6 +115,7 @@ impl AgentStatus {
                 None => RunningLeases::NotSaid,
                 Some(leases) => leases.as_u64().map_or(RunningLeases::Unknown, RunningLeases::Count),
             },
+            live: LiveCapacity::parse(object.get("live_capacity")),
         })
     }
 
@@ -234,6 +239,7 @@ mod tests {
                 owner_paused: Some(false),
                 server_version: Some(Version::new(0, 2, 1)),
                 running_leases: RunningLeases::NotSaid,
+                live: None,
             })
         );
         assert!(with("pending_approval", json!(true)).pending_approval);
@@ -261,6 +267,7 @@ mod tests {
                     owner_paused: None,
                     server_version: None,
                     running_leases: RunningLeases::NotSaid,
+                    live: None,
                 }),
                 "{body}"
             );
@@ -335,6 +342,21 @@ mod tests {
             assert_eq!(AgentStatus::parse(bad), None, "{:?}", String::from_utf8_lossy(bad));
         }
         assert!(AgentStatus::parse(b" \n{}\n").is_some());
+    }
+
+    #[test]
+    fn live_capacity_is_read_from_its_object_and_an_older_agent_has_none() {
+        use crate::live::{MemoryMode, OnBattery};
+        // An agent from before §8.10 prints no `live_capacity` (`full()`), and `status_json` alone prints `null`.
+        assert_eq!(parse(&full()).expect("a status").live, None);
+        assert_eq!(with("live_capacity", Value::Null).live, None);
+        let status = with(
+            "live_capacity",
+            json!({"memory_mode": "fixed", "on_battery": "run", "battery_paused": true, "notes": []}),
+        );
+        let live = status.live.expect("live capacity");
+        assert_eq!((live.memory_mode, live.on_battery), (MemoryMode::Fixed, OnBattery::Run));
+        assert!(live.battery_paused);
     }
 
     #[test]
