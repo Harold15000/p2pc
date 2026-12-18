@@ -605,16 +605,20 @@ mod tests {
             ((255, 128), HostPower::NoBattery),
             ((1, 255), HostPower::NoBattery), // "unknown status" has bit 128 set: never a pause
             ((0, 255), HostPower::NoBattery),
-            ((1, 1), HostPower::Ac),       // laptop on AC, battery high
-            ((1, 8), HostPower::Ac),       // laptop on AC, charging
-            ((1, 0), HostPower::Ac),       // laptop on AC, battery between low and high
-            ((0, 1), HostPower::Battery),  // laptop on battery
-            ((0, 4), HostPower::Battery),  // laptop on battery, critical
+            ((1, 1), HostPower::Ac),        // laptop on AC, battery high
+            ((1, 8), HostPower::Ac),        // laptop on AC, charging
+            ((1, 0), HostPower::Ac),        // laptop on AC, battery between low and high
+            ((0, 1), HostPower::Battery),   // laptop on battery
+            ((0, 4), HostPower::Battery),   // laptop on battery, critical
             ((255, 1), HostPower::Unknown), // AC line unknown
-            ((2, 1), HostPower::Unknown),  // a value Windows does not define
+            ((2, 1), HostPower::Unknown),   // a value Windows does not define
         ];
         for ((ac, flag), power) in cases {
-            assert_eq!(host_power(raw(ac, flag)), power, "ACLineStatus {ac}, BatteryFlag {flag}");
+            assert_eq!(
+                host_power(raw(ac, flag)),
+                power,
+                "ACLineStatus {ac}, BatteryFlag {flag}"
+            );
         }
         // The call failed.
         assert_eq!(host_power(None), HostPower::Unknown);
@@ -854,7 +858,11 @@ mod tests {
         let seen = r.seen();
         assert_eq!(seen.spawned, 1, "one long-lived child");
         assert_eq!(seen.lines.len(), 4);
-        assert!(seen.lines.iter().all(|l| l == "{\"v\":1,\"total_mb\":32768,\"available_mb\":9216,\"power\":\"ac\"}\n"));
+        assert!(
+            seen.lines
+                .iter()
+                .all(|l| l == "{\"v\":1,\"total_mb\":32768,\"available_mb\":9216,\"power\":\"ac\"}\n")
+        );
         // The log says that it started, once: never a line per sample, never a figure.
         assert_eq!(seen.log, ["host report: started"]);
     }
@@ -896,7 +904,10 @@ mod tests {
         }
         assert_eq!(r.seen().spawned, 0);
         // Said once, not at every step.
-        assert_eq!(r.seen().log, ["host report: waiting for P2PC's Linux environment to run"]);
+        assert_eq!(
+            r.seen().log,
+            ["host report: waiting for P2PC's Linux environment to run"]
+        );
         r.distro.store(true, Ordering::SeqCst);
         r.step(true);
         assert_eq!(r.seen().spawned, 1);
@@ -920,8 +931,14 @@ mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(r.seen().most_alive, 1, "one child at most at any time");
         let restarts = r.restarts();
-        assert_eq!(restarts[0], "host report: ended (exit code: 1); starting it again in 1 s");
-        assert_eq!(restarts[5], "host report: ended (exit code: 1); starting it again in 30 s");
+        assert_eq!(
+            restarts[0],
+            "host report: ended (exit code: 1); starting it again in 1 s"
+        );
+        assert_eq!(
+            restarts[5],
+            "host report: ended (exit code: 1); starting it again in 30 s"
+        );
     }
 
     #[test]
@@ -1125,12 +1142,18 @@ mod tests {
         };
         // The monitor holds the slot (the gate closes), then stops the node.
         gate.store(false, Ordering::SeqCst);
-        assert!(HaltBeforeStop {
-            probe: &probe,
-            reporter: &thread,
-        }
-        .stop_node());
-        assert_eq!(*probe.alive_at_stop.lock().expect("lock"), Some(0), "no child while the node stops");
+        assert!(
+            HaltBeforeStop {
+                probe: &probe,
+                reporter: &thread,
+            }
+            .stop_node()
+        );
+        assert_eq!(
+            *probe.alive_at_stop.lock().expect("lock"),
+            Some(0),
+            "no child while the node stops"
+        );
     }
 
     // --- With the app's state: stopped means no `wsl.exe -d p2pc-node` at all ---
@@ -1207,7 +1230,10 @@ mod tests {
         }
 
         fn ran_in_the_distro(&self) -> bool {
-            self.runner.lines().iter().any(|l| l.starts_with("wsl.exe -d p2pc-node"))
+            self.runner
+                .lines()
+                .iter()
+                .any(|l| l.starts_with("wsl.exe -d p2pc-node"))
         }
     }
 
@@ -1241,12 +1267,16 @@ mod tests {
         // The distro and the task as the controls leave them: up while sharing, down once stopped.
         let up = Arc::new(AtomicBool::new(true));
         let (listed, enabled) = (Arc::clone(&up), Arc::clone(&up));
-        a.runner
-            .on(move |i| wsl(&RUNNING)(i) && listed.load(Ordering::SeqCst), output(0, "p2pc-node\n"));
+        a.runner.on(
+            move |i| wsl(&RUNNING)(i) && listed.load(Ordering::SeqCst),
+            output(0, "p2pc-node\n"),
+        );
         a.runner.on(wsl(&RUNNING), output(0, ""));
         let powershell = crate::testkit::powershell();
-        a.runner
-            .on(move |i| powershell(i) && enabled.load(Ordering::SeqCst), output(0, "state=Ready\n"));
+        a.runner.on(
+            move |i| powershell(i) && enabled.load(Ordering::SeqCst),
+            output(0, "state=Ready\n"),
+        );
         a.runner.on(crate::testkit::powershell(), output(0, "state=Disabled\n"));
         a.live_ten_seconds();
         assert!(a.reporter.running(), "sharing: the child runs");
@@ -1263,7 +1293,9 @@ mod tests {
         }
         assert!(!a.reporter.running());
         assert!(
-            !a.runner.lines()[calls_when_stopped..].iter().any(|l| l.starts_with("wsl.exe -d p2pc-node")),
+            !a.runner.lines()[calls_when_stopped..]
+                .iter()
+                .any(|l| l.starts_with("wsl.exe -d p2pc-node")),
             "nothing ran in the stopped distro"
         );
         // "Start sharing": the next look reads the node, and the reporter's next tick starts the child.
@@ -1292,10 +1324,7 @@ mod tests {
         }
         assert_eq!(a.seen.lock().expect("lock").spawned, 0);
         assert!(
-            !a.runner
-                .lines()
-                .iter()
-                .any(|l| l.contains("host-report")),
+            !a.runner.lines().iter().any(|l| l.contains("host-report")),
             "{:?}",
             a.runner.lines()
         );

@@ -51,12 +51,12 @@ use crate::bridge::Bridge;
 use crate::bridge::glue as bridge;
 use crate::capabilities::MAIN_WINDOW;
 use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run_reserved};
+use crate::host_report::{HaltBeforeStop, HostReporter, Reporter, SystemReading, WslSpawn};
 use crate::invite::failure::JoinFailure;
 use crate::invite::listener::Listener;
 use crate::invite::place::{self as join_rules, Place, Start};
 use crate::invite::remove::{self as removal, RemoveFailure};
 use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
-use crate::host_report::{HaltBeforeStop, HostReporter, Reporter, SystemReading, WslSpawn};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
 use crate::navigation::{self, Navigation};
@@ -567,8 +567,8 @@ async fn run_control(app: &AppHandle, name: &str) -> Result<StatusView, CommandE
         reporter.halt();
         node.run(control, role)
     })
-        .await
-        .unwrap_or(Err(ControlError::Failed));
+    .await
+    .unwrap_or(Err(ControlError::Failed));
     let view = shared.core()?.finish(ticket, outcome);
     refresh_tray(app);
     view
