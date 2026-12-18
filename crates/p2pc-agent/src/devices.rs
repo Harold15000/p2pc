@@ -219,6 +219,12 @@ impl KvmFacts {
 /// user than the agent's (doctor run with `sudo`); they are then left unchecked.
 #[must_use]
 pub fn kvm_facts(host: &Host, not_the_agent: Option<&str>) -> KvmFacts {
+    read_kvm_facts(host, not_the_agent, true)
+}
+
+/// [`kvm_facts`]; `group_name`: whether to look the device's group up in `/etc/group`. Only doctor's text uses the
+/// name, so the check at lease acceptance skips that read (FL-01 review P3 3): it does only the `lstat` and the open.
+fn read_kvm_facts(host: &Host, not_the_agent: Option<&str>, group_name: bool) -> KvmFacts {
     let access = host.devices();
     let path = host.path(JobDevice::Kvm.host_path());
     let node = access.lstat(&path);
@@ -230,10 +236,13 @@ pub fn kvm_facts(host: &Host, not_the_agent: Option<&str>) -> KvmFacts {
             in_group: None,
         };
     };
-    let group = host
-        .read("/etc/group")
-        .ok()
-        .and_then(|text| group_name(&text, found.gid));
+    let group = if group_name {
+        host.read("/etc/group")
+            .ok()
+            .and_then(|text| self::group_name(&text, found.gid))
+    } else {
+        None
+    };
     let is_kvm = found.kind == FileKind::CharDevice && (found.major, found.minor) == (KVM_MAJOR, KVM_MINOR);
     let (open, in_group) = match not_the_agent {
         Some(why) => (OpenCheck::NotChecked(why.to_string()), None),
@@ -402,11 +411,12 @@ pub fn check_kvm(runtime: Runtime, platform: Platform, facts: &KvmFacts) -> Devi
     }
 }
 
-/// Reads the facts of `device` on `host` and checks them: the whole check, as the agent's own user.
+/// Reads the facts of `device` on `host` and checks them: the whole check, as the agent's own user. It does not look
+/// the device's group up in `/etc/group` (a failure names it by gid): this runs at lease acceptance, on the runtime.
 #[must_use]
 pub fn check_device(host: &Host, runtime: Runtime, platform: Platform, device: JobDevice) -> DeviceState {
     match device {
-        JobDevice::Kvm => check_kvm(runtime, platform, &kvm_facts(host, None)),
+        JobDevice::Kvm => check_kvm(runtime, platform, &read_kvm_facts(host, None, false)),
     }
 }
 
@@ -1246,6 +1256,26 @@ mod tests {
         assert_eq!(off.admit(&names(&["kvm"])), Err(DeviceUnavailable));
         let (runsc, _keep) = gate(&fake, &on, Runtime::Runsc);
         assert_eq!(runsc.admit(&names(&["kvm"])), Err(DeviceUnavailable));
+    }
+
+    /// FL-01 review P3 3: the check at lease acceptance does only the `lstat` and the open. It never reads
+    /// `/etc/group`, which can be large and is only for doctor's text: its `kvm_group_only` names the group by gid.
+    /// Doctor and the detection still name it.
+    #[test]
+    fn the_check_at_lease_acceptance_does_not_read_etc_group() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("etc")).unwrap();
+        fs::write(dir.path().join("etc/group"), "kvm:x:993:\n").unwrap();
+        let fake = FakeDevices::new(found(FakeDevices::kvm_node(0o660)));
+        let host = Host::with_root(dir.path()).with_devices(Arc::new(fake.clone()));
+        let state = check_device(&host, Runtime::Crun, Platform::Linux, JobDevice::Kvm);
+        let problem = state.problem().unwrap();
+        assert_eq!(problem.code, "kvm_group_only");
+        assert!(problem.detail.contains("(group gid 993)"), "{}", problem.detail);
+        assert!(!problem.detail.contains("`kvm`"), "{}", problem.detail);
+        assert_eq!(fake.lstats(), 1);
+        // Doctor and the detection read the facts with the group's name.
+        assert_eq!(kvm_facts(&host, None).group.as_deref(), Some("kvm"));
     }
 
     fn conf_host() -> (tempfile::TempDir, Host) {
