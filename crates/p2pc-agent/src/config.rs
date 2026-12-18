@@ -161,6 +161,98 @@ pub struct Share {
     /// for it gets it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<JobDevice>,
+    /// How the memory offer is set (H2 §8.10): `fixed` (the default, H1) offers `memory_mb`; `available` offers the
+    /// memory that is free right now, minus a margin for the owner, with `memory_mb` as its cap.
+    #[serde(default)]
+    pub memory_mode: MemoryMode,
+    /// What a node with a system battery does while it has no external power (H2 §8.10): `pause` (the default) takes
+    /// no new job, `run` keeps sharing.
+    #[serde(default)]
+    pub on_battery: OnBattery,
+    /// PSI `some avg10` of `/proc/pressure/memory` above which the `available` offer is 0 (H2 §8.10). Default: 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_psi_high: Option<f64>,
+    /// The offer comes back once `some avg10` stayed below this for 30 s in a row. Default: 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_psi_low: Option<f64>,
+}
+
+/// The default of `share.memory_psi_high` (H2 §8.10).
+pub const DEFAULT_MEMORY_PSI_HIGH: f64 = 20.0;
+/// The default of `share.memory_psi_low` (H2 §8.10).
+pub const DEFAULT_MEMORY_PSI_LOW: f64 = 10.0;
+
+/// `share.memory_mode` (H2 §8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryMode {
+    /// H1: the offer is the owner's cap, whatever the machine is doing.
+    #[default]
+    Fixed,
+    /// The offer follows the memory that is free right now, within the cap.
+    Available,
+}
+
+impl MemoryMode {
+    /// The word in `agent.toml` and on the command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Available => "available",
+        }
+    }
+}
+
+impl std::str::FromStr for MemoryMode {
+    type Err = String;
+
+    /// The command-line form (`p2pc-agent share set --memory`). There is no `--memory <MiB>` shortcut: the cap is
+    /// `--memory-mb`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fixed" => Ok(Self::Fixed),
+            "available" => Ok(Self::Available),
+            _ => Err(format!(
+                "`{s}`: expected \"available\" or \"fixed\" (the amount of memory is --memory-mb)"
+            )),
+        }
+    }
+}
+
+/// `share.on_battery` (H2 §8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnBattery {
+    /// Take no new job while the node runs on its battery; running ones continue.
+    #[default]
+    Pause,
+    /// Keep sharing on battery.
+    Run,
+}
+
+impl OnBattery {
+    /// The word in `agent.toml` and on the command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Run => "run",
+        }
+    }
+}
+
+impl std::str::FromStr for OnBattery {
+    type Err = String;
+
+    /// The command-line form (`p2pc-agent share set --on-battery`).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pause" => Ok(Self::Pause),
+            "run" => Ok(Self::Run),
+            _ => Err(format!("`{s}`: expected \"pause\" or \"run\"")),
+        }
+    }
 }
 
 impl std::str::FromStr for GpuShare {
@@ -207,6 +299,10 @@ pub struct ShareUpdate {
     pub paused: Option<bool>,
     /// `share.devices`: the whole list (`Some(vec![])` turns every device off).
     pub devices: Option<Vec<JobDevice>>,
+    /// `share.memory_mode` (H2 §8.10).
+    pub memory_mode: Option<MemoryMode>,
+    /// `share.on_battery` (H2 §8.10).
+    pub on_battery: Option<OnBattery>,
 }
 
 impl ShareUpdate {
@@ -225,6 +321,19 @@ impl ShareUpdate {
             ..self.clone()
         };
         rest.is_empty().then_some(paused)
+    }
+
+    /// Whether it changes what the share offers of the machine (CPU, the memory cap, GPUs, disk, volume space, host
+    /// devices), which is checked against the machine before it is saved. The pause, the memory mode and the battery
+    /// rule are not limits: none of them can offer more than the limits allow.
+    #[must_use]
+    pub fn changes_limits(&self) -> bool {
+        self.cpu_cores.is_some()
+            || self.memory_mb.is_some()
+            || self.gpus.is_some()
+            || self.disk_mb.is_some()
+            || self.volumes_mb.is_some()
+            || self.devices.is_some()
     }
 
     /// `share` with this update applied.
@@ -251,6 +360,12 @@ impl ShareUpdate {
         }
         if let Some(devices) = &self.devices {
             s.devices.clone_from(devices);
+        }
+        if let Some(mode) = self.memory_mode {
+            s.memory_mode = mode;
+        }
+        if let Some(on_battery) = self.on_battery {
+            s.on_battery = on_battery;
         }
         s
     }
@@ -666,6 +781,12 @@ pub fn write_share_update(path: &Path, update: &ShareUpdate, env: &Env) -> Resul
             let names = devices.iter().map(|d| d.as_str()).collect::<toml_edit::Array>();
             share.insert("devices", toml_edit::value(names));
         }
+        if let Some(mode) = update.memory_mode {
+            share.insert("memory_mode", toml_edit::value(mode.as_str()));
+        }
+        if let Some(on_battery) = update.on_battery {
+            share.insert("on_battery", toml_edit::value(on_battery.as_str()));
+        }
         Ok(())
     })
 }
@@ -744,6 +865,20 @@ fn validate_share(share: &Share) -> Result<(), ConfigError> {
     }
     if share.disk_mb == Some(0) {
         return Err(invalid("share.disk_mb", "must be greater than 0"));
+    }
+    // H2 §8.10: `0 < low < high ≤ 100`, with the defaults in place of a key left out.
+    let (high, low) = share.memory_psi();
+    if !(high.is_finite() && high <= 100.0) {
+        return Err(invalid("share.memory_psi_high", "must be a number of at most 100"));
+    }
+    if !(low.is_finite() && low > 0.0) {
+        return Err(invalid("share.memory_psi_low", "must be a number greater than 0"));
+    }
+    if low >= high {
+        return Err(invalid(
+            "share.memory_psi_low",
+            format!("must be below share.memory_psi_high ({high})"),
+        ));
     }
     if let GpuShare::List(uuids) = &share.gpus {
         for (i, uuid) in uuids.iter().enumerate() {
@@ -844,6 +979,15 @@ pub enum MissingGpu {
 }
 
 impl Share {
+    /// The PSI thresholds of the `available` memory mode, `(high, low)`, with their defaults (H2 §8.10).
+    #[must_use]
+    pub fn memory_psi(&self) -> (f64, f64) {
+        (
+            self.memory_psi_high.unwrap_or(DEFAULT_MEMORY_PSI_HIGH),
+            self.memory_psi_low.unwrap_or(DEFAULT_MEMORY_PSI_LOW),
+        )
+    }
+
     /// The volumes share in MiB (H2 §11.3 "Budget"): 0, no volumes, unless the owner set one. [`Share::resolve`] checks
     /// it against the disk.
     #[must_use]
@@ -1534,6 +1678,10 @@ mod tests {
             volumes_mb: Some(20_480),
             paused: false,
             devices: Vec::new(),
+            memory_mode: MemoryMode::Fixed,
+            on_battery: OnBattery::Pause,
+            memory_psi_high: Some(30.0),
+            memory_psi_low: None,
         };
         assert!(ShareUpdate::default().is_empty());
         assert_eq!(ShareUpdate::default().only_pause(), None);
@@ -1573,6 +1721,8 @@ mod tests {
             volumes_mb: Some(2),
             paused: Some(false),
             devices: Some(vec![JobDevice::Kvm]),
+            memory_mode: Some(MemoryMode::Available),
+            on_battery: Some(OnBattery::Run),
         };
         assert_eq!(
             all.apply(&base),
@@ -1584,6 +1734,11 @@ mod tests {
                 volumes_mb: Some(2),
                 paused: false,
                 devices: vec![JobDevice::Kvm],
+                memory_mode: MemoryMode::Available,
+                on_battery: OnBattery::Run,
+                // Not a `share set` option: the file's values stay.
+                memory_psi_high: base.memory_psi_high,
+                memory_psi_low: base.memory_psi_low,
             }
         );
     }
@@ -1653,6 +1808,132 @@ mod tests {
         write_share_update(&path, &off, &env()).unwrap();
         assert!(load().devices.is_empty());
         assert_eq!(load().memory_mb, Some(4096));
+    }
+
+    /// H2 §8.10 (SI-H2-24): `fixed` is the agent's default memory mode and `pause` its default on battery, so a
+    /// config written before live capacity loads as it did; the PSI thresholds default to 20 and 10 and must keep
+    /// `0 < low < high ≤ 100`.
+    #[test]
+    fn the_live_capacity_keys_default_to_h1_and_are_checked() {
+        let c = Config::parse("", &env()).unwrap();
+        assert_eq!(c.share.memory_mode, MemoryMode::Fixed);
+        assert_eq!(c.share.on_battery, OnBattery::Pause);
+        assert_eq!(c.share.memory_psi(), (20.0, 10.0));
+        let c = Config::parse(
+            "[share]\nmemory_mode = \"available\"\non_battery = \"run\"\nmemory_psi_high = 35.5\nmemory_psi_low = 5\n",
+            &env(),
+        )
+        .unwrap();
+        assert_eq!(c.share.memory_mode, MemoryMode::Available);
+        assert_eq!(c.share.on_battery, OnBattery::Run);
+        assert_eq!(c.share.memory_psi(), (35.5, 5.0));
+        // One threshold alone is checked against the other's default.
+        assert_eq!(
+            Config::parse("[share]\nmemory_psi_high = 100\n", &env())
+                .unwrap()
+                .share
+                .memory_psi(),
+            (100.0, 10.0)
+        );
+        for (bad, field) in [
+            ("memory_psi_high = 100.5", "share.memory_psi_high"),
+            ("memory_psi_high = 10", "share.memory_psi_low"),
+            ("memory_psi_high = 5", "share.memory_psi_low"),
+            ("memory_psi_low = 0", "share.memory_psi_low"),
+            ("memory_psi_low = -1", "share.memory_psi_low"),
+            ("memory_psi_low = 20", "share.memory_psi_low"),
+            ("memory_psi_low = 30\nmemory_psi_high = 25", "share.memory_psi_low"),
+            ("memory_psi_high = nan", "share.memory_psi_high"),
+            ("memory_psi_low = nan", "share.memory_psi_low"),
+        ] {
+            assert_eq!(
+                err_field(Config::parse(&format!("[share]\n{bad}\n"), &env())),
+                field,
+                "{bad}"
+            );
+        }
+        // Unknown words are refused: there is no third mode.
+        for bad in [
+            "memory_mode = \"live\"",
+            "memory_mode = 4096",
+            "on_battery = \"stop\"",
+            "on_battery = true",
+        ] {
+            assert!(Config::parse(&format!("[share]\n{bad}\n"), &env()).is_err(), "{bad}");
+        }
+    }
+
+    /// H2 §8.10: `--memory available|fixed` and `--on-battery pause|run`; there is no `--memory <MiB>` shortcut, and
+    /// an unknown value is an error.
+    #[test]
+    fn the_memory_mode_and_the_battery_rule_parse_from_the_command_line() {
+        assert_eq!("available".parse::<MemoryMode>(), Ok(MemoryMode::Available));
+        assert_eq!("fixed".parse::<MemoryMode>(), Ok(MemoryMode::Fixed));
+        for bad in ["", "4096", "Available", "live", "available "] {
+            let e = bad.parse::<MemoryMode>().unwrap_err();
+            assert!(
+                e.contains("--memory-mb"),
+                "{bad}: the error points at the cap's option: {e}"
+            );
+        }
+        assert_eq!("pause".parse::<OnBattery>(), Ok(OnBattery::Pause));
+        assert_eq!("run".parse::<OnBattery>(), Ok(OnBattery::Run));
+        for bad in ["", "true", "Pause", "stop"] {
+            assert!(bad.parse::<OnBattery>().is_err(), "{bad}");
+        }
+        for mode in [MemoryMode::Fixed, MemoryMode::Available] {
+            assert_eq!(mode.as_str().parse::<MemoryMode>(), Ok(mode));
+        }
+        for rule in [OnBattery::Pause, OnBattery::Run] {
+            assert_eq!(rule.as_str().parse::<OnBattery>(), Ok(rule));
+        }
+    }
+
+    /// H2 §8.10: `share set --memory` and `--on-battery` write their keys like any other share change, and changing
+    /// one of them is not "only a pause" (the hardware check still runs).
+    #[test]
+    fn a_share_update_writes_the_memory_mode_and_the_battery_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "[share]\nmemory_mb = 4096 # the cap\nmemory_psi_high = 30\n").unwrap();
+        let update = ShareUpdate {
+            memory_mode: Some(MemoryMode::Available),
+            on_battery: Some(OnBattery::Run),
+            ..ShareUpdate::default()
+        };
+        assert!(!update.is_empty());
+        assert_eq!(update.only_pause(), None);
+        assert_eq!(
+            ShareUpdate {
+                paused: Some(true),
+                on_battery: Some(OnBattery::Run),
+                ..ShareUpdate::default()
+            }
+            .only_pause(),
+            None
+        );
+        write_share_update(&path, &update, &env()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("memory_mode = \"available\""), "{text}");
+        assert!(text.contains("on_battery = \"run\""), "{text}");
+        assert!(text.contains("# the cap"), "{text}");
+        let c = Config::load(&ConfigSource::Flag(path.clone()), &env()).unwrap();
+        assert_eq!(c.share.memory_mode, MemoryMode::Available);
+        assert_eq!(c.share.on_battery, OnBattery::Run);
+        assert_eq!(c.share.memory_mb, Some(4096), "the cap stays");
+        assert_eq!(c.share.memory_psi(), (30.0, 10.0));
+        // Back to H1.
+        let back = ShareUpdate {
+            memory_mode: Some(MemoryMode::Fixed),
+            on_battery: Some(OnBattery::Pause),
+            ..ShareUpdate::default()
+        };
+        write_share_update(&path, &back, &env()).unwrap();
+        let c = Config::load(&ConfigSource::Flag(path), &env()).unwrap();
+        assert_eq!(
+            (c.share.memory_mode, c.share.on_battery),
+            (MemoryMode::Fixed, OnBattery::Pause)
+        );
     }
 
     #[test]
@@ -1781,5 +2062,8 @@ mod tests {
         );
         assert!(text.contains("gpus = \"all\""), "{text}");
         assert!(text.contains("zone = \"home\""), "{text}");
+        // H2 §8.10: the effective config names the memory mode and the battery rule in force.
+        assert!(text.contains("memory_mode = \"fixed\""), "{text}");
+        assert!(text.contains("on_battery = \"pause\""), "{text}");
     }
 }

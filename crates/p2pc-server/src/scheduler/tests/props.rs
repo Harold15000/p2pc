@@ -25,6 +25,14 @@
 //!    no offer is accepted from one, no lease on one was offered or accepted after it turned pending, and after a
 //!    scheduling pass no active lease is left on one.
 //!
+//! A third property test (SI-H2-24, [`a_moving_offer_never_overbooks_or_touches_a_lease`]) adds nodes whose memory
+//! offer follows their free memory and that pause on battery (H2 §8.10): the invariants above hold against each
+//! node's **cap**, and
+//!
+//! 8. an `InventoryUpdate` never touches a lease: no lease changes state, no reservation changes and nothing is sent
+//!    to any node because an offer moved or a node went on battery; and every lease is offered within what its node
+//!    offers at that moment (its live offer minus its held reservations), never to a node paused on battery.
+//!
 //! A second property test (SI-H2-20, [`the_ledger_and_the_caps_stay_exact`]) drives well-behaved agents over batch
 //! and service jobs of key and device principals with daily caps, across midnights.
 //!
@@ -80,6 +88,9 @@ enum Op {
     /// A node's row turns `pending_approval`, whatever it holds. No operation of the spec does this: it is what the
     /// scheduler's backstop is for.
     Unapprove(u8),
+    /// A node's `InventoryUpdate` in the `available` memory mode (H2 §8.10): it offers `level` sixteenths of its cap
+    /// now, rounded down to 256 MiB, and is on battery or not.
+    Offer(u8, u8, bool),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -120,6 +131,15 @@ fn h1_op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// The steps of [`op`], and nodes whose memory offer moves and that pause on battery (H2 §8.10).
+fn live_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        44 => h1_op(),
+        2 => (prop::bool::weighted(0.7), 1u8..=3).prop_map(|(long, attempts)| Op::CreateService { long, attempts }),
+        8 => (any::<u8>(), 0u8..=16, prop::bool::weighted(0.15)).prop_map(|(n, level, battery)| Op::Offer(n, level, battery)),
+    ]
+}
+
 /// What the test knows besides the database.
 struct Model {
     sched: Scheduler,
@@ -140,6 +160,10 @@ struct Model {
     revoked_seen: HashSet<LeaseId>,
     /// The nodes that are `pending_approval` now, and since when.
     pending: HashMap<NodeId, OffsetDateTime>,
+    /// The nodes in the `available` memory mode (H2 §8.10): the memory each offers now, and whether it is on battery.
+    live: HashMap<NodeId, (u64, bool)>,
+    /// What was reached, for the coverage of the generator.
+    seen: Coverage,
 }
 
 impl Model {
@@ -429,17 +453,83 @@ async fn step(fx: &Fx, m: &mut Model, op: &Op) {
             fx.set_approval(node, false).await;
             m.pending.entry(node).or_insert(now);
         }
+        Op::Offer(n, level, battery) => {
+            let node = m.pick_node(n);
+            if m.deleted.contains(&node) {
+                return;
+            }
+            let cap = m.offered[&node].1;
+            let offer = cap * u64::from(level) / 16 / 256 * 256;
+            let why = match (offer == cap, level) {
+                (true, _) => p2pc_proto::api::MemoryLimitedBy::Share,
+                (false, 0) => p2pc_proto::api::MemoryLimitedBy::MemoryPressure,
+                (false, _) => p2pc_proto::api::MemoryLimitedBy::FreeMemory,
+            };
+            // 8. An offer that moves, or a battery pause, touches no lease and sends nothing.
+            let before = lease_snapshot(fx).await;
+            assert!(
+                fx.link.sent.lock().unwrap().is_empty(),
+                "the step starts with nothing sent"
+            );
+            fx.update_inventory(node, |inv| {
+                inv.memory_cap_mb = Some(cap);
+                inv.offered.memory_mb = offer;
+                inv.memory_limited_by = Some(why);
+                inv.battery_paused = Some(battery);
+            })
+            .await;
+            assert_eq!(lease_snapshot(fx).await, before, "an InventoryUpdate changed a lease");
+            let sent = fx.link.take();
+            assert!(sent.is_empty(), "an InventoryUpdate sent {sent:?}");
+            m.live.insert(node, (offer, battery));
+        }
     }
-    for (node, msg) in fx.link.take() {
+    let sent = fx.link.take();
+    let held = if m.live.is_empty() || sent.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut conn = fx.db.acquire().await.unwrap();
+        leases::held_everywhere(&mut conn).await.unwrap()
+    };
+    for (node, msg) in sent {
         if let ServerMsg::Lease { lease_id, epoch, .. } = msg {
             // 7. Approval does not change inside a step, so this is the node's approval when the lease was sent.
             assert!(
                 !m.pending.contains_key(&node),
                 "lease {lease_id} was sent to the pending node {node}"
             );
+            // 8. Nor does the node's offer: every reservation it holds now, this lease's included, fits what it
+            // offers now, and it is not on battery.
+            if let Some((offer, battery)) = m.live.get(&node) {
+                assert!(!battery, "lease {lease_id} was sent to {node}, which is on battery");
+                let held_mb: u64 = held.get(&node).into_iter().flatten().map(|r| r.memory_mb).sum();
+                assert!(
+                    held_mb <= *offer,
+                    "lease {lease_id} takes {node} to {held_mb} MiB held, above its live offer of {offer}"
+                );
+                *m.seen.entry("lease_on_a_live_node".into()).or_default() += i64::from(*offer < m.offered[&node].1);
+            }
             m.leases.push((node, lease_id, epoch));
         }
     }
+    if matches!(op, Op::Tick) && !m.live.is_empty() {
+        let codes: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT reason_code FROM jobs WHERE reason_code IS NOT NULL")
+                .fetch_all(&fx.db)
+                .await
+                .unwrap();
+        for code in codes {
+            *m.seen.entry(format!("wait:{code}")).or_default() += 1;
+        }
+    }
+}
+
+/// Every lease as an `InventoryUpdate` must leave it: its state, its node and what it reserves.
+async fn lease_snapshot(fx: &Fx) -> Vec<(String, String, String, String, Option<i64>)> {
+    sqlx::query_as("SELECT id, state, node_id, reserved, confirmed_dead_at FROM leases ORDER BY id")
+        .fetch_all(&fx.db)
+        .await
+        .unwrap()
 }
 
 /// Invariant 7 (SI-H2-19) against the database: every lease on a node that is pending now was offered, and accepted
@@ -847,13 +937,19 @@ async fn run(ops: Vec<Op>) -> Coverage {
         lost_seen: HashSet::new(),
         revoked_seen: HashSet::new(),
         pending: HashMap::from([(waiting, T0)]),
+        live: HashMap::new(),
+        seen: Coverage::new(),
     };
     for op in &ops {
         step(&fx, &mut m, op).await;
         check_invariants(&fx, &mut m, op).await;
         check_no_lease_on_pending_nodes(&fx, &m, matches!(op, Op::Tick)).await;
     }
-    coverage(&fx).await
+    let mut out = coverage(&fx).await;
+    for (k, v) in m.seen {
+        *out.entry(k).or_default() += v;
+    }
+    out
 }
 
 fn cases() -> u32 {
@@ -918,6 +1014,58 @@ fn the_generated_sequences_reach_every_lease_outcome() {
         "revoked:pending_approval",
         "requeue",
         "midnight_slice",
+    ] {
+        assert!(
+            total.get(want).is_some_and(|n| *n > 0),
+            "never reached {want}: {total:?}"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: cases(),
+        failure_persistence: None,
+        max_shrink_iters: 512,
+        ..ProptestConfig::default()
+    })]
+
+    /// SI-H2-24 (H2 §8.10): with nodes whose memory offer moves between 0 and their cap and that go on and off
+    /// battery, the scheduler keeps every invariant against the caps, offers nothing above a live offer or to a node
+    /// on battery, and an `InventoryUpdate` never cancels, ends or changes a lease.
+    #[test]
+    fn a_moving_offer_never_overbooks_or_touches_a_lease(ops in prop::collection::vec(live_op(), 16..64)) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(run(ops));
+    }
+}
+
+/// SI-H2-24: the generator of [`a_moving_offer_never_overbooks_or_touches_a_lease`] is not vacuous: its sequences
+/// place leases on nodes that offer less than their cap, and make jobs wait for memory and for power.
+#[test]
+fn the_live_sequences_reach_low_memory_and_battery_waits() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut total = Coverage::new();
+    for _ in 0..96 {
+        let ops = prop::collection::vec(live_op(), 40..48)
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        for (k, v) in rt.block_on(run(ops)) {
+            *total.entry(k).or_default() += v;
+        }
+    }
+    for want in [
+        "lease_on_a_live_node",
+        "wait:node_memory_low",
+        "wait:node_on_battery",
+        "finished:exited_0",
     ] {
         assert!(
             total.get(want).is_some_and(|n| *n > 0),

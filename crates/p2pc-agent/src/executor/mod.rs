@@ -9,10 +9,13 @@
 //! 2. after a terminal [`LeaseSupervisor::stop_all`] (anything but `lease_lost`) every lease gets `agent_not_ready`;
 //! 3. another account than the enrolled owner gets `not_owner` (SI-1; the connection already checked, this is the
 //!    second lock), before anything touches the disk;
-//! 4. a draining node gets `draining`; a passed `deadline` gets `deadline_passed`;
+//! 4. a draining node gets `draining`, and so does one paused on battery (H2 §8.10); a passed `deadline` gets
+//!    `deadline_passed`;
 //! 5. a node that is not ready (RAM unknown, sandbox not ready, no inventory yet) gets `agent_not_ready`;
 //! 6. the lease must fit the **offered** capacity still free: CPU, memory, disk, and a free offerable GPU picked by
-//!    UUID ([`capacity`]); otherwise `insufficient_capacity` (or `gpu_selection_unsupported` on WSL2);
+//!    UUID ([`capacity`]); otherwise `insufficient_capacity` (or `gpu_selection_unsupported` on WSL2). In the
+//!    `available` memory mode (H2 §8.10) its memory must also fit what is free right now, from a fresh sample taken
+//!    for this lease ([`Admission`]), minus the reservations held: if only that fails, `memory_unavailable`;
 //! 7. the sandbox must take what the lease needs beyond that capacity ([`Sandbox::admit`]): its persistent volumes
 //!    (H2 §11.3). A job that may not mount them is `invalid_job`; a volume another lease holds, or one that does not
 //!    fit the volume budget, is `insufficient_capacity`.
@@ -63,7 +66,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use p2pc_proto::api::{JobKind, OutputFile};
@@ -95,6 +98,34 @@ pub const FENCED_CANCELS: [&str; 2] = ["stale_epoch", "unknown_lease"];
 pub const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 /// Events queued between the sandbox and the run task.
 const EVENTS: usize = 64;
+
+/// What live capacity (H2 §8.10) says about a new lease, at its admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    /// The node is paused for new jobs because it runs on battery: the lease is refused with `draining`.
+    pub battery_paused: bool,
+    /// The memory the node offers right now, from a fresh sample, in MiB (`available` mode). `None` in `fixed` mode:
+    /// the owner's cap alone decides.
+    pub memory_mb: Option<u64>,
+}
+
+impl Gate {
+    /// No battery pause and no live memory figure: H1's admission.
+    pub const OPEN: Self = Self {
+        battery_paused: false,
+        memory_mb: None,
+    };
+}
+
+/// Where the executor asks about live capacity at each admission ([`crate::live::monitor::Monitor`]). It only ever
+/// answers about **new** leases: nothing in it reaches a running one (SI-H2-24).
+pub trait Admission: Send + Sync + fmt::Debug + 'static {
+    /// A fresh look at the machine, for a node whose memory cap is `cap_mb`. Bounded: it never waits long (a lease
+    /// is answered within seconds).
+    fn check(&self, cap_mb: u64) -> BoxFuture<'_, Gate>;
+    /// A lease was refused with `memory_unavailable`: the hub's figure is too high.
+    fn refused_for_memory(&self);
+}
 
 /// The wall clock, for `deadline` checks and `JobStarted.started_at` (fixed in tests).
 pub trait Clock: Send + Sync + fmt::Debug + 'static {
@@ -191,6 +222,8 @@ struct Inner<S> {
     uplink: Uplink,
     clock: Arc<dyn Clock>,
     offer: watch::Receiver<Option<Offer>>,
+    /// Live capacity, asked at each admission (H2 §8.10). Unset: H1's admission.
+    admission: OnceLock<Arc<dyn Admission>>,
     state: Mutex<State>,
     status_changed: Arc<Notify>,
     /// Woken (one permit, kept if nobody waits) each time a run releases its resources.
@@ -357,6 +390,7 @@ where
                 uplink,
                 clock,
                 offer,
+                admission: OnceLock::new(),
                 state: Mutex::new(State::default()),
                 status_changed: Arc::new(Notify::new()),
                 released: Notify::new(),
@@ -389,6 +423,30 @@ where
     #[must_use]
     pub fn sandbox(&self) -> &S {
         &self.inner.sandbox
+    }
+
+    /// Makes every admission ask `admission` first (H2 §8.10 "Lease acceptance"). Set once, at agent start; a second
+    /// call changes nothing.
+    pub fn set_admission(&self, admission: Arc<dyn Admission>) {
+        let _ = self.inner.admission.set(admission);
+    }
+
+    /// What the leases that hold a reservation use of the node's memory now, in MiB (H2 §8.10): the sum of each
+    /// lease cgroup's `memory.current`, each capped at the lease's reservation, 0 for one that cannot be read. It
+    /// only reads. Blocking (one small file per lease).
+    #[must_use]
+    pub fn leases_memory_mb(&self) -> u64 {
+        // The lock is not held over the reads.
+        let held = self.inner.lock().ledger.memory_by_lease();
+        held.iter()
+            .map(|(lease, reserved_mb)| {
+                self.inner
+                    .sandbox
+                    .memory_in_use_mb(lease)
+                    .unwrap_or(0)
+                    .min(*reserved_mb)
+            })
+            .fold(0, u64::saturating_add)
     }
 
     /// Cleans up what an earlier agent process left (containers, job directories, lease cgroups), before the first
@@ -455,21 +513,21 @@ where
         self.inner.dropped_log_chunks.load(Ordering::Relaxed)
     }
 
-    fn admit(&self, offer: LeaseOffer) -> LeaseDecision {
+    fn admit(&self, offer: LeaseOffer, gate: Gate) -> LeaseDecision {
         let key = (offer.lease_id, offer.epoch);
         let mut state = self.inner.lock();
         if let Some(earlier) = state.recalled(&key) {
             tracing::debug!(lease_id = %key.0, epoch = key.1, "a repeated lease; answering as before");
             return earlier;
         }
-        let decision = self.decide(&mut state, offer);
+        let decision = self.decide(&mut state, offer, gate);
         state.remember(key, decision);
         drop(state);
         self.inner.status_changed.notify_one();
         decision
     }
 
-    fn decide(&self, state: &mut State, offer: LeaseOffer) -> LeaseDecision {
+    fn decide(&self, state: &mut State, offer: LeaseOffer, gate: Gate) -> LeaseDecision {
         use LeaseRejectReason as R;
         let reject = |reason: R| {
             tracing::info!(lease_id = %offer.lease_id, epoch = offer.epoch, %reason, "lease refused");
@@ -482,7 +540,8 @@ where
         if offer.account_id != self.inner.owner {
             return reject(R::NotOwner);
         }
-        if state.draining {
+        // H2 §8.10: a node paused on battery answers as for the owner's pause. The running leases are not looked at.
+        if state.draining || gate.battery_paused {
             return reject(R::Draining);
         }
         if offer.deadline <= self.inner.clock.now() {
@@ -512,7 +571,12 @@ where
             return reject(R::InsufficientCapacity);
         }
         let key = (offer.lease_id, offer.epoch);
-        let reservation = match state.ledger.reserve(key, &available, &offer.job.resources) {
+        // H2 §8.10 "Lease acceptance": in `available` mode, the memory is also checked against the fresh sample of
+        // `gate`, never above the cap of `available`.
+        let reservation = match state
+            .ledger
+            .reserve_within(key, &available, &offer.job.resources, gate.memory_mb)
+        {
             Ok(r) => r,
             Err(reason) => return reject(reason),
         };
@@ -749,15 +813,37 @@ async fn finish<S>(key: LeaseKey, outbox: Arc<RunOutbox>, sender: tokio::task::J
     drop(guard);
 }
 
+impl<S> crate::live::monitor::LeaseMemory for Executor<S>
+where
+    S: Sandbox + Send + Sync + 'static,
+    S::Job: Send + Sync + 'static,
+{
+    fn leases_memory_mb(&self) -> u64 {
+        Executor::leases_memory_mb(self)
+    }
+}
+
 impl<S> LeaseHandler for Executor<S>
 where
     S: Sandbox + Send + Sync + 'static,
     S::Job: Send + Sync + 'static,
 {
-    /// Decides at once, in one critical section (see the module docs): nothing to abort half-way.
+    /// Decides in one critical section (see the module docs): nothing to abort half-way. With live capacity (H2
+    /// §8.10), a fresh sample of the machine is taken first, outside that section.
     fn lease(&self, offer: LeaseOffer) -> BoxFuture<'_, LeaseDecision> {
-        let decision = self.admit(offer);
-        Box::pin(async move { decision })
+        let Some(admission) = self.inner.admission.get().cloned() else {
+            let decision = self.admit(offer, Gate::OPEN);
+            return Box::pin(async move { decision });
+        };
+        Box::pin(async move {
+            let cap_mb = self.inner.offer.borrow().as_ref().map_or(0, |o| o.memory_mb);
+            let gate = admission.check(cap_mb).await;
+            let decision = self.admit(offer, gate);
+            if decision == LeaseDecision::Reject(LeaseRejectReason::MemoryUnavailable) {
+                admission.refused_for_memory();
+            }
+            decision
+        })
     }
 
     fn cancel(&self, lease_id: LeaseId, epoch: u64, reason: String) -> BoxFuture<'_, ()> {

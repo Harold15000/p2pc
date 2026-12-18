@@ -75,6 +75,8 @@ struct FakeState {
     root: tempfile::TempDir,
     /// What the sandbox answers at admission ([`Sandbox::admit`]): `Some` refuses every lease so.
     refuse_admission: Mutex<Option<LeaseRejectReason>>,
+    /// What each lease's cgroup shows in `memory.current`, in MiB; a lease that is not here cannot be read.
+    memory: Mutex<HashMap<LeaseId, u64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +90,12 @@ impl FakeSandbox {
             journal,
             root: tempfile::tempdir().unwrap(),
             refuse_admission: Mutex::new(None),
+            memory: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn set_memory(&self, lease: LeaseId, in_use_mb: u64) {
+        self.0.memory.lock().unwrap().insert(lease, in_use_mb);
     }
 
     fn refuse_admission(&self, reason: Option<LeaseRejectReason>) {
@@ -234,6 +241,10 @@ impl Sandbox for FakeSandbox {
 
     async fn smoke(&self) -> SmokeResult {
         SmokeResult { ok: true, detail: None }
+    }
+
+    fn memory_in_use_mb(&self, lease: &LeaseId) -> Option<u64> {
+        self.0.memory.lock().unwrap().get(lease).copied()
     }
 }
 
@@ -696,6 +707,195 @@ async fn admission_checks_readiness_capacity_draining_deadline_and_duplicates() 
         w.lease(w.offer(LeaseId::generate(), 1, job(0.5, 256))).await,
         LeaseDecision::Reject(LeaseRejectReason::AgentNotReady)
     );
+}
+
+/// A scripted [`Admission`]: what live capacity says, what the executor asked it and what it was told.
+#[derive(Debug)]
+struct FakeAdmission {
+    gate: Mutex<Gate>,
+    caps: Mutex<Vec<u64>>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeAdmission {
+    fn new(gate: Gate) -> Arc<Self> {
+        Arc::new(Self {
+            gate: Mutex::new(gate),
+            caps: Mutex::new(Vec::new()),
+            refused: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, gate: Gate) {
+        *self.gate.lock().unwrap() = gate;
+    }
+
+    fn refusals(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
+    }
+}
+
+impl Admission for FakeAdmission {
+    fn check(&self, cap_mb: u64) -> BoxFuture<'_, Gate> {
+        self.caps.lock().unwrap().push(cap_mb);
+        let gate = *self.gate.lock().unwrap();
+        Box::pin(async move { gate })
+    }
+
+    fn refused_for_memory(&self) {
+        self.refused.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn live_memory(memory_mb: u64) -> Gate {
+    Gate {
+        battery_paused: false,
+        memory_mb: Some(memory_mb),
+    }
+}
+
+/// Whether the journal shows anything done to a run after its start: a cancel, a cleanup.
+fn touched(journal: &[String]) -> bool {
+    journal
+        .iter()
+        .any(|l| l.contains("cancelled") || l.starts_with("cleanup") || l.starts_with("collect"))
+}
+
+/// SI-H2-24, H2 §8.10 "Lease acceptance": in `available` mode a lease is checked against a fresh sample minus the
+/// reservations the node holds, not against the offer it last sent. If only memory fails, the answer is
+/// `memory_unavailable`; anything else that does not fit stays `insufficient_capacity`. A falling offer never touches
+/// a running lease.
+#[tokio::test(start_paused = true)]
+async fn a_lease_is_checked_against_the_memory_that_is_free_now() {
+    use LeaseRejectReason::{InsufficientCapacity, MemoryUnavailable};
+    // 4 vCPUs, 8192 MiB (the owner's cap) and 20 GiB of disk offered; 4 GiB free right now.
+    let w = world();
+    w.sandbox.set_default(Script {
+        hang_in_wait: true,
+        ..Script::default()
+    });
+    let live = FakeAdmission::new(live_memory(4096));
+    w.exec.set_admission(live.clone());
+    let lease = |job: JobSpec| w.lease(w.offer(LeaseId::generate(), 1, job));
+    assert_eq!(lease(job(1.0, 3072)).await, LeaseDecision::Accept);
+    assert_eq!(*live.caps.lock().unwrap(), [8192], "asked once, with the owner's cap");
+    // 2 GiB more: within the cap, not within what is free now minus what the first lease holds.
+    assert_eq!(lease(job(1.0, 2048)).await, LeaseDecision::Reject(MemoryUnavailable));
+    assert_eq!(
+        live.refusals(),
+        1,
+        "live capacity is told, so the hub gets the lower figure"
+    );
+    assert_eq!(w.held(), 1, "nothing is held for the refused lease");
+    // 1 GiB is what is left.
+    assert_eq!(lease(job(1.0, 1024)).await, LeaseDecision::Accept);
+    // Only memory may be what fails.
+    assert_eq!(
+        lease(job(3.0, 2048)).await,
+        LeaseDecision::Reject(InsufficientCapacity),
+        "2 vCPUs are left, and memory is short too"
+    );
+    assert_eq!(
+        lease(job(1.0, 8192)).await,
+        LeaseDecision::Reject(InsufficientCapacity),
+        "above the cap that is left, whatever is free"
+    );
+    assert_eq!(live.refusals(), 1);
+    // The offer falls to 0 (memory pressure): new leases wait; the two that run are never touched.
+    live.set(live_memory(0));
+    assert_eq!(lease(job(0.5, 256)).await, LeaseDecision::Reject(MemoryUnavailable));
+    assert_eq!(live.refusals(), 2);
+    w.settle().await;
+    assert_eq!(w.held(), 2);
+    assert_eq!(w.exec.running().len(), 2);
+    assert_eq!(w.exec.holding().len(), 2);
+    assert!(!touched(&w.journal()), "{:?}", w.journal());
+    // `fixed` mode has no live figure: the cap alone decides, as before §8.10.
+    live.set(Gate::OPEN);
+    assert_eq!(lease(job(0.5, 4096)).await, LeaseDecision::Accept);
+    assert_eq!(live.refusals(), 2);
+}
+
+/// SI-H2-24, H2 §8.10: while `battery_paused`, a new lease is answered `draining`, as for the owner's pause; the
+/// running one keeps running, and sharing is back when the pause ends.
+#[tokio::test(start_paused = true)]
+async fn a_node_paused_on_battery_refuses_new_leases_with_draining() {
+    let w = world();
+    w.sandbox.set_default(Script {
+        hang_in_wait: true,
+        ..Script::default()
+    });
+    let live = FakeAdmission::new(Gate::OPEN);
+    w.exec.set_admission(live.clone());
+    let a = w.run(1).await;
+    live.set(Gate {
+        battery_paused: true,
+        memory_mb: Some(8192),
+    });
+    let b = LeaseId::generate();
+    assert_eq!(
+        w.lease(w.offer(b, 1, job(1.0, 512))).await,
+        LeaseDecision::Reject(LeaseRejectReason::Draining)
+    );
+    w.settle().await;
+    assert_eq!(w.held(), 1);
+    assert_eq!(w.exec.running(), vec![listed(a, 1)]);
+    assert!(!touched(&w.journal()), "{:?}", w.journal());
+    assert_eq!(live.refusals(), 0);
+    // SI-1 comes first: another account's lease is `not_owner`, paused or not.
+    let mut foreign = w.offer(LeaseId::generate(), 1, job(1.0, 512));
+    foreign.account_id = AccountId::generate();
+    assert_eq!(
+        w.lease(foreign).await,
+        LeaseDecision::Reject(LeaseRejectReason::NotOwner)
+    );
+    // Power is back. The refused epoch keeps its answer (a repeated `Lease` is answered as before); the hub offers
+    // the job again under a new one.
+    live.set(Gate::OPEN);
+    assert_eq!(
+        w.lease(w.offer(b, 1, job(1.0, 512))).await,
+        LeaseDecision::Reject(LeaseRejectReason::Draining)
+    );
+    assert_eq!(w.lease(w.offer(b, 2, job(1.0, 512))).await, LeaseDecision::Accept);
+    assert_eq!(w.held(), 2);
+}
+
+/// SI-H2-24, H2 §8.10: what the running leases use now is the sum of each lease cgroup's `memory.current`, each
+/// capped at the lease's reservation, and 0 for one that cannot be read. Reading it changes nothing of a lease.
+#[tokio::test(start_paused = true)]
+async fn the_leases_use_is_each_cgroups_memory_capped_at_its_reservation() {
+    let w = world();
+    w.sandbox.set_default(Script {
+        hang_in_wait: true,
+        ..Script::default()
+    });
+    assert_eq!(w.exec.leases_memory_mb(), 0, "no lease");
+    let (a, b, c) = (LeaseId::generate(), LeaseId::generate(), LeaseId::generate());
+    for (id, memory_mb) in [(a, 2048), (b, 1024), (c, 512)] {
+        assert_eq!(
+            w.lease(w.offer(id, 1, job(0.5, memory_mb))).await,
+            LeaseDecision::Accept
+        );
+    }
+    assert_eq!(w.exec.leases_memory_mb(), 0, "none can be read yet");
+    w.sandbox.set_memory(a, 700);
+    // More than it reserved (page cache counts in `memory.current`): only the reservation is added back.
+    w.sandbox.set_memory(b, 5000);
+    // A cgroup that belongs to no lease of the executor is not counted.
+    w.sandbox.set_memory(LeaseId::generate(), 9999);
+    assert_eq!(w.exec.leases_memory_mb(), 700 + 1024);
+    w.settle().await;
+    assert!(!touched(&w.journal()), "{:?}", w.journal());
+    // A lease that ended and released its reservation no longer counts.
+    w.exec.cancel(a, 1, "user".into()).await;
+    for _ in 0..10_000 {
+        if w.held() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(w.held(), 2);
+    assert_eq!(w.exec.leases_memory_mb(), 1024);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1542,6 +1742,7 @@ mod through_the_session {
                 node: None,
                 volumes: None,
                 blob_inputs: false,
+                live: None,
             },
             connector: Arc::new(Pipes {
                 accepted: tx,

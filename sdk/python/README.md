@@ -253,6 +253,25 @@ a node's agent is too old to offer devices). Only an `admin` key, or a key creat
 `PermissionDeniedError` with the code `job_device_not_allowed`. Without `devices` the request is
 byte for byte what it was before.
 
+### Live capacity (H2)
+
+A node can offer only the memory that is free right now (H2 spec §8.10). Its inventory then says
+how much it could offer and why it offers what it does:
+
+```python
+for n in client.nodes.list():
+    inv = n.inventory
+    if inv.memory_cap_mb is not None:  # None: the node offers a fixed share
+        print(n.name, inv.offered.memory_mb, "of", inv.memory_cap_mb, inv.memory_limited_by)
+    if inv.battery_paused:
+        print(n.name, "takes no new job while it runs on battery")
+```
+
+`memory_limited_by` is one of `p2pc.MEMORY_LIMITED_BY` (`share`, `free_memory`,
+`windows_free_memory`, `memory_pressure`). A job that waits for such a node stays `queued` with
+`reason_code` `node_memory_low` or `node_on_battery`, and starts by itself; jobs that already run
+there are not touched.
+
 ### Everything else
 
 ```python

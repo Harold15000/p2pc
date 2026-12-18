@@ -229,7 +229,8 @@ headless.
     - Amended 2026-11-08 (ACC-1 round 3, see §8 "Reservations are held until confirmed").
   - `InventoryUpdate{inventory}`: sent when the agent's periodic re-detection, every 10 minutes, finds a change (for
     example a driver installed after start). The server replaces the stored inventory and recomputes the offered
-    capacity.
+    capacity. H2 also sends it on share changes (H2 §8.4) and, at most once every 5 s, when an offer that follows the
+    free memory changes (H2 §8.10, added 2026-12-18).
   - `LeaseAccepted{lease_id, epoch}` and `LeaseRejected{lease_id, epoch, reason}`.
     - `reason` is one of the `LeaseRejectReason` constants: `not_owner`, `invalid_job`, `agent_not_ready` (no
       executor yet, or the node is not ready, for example while its RAM is unknown), `insufficient_capacity`,
@@ -520,6 +521,8 @@ stays small.
   Free capacity = offered capacity − the reservations of the node's active leases. Offered capacity = hardware ×
   the owner's share limits (agent config). The default share is 75 % of logical CPUs (at least 1), 75 % of RAM, and
   every offerable GPU.
+  A node in H2's `available` memory mode offers less while its owner uses the memory, and is judged eligible by its
+  cap (H2 §8.10, added 2026-12-18).
 - **GPUs:** the server reserves a GPU **count** per node. The agent picks the concrete devices, which are free
   offerable GPU UUIDs, when it accepts the lease, and rejects it with `insufficient_capacity` if none is free. `Lease`
   has no GPU field in v0.1 (amended 2026-11-05, T06).

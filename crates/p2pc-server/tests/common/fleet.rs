@@ -153,6 +153,18 @@ impl Fleet {
     /// The agent's connection breaks and comes back (§6 "Reconnects") with a `Hello` that lists `running`: the hub
     /// keeps those leases, and every stream of the old connection is gone.
     pub async fn reconnect(&self, agent: FakeAgent, features: &[&str], running: &[(LeaseId, u64)]) -> FakeAgent {
+        self.reconnect_as(agent, features, running, super::inventory("node"))
+            .await
+    }
+
+    /// [`Fleet::reconnect`] with the inventory the `Hello` carries.
+    pub async fn reconnect_as(
+        &self,
+        agent: FakeAgent,
+        features: &[&str],
+        running: &[(LeaseId, u64)],
+        inventory: p2pc_proto::api::Inventory,
+    ) -> FakeAgent {
         let node_id = agent.node_id;
         let key = agent.key.clone();
         agent.conn.close(0u32.into(), b"restart");
@@ -160,7 +172,7 @@ impl Fleet {
         again
             .send(&AgentMsg::Hello {
                 agent_version: "0.1.0".into(),
-                inventory: super::inventory("node"),
+                inventory,
                 running: running
                     .iter()
                     .map(|(lease_id, epoch)| RunningLease::new(*lease_id, *epoch))

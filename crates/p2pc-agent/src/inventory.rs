@@ -875,6 +875,9 @@ impl Probe {
             owner_paused: None,
             // H2 §11.6: the devices the owner turned on whose check passed in this detection.
             devices: devices::offered(&device_reports),
+            memory_cap_mb: None,
+            memory_limited_by: None,
+            battery_paused: None,
         };
         validate_inventory(&inventory)?;
         Ok(Report {

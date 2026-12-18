@@ -65,6 +65,9 @@ templates-bundle = { path = "../../scripts/templates-bundle", version = "0.2.0-b
 assert_cmd.workspace = true
 # Reads streamed response bodies frame by frame (follow mode).
 http-body-util.workspace = true
+# The real agent (its daemon, session, executor and live capacity monitor) runs against the real server for AC-H2-16
+# (H2 §8.10). Apache-2.0, a dev-dependency only; the agent never depends on the server.
+p2pc-agent = { path = "../p2pc-agent", version = "0.2.0-beta.1" }
 # `p2pc run` and `p2pc logs --follow` (the CLI's `StreamFollower`) run against the real server, across its idle cuts
 # of a follow (T10d). Apache-2.0, a dev-dependency only; the CLI does not depend on the server.
 p2pc-cli = { path = "../p2pc-cli", version = "0.2.0-beta.1" }

@@ -978,6 +978,115 @@ fn machines_show_a_machine_paused_by_its_owner() {
     assert!(show.stdout.contains("online (paused)"), "{}", show.stdout);
 }
 
+/// H2 §8.10 "Where it shows" (SI-H2-24): a machine that offers only the memory that is free right now shows its offer
+/// with its cap and the reason ("6.5 GiB of 12 GiB, free memory"), in the list and in `show`; one paused because it
+/// runs on battery says "paused: on battery", apart from "paused" (its owner's pause). A machine that sends none of
+/// the fields (the `fixed` mode, an older agent) reads as before.
+#[test]
+fn machines_show_the_live_memory_offer_and_a_battery_pause() {
+    use p2pc_proto::api::MemoryLimitedBy;
+    let ids: Vec<NodeId> = (0..6).map(|_| NodeId::generate()).collect();
+    let live = |id: NodeId, name: &str, offered: u64, why: MemoryLimitedBy| {
+        let mut n = fixtures::node(id, name);
+        n.inventory.memory_mb = 16_384;
+        n.inventory.offered.memory_mb = offered;
+        n.free.memory_mb = offered.min(n.free.memory_mb);
+        n.inventory.memory_cap_mb = Some(12_288);
+        n.inventory.memory_limited_by = Some(why);
+        n.inventory.battery_paused = Some(false);
+        n
+    };
+    let busy = live(ids[0], "busy-box", 6656, MemoryLimitedBy::FreeMemory);
+    let idle = live(ids[1], "idle-box", 12_288, MemoryLimitedBy::Share);
+    let mut tight = live(ids[2], "tight-box", 0, MemoryLimitedBy::MemoryPressure);
+    tight.inventory.platform = p2pc_proto::api::Platform::Wsl2;
+    let mut battery = live(ids[3], "battery-box", 4096, MemoryLimitedBy::WindowsFreeMemory);
+    battery.inventory.battery_paused = Some(true);
+    // A `fixed` node on battery, drained by an admin and paused by its owner as well.
+    let mut all = fixtures::node(ids[4], "all-box");
+    all.inventory.battery_paused = Some(true);
+    all.inventory.owner_paused = Some(true);
+    all.draining = true;
+    let old = fixtures::node(ids[5], "old-box");
+    let server = machines_server(vec![busy, idle, tight, battery, all, old]);
+    let cli = Cli::new().with_server(&server);
+    let out = cli.run(&["machines"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let line = |name: &str| {
+        out.stdout
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} in {}", out.stdout))
+            .to_string()
+    };
+    assert!(
+        line("busy-box").contains("6 GiB/6.5 GiB of 12 GiB, free memory"),
+        "{}",
+        line("busy-box")
+    );
+    assert!(
+        line("idle-box").contains("6 GiB/12 GiB of 12 GiB, share"),
+        "{}",
+        line("idle-box")
+    );
+    assert!(
+        line("tight-box").contains("0 MiB/0 MiB of 12 GiB, memory pressure"),
+        "{}",
+        line("tight-box")
+    );
+    assert!(
+        line("battery-box").contains("4 GiB/4 GiB of 12 GiB, Windows free memory"),
+        "{}",
+        line("battery-box")
+    );
+    assert!(
+        line("battery-box").contains("online (paused: on battery)"),
+        "{}",
+        line("battery-box")
+    );
+    assert!(
+        line("all-box").contains("online (draining, paused, on battery)"),
+        "{}",
+        line("all-box")
+    );
+    for name in ["busy-box", "idle-box", "tight-box", "old-box"] {
+        assert!(!line(name).contains("paused"), "{}", line(name));
+        assert!(!line(name).contains("battery"), "{}", line(name));
+    }
+    // Without the fields, the column is what it was.
+    assert!(line("old-box").contains("6 GiB/8 GiB "), "{}", line("old-box"));
+    assert!(!line("old-box").contains(" of "), "{}", line("old-box"));
+
+    let show = cli.run(&["machines", "show", "busy-box"]);
+    assert_eq!(show.code, 0, "{show:?}");
+    let row = |text: &str, key: &str| -> String {
+        text.lines()
+            .find(|l| l.trim_start().starts_with(key))
+            .unwrap_or_else(|| panic!("no {key} in {text}"))
+            .to_string()
+    };
+    assert!(
+        row(&show.stdout, "memory offered").ends_with("6.5 GiB of 12 GiB, free memory"),
+        "{}",
+        show.stdout
+    );
+    let show = cli.run(&["machines", "show", "battery-box"]);
+    assert!(
+        row(&show.stdout, "state").ends_with("online (paused: on battery)"),
+        "{}",
+        show.stdout
+    );
+    let show = cli.run(&["machines", "show", "old-box"]);
+    assert!(!show.stdout.contains("memory offered"), "{}", show.stdout);
+    // `--json` is the hub's answer, with the fields as the node sent them.
+    let json_out = cli.run(&["machines", "--json"]);
+    let nodes = serde_json::from_str::<Vec<Value>>(&json_out.stdout).unwrap();
+    assert_eq!(nodes[0]["inventory"]["memory_cap_mb"], 12_288);
+    assert_eq!(nodes[0]["inventory"]["memory_limited_by"], "free_memory");
+    assert_eq!(nodes[3]["inventory"]["battery_paused"], true);
+    assert!(nodes[5]["inventory"].get("memory_cap_mb").is_none(), "{}", nodes[5]);
+}
+
 #[test]
 fn machines_resolve_names_by_listing_and_ids_directly() {
     let (a, b) = (NodeId::generate(), NodeId::generate());

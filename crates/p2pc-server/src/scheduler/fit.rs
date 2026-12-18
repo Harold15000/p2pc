@@ -43,6 +43,12 @@
 //! even with none in use makes the node ineligible ([`Misfit::NoVolumeSpace`]). A node that does not report
 //! `volumes_mb` (an agent without `share_update`) is placed without the budget; its agent still enforces it.
 //!
+//! **Live capacity** (H2 §8.10). A node in the `available` memory mode offers less than its owner's cap while the
+//! owner uses the memory. Whether it could ever fit a job goes by the cap ([`Inventory::memory_ceiling_mb`]); its free
+//! capacity and the best fit go by `offered.memory_mb`, as for any node. A job that fits the cap minus the node's
+//! reservations but not the live offer minus them waits for memory ([`Misfit::MemoryLow`]): nothing that runs is
+//! touched. A node that paused itself on battery takes no new work, like one its owner paused.
+//!
 //! **Volume affinity** ([`affinity`], H2 §7.2). A requeued service with a volume goes back to the node that holds the
 //! volume when that node fits; while that node is eligible but offline or busy, the scheduler waits for it (for a
 //! bounded time, which the caller checks) before it places the job elsewhere.
@@ -231,9 +237,13 @@ pub struct Candidate {
     pub labels: BTreeMap<String, String>,
     /// Online, not draining, and connected now.
     pub available: bool,
-    /// Online and connected, but draining or paused by its owner (H2 §8.4): it takes no new work, and the job waits
-    /// for that rather than for the node to come on ([`why_waiting`]). Never set together with `available`.
+    /// Online and connected, but draining, paused by its owner (H2 §8.4) or paused on battery (H2 §8.10): it takes no
+    /// new work, and the job waits for that rather than for the node to come on ([`why_waiting`]). Never set together
+    /// with `available`.
     pub paused: bool,
+    /// `paused` only because it runs on battery (`Inventory.battery_paused`, H2 §8.10): not draining, and not paused
+    /// by its owner. Never set without `paused`.
+    pub on_battery: bool,
     /// Whether an `admin` approved the node (H2 §5.5). A `pending_approval` node gets no lease (SI-H2-19).
     pub approved: bool,
     /// The capabilities its agent declared in its last `Hello` (H2 §6.1).
@@ -269,6 +279,9 @@ pub enum Misfit {
     Unavailable,
     /// Not enough free capacity right now.
     Busy,
+    /// Everything fits now but the memory: the job fits the node's memory cap minus its reservations, and not what
+    /// the node offers now minus them (H2 §8.10). It passes when the node's owner frees memory.
+    MemoryLow,
 }
 
 impl Misfit {
@@ -313,8 +326,10 @@ pub fn fits(c: &Candidate, req: &Request) -> Result<Option<String>, Misfit> {
         return Err(Misfit::DeviceNotOffered);
     }
     let gpus = offered_gpus(&c.inventory);
+    // Memory goes by the owner's cap (H2 §8.10): a live offer that is low now does not make the node too small.
+    let memory_ceiling = c.inventory.memory_ceiling_mb();
     if cpu_milli(c.inventory.offered.cpu) < req.cpu_milli
-        || c.inventory.offered.memory_mb < req.memory_mb
+        || memory_ceiling < req.memory_mb
         || c.inventory.offered.disk_mb.is_some_and(|d| d < req.disk_mb)
         || gpus.len() < req.gpu as usize
     {
@@ -333,7 +348,9 @@ pub fn fits(c: &Candidate, req: &Request) -> Result<Option<String>, Misfit> {
         return Err(Misfit::Unavailable);
     }
     let free = cpu_milli(c.inventory.offered.cpu).saturating_sub(c.held.cpu_milli);
-    let free_mem = c.inventory.offered.memory_mb.saturating_sub(c.held.memory_mb);
+    // Busy is what the node's own leases cause: the cap minus the reservations. What the owner's programs take on top
+    // of that is judged last ([`Misfit::MemoryLow`]).
+    let free_mem = memory_ceiling.saturating_sub(c.held.memory_mb);
     // Disk: only when the node reports it (§6 `Inventory`); the same held reservations as CPU.
     let disk_busy = c
         .inventory
@@ -353,13 +370,20 @@ pub fn fits(c: &Candidate, req: &Request) -> Result<Option<String>, Misfit> {
             return Err(Misfit::Busy);
         }
     }
-    if req.gpu == 0 {
-        return Ok(None);
+    let gpu = if req.gpu == 0 {
+        None
+    } else {
+        Some(
+            gpus.into_iter()
+                .find(|g| !c.held.gpus.contains(g))
+                .ok_or(Misfit::Busy)?,
+        )
+    };
+    // Free capacity goes by the live offer (H1 §8, H2 §8.10): never place what does not fit the memory free now.
+    if c.inventory.offered.memory_mb.saturating_sub(c.held.memory_mb) < req.memory_mb {
+        return Err(Misfit::MemoryLow);
     }
-    gpus.into_iter()
-        .find(|g| !c.held.gpus.contains(g))
-        .map(Some)
-        .ok_or(Misfit::Busy)
+    Ok(gpu)
 }
 
 /// Parts per million of `total` that `left` is (0 when `total` is 0).
@@ -522,8 +546,12 @@ pub enum Wait {
     GpuBusy,
     /// The nodes that could run it are on, and too busy for it now.
     NodeBusy,
+    /// A node would fit it by its memory cap minus its reservations, but not by what it offers now (H2 §8.10).
+    NodeMemoryLow,
     /// The nodes that could run it are on, but draining or paused by their owner.
     NodePaused,
+    /// The nodes that could run it are on, and paused only because they run on battery (H2 §8.10).
+    NodeOnBattery,
     /// It needs a GPU, and no node that could run it is on and connected.
     NoGpuNodeOnline,
     /// No node that could run it is on and connected.
@@ -543,7 +571,9 @@ impl Wait {
             Wait::OfferCooldown => reason_code::OFFER_COOLDOWN,
             Wait::GpuBusy => reason_code::GPU_BUSY,
             Wait::NodeBusy => reason_code::NODE_BUSY,
+            Wait::NodeMemoryLow => reason_code::NODE_MEMORY_LOW,
             Wait::NodePaused => reason_code::NODE_PAUSED,
+            Wait::NodeOnBattery => reason_code::NODE_ON_BATTERY,
             Wait::NoGpuNodeOnline => reason_code::NO_GPU_NODE_ONLINE,
             Wait::NoNodeOnline => reason_code::NO_NODE_ONLINE,
         }
@@ -556,8 +586,10 @@ impl Wait {
 /// When no node is eligible, what the owner can act on as [`why_nowhere`] names it, else [`Wait::NoMatchingNode`].
 /// Otherwise the eligible node closest to running the job decides: one that fits but is cooling
 /// ([`Wait::OfferCooldown`]); then a busy one ([`Wait::GpuBusy`] for a GPU job when no busy node has a free GPU, else
-/// [`Wait::NodeBusy`]); then one that is on but draining or paused ([`Wait::NodePaused`]); else every eligible node is
-/// off or not connected ([`Wait::NoGpuNodeOnline`] for a GPU job, else [`Wait::NoNodeOnline`]).
+/// [`Wait::NodeBusy`]); then one that is short of free memory ([`Wait::NodeMemoryLow`], H2 §8.10); then one that is on
+/// but draining or paused by its owner ([`Wait::NodePaused`]), or else paused only on battery
+/// ([`Wait::NodeOnBattery`]); else every eligible node is off or not connected ([`Wait::NoGpuNodeOnline`] for a GPU
+/// job, else [`Wait::NoNodeOnline`]).
 #[must_use]
 pub fn why_waiting(candidates: &[Candidate], req: &Request, cooling: &dyn Fn(NodeId) -> bool) -> Wait {
     let verdicts: Vec<(&Candidate, Result<Option<String>, Misfit>)> =
@@ -589,11 +621,21 @@ pub fn why_waiting(candidates: &[Candidate], req: &Request, cooling: &dyn Fn(Nod
         let gpu_held = req.gpu > 0 && busy.iter().all(|c| free_gpus(c) < req.gpu as usize);
         return if gpu_held { Wait::GpuBusy } else { Wait::NodeBusy };
     }
-    if verdicts
+    if verdicts.iter().any(|(_, v)| matches!(v, Err(Misfit::MemoryLow))) {
+        return Wait::NodeMemoryLow;
+    }
+    let mut paused = verdicts
         .iter()
-        .any(|(c, v)| c.paused && matches!(v, Err(Misfit::Unavailable)))
-    {
-        return Wait::NodePaused;
+        .filter(|(c, v)| c.paused && matches!(v, Err(Misfit::Unavailable)))
+        .map(|(c, _)| c.on_battery)
+        .peekable();
+    if paused.peek().is_some() {
+        // Any node paused by its owner (or draining) is named before one that only waits for power.
+        return if paused.all(|on_battery| on_battery) {
+            Wait::NodeOnBattery
+        } else {
+            Wait::NodePaused
+        };
     }
     if req.gpu > 0 {
         Wait::NoGpuNodeOnline
@@ -644,6 +686,7 @@ mod tests {
             labels: BTreeMap::new(),
             available: true,
             paused: false,
+            on_battery: false,
             approved: true,
             features: Vec::new(),
             held: Held::default(),
@@ -1230,6 +1273,143 @@ mod tests {
         assert_eq!(missing_device(&[device_node(&["kvm"])], &kvm), None);
     }
 
+    /// A node in the `available` memory mode (H2 §8.10): it could offer `cap` MiB, and offers `offered` now.
+    fn live_node(cpu: f64, cap: u64, offered: u64) -> Candidate {
+        let mut c = node(cpu, offered, 0);
+        c.inventory.memory_cap_mb = Some(cap);
+        c.inventory.memory_limited_by = Some(p2pc_proto::api::MemoryLimitedBy::FreeMemory);
+        c.inventory.battery_paused = Some(false);
+        c
+    }
+
+    /// H2 §8.10 "Scheduler" (SI-H2-24): whether a node could ever fit a job goes by its memory cap, while its free
+    /// capacity goes by what it offers now. A node whose owner uses the memory is still eligible; the job waits.
+    #[test]
+    fn a_node_is_eligible_by_its_cap_and_free_by_its_live_offer() {
+        let c = live_node(4.0, 12_288, 2_048);
+        assert_eq!(fits(&c, &req(1.0, 2_048, 0)), Ok(None), "it fits what is free now");
+        let low = fits(&c, &req(1.0, 4_096, 0));
+        assert_eq!(low, Err(Misfit::MemoryLow), "within the cap, above the live offer");
+        assert!(!Misfit::MemoryLow.is_static(), "it passes when the owner frees memory");
+        assert_eq!(fits(&c, &req(1.0, 12_288, 0)), Err(Misfit::MemoryLow));
+        assert_eq!(
+            fits(&c, &req(1.0, 12_289, 0)),
+            Err(Misfit::TooSmall),
+            "above the cap: never"
+        );
+        // An offer of 0 (memory pressure) keeps the node eligible too.
+        let zero = live_node(4.0, 12_288, 0);
+        assert_eq!(fits(&zero, &req(1.0, 256, 0)), Err(Misfit::MemoryLow));
+        // The score and the free capacity stay those of the live offer.
+        assert_eq!(free_capacity(&c.inventory, &c.held).memory_mb, 2_048);
+        assert_eq!(score(&c, &req(1.0, 1_024, 0)).memory_left, 500_000);
+        // A node without the field (H1, or the `fixed` mode) is judged by its offer, as before.
+        let fixed = node(4.0, 2_048, 0);
+        assert_eq!(fits(&fixed, &req(1.0, 4_096, 0)), Err(Misfit::TooSmall));
+        // `choose` never picks a node that is short of memory now.
+        assert_eq!(choose(std::slice::from_ref(&c), &req(1.0, 4_096, 0), None), None);
+    }
+
+    /// H2 §8.10 "Why a queued job waits" (SI-H2-24): `node_memory_low` is a node that would fit the job by its cap
+    /// minus its reservations but not by its live offer minus them; a node whose reservations alone leave no room is
+    /// `node_busy`, as before.
+    #[test]
+    fn memory_low_is_told_apart_from_busy() {
+        let never = |_: NodeId| false;
+        let job = req(1.0, 4_096, 0);
+        let low = live_node(4.0, 12_288, 2_048);
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&low), &job, &never),
+            Wait::NodeMemoryLow
+        );
+        // Its leases hold the cap: busy, whatever is free.
+        let mut full = live_node(4.0, 12_288, 12_288);
+        hold(&mut full, 1.0, 10_240, None);
+        assert_eq!(fits(&full, &job), Err(Misfit::Busy));
+        assert_eq!(why_waiting(std::slice::from_ref(&full), &job, &never), Wait::NodeBusy);
+        // The cap minus the reservations fits, the live offer minus them does not: memory low.
+        let mut held_low = live_node(4.0, 12_288, 6_144);
+        hold(&mut held_low, 1.0, 4_096, None);
+        assert_eq!(fits(&held_low, &job), Err(Misfit::MemoryLow));
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&held_low), &job, &never),
+            Wait::NodeMemoryLow
+        );
+        // Short of memory and out of CPU: it waits for a job to end first, so it is busy.
+        let mut cpu_held = live_node(4.0, 12_288, 2_048);
+        hold(&mut cpu_held, 3.5, 0, None);
+        assert_eq!(fits(&cpu_held, &job), Err(Misfit::Busy));
+        // The order: a busy node is named before one short of memory.
+        assert_eq!(why_waiting(&[low.clone(), full], &job, &never), Wait::NodeBusy);
+        // A GPU job whose GPU is held is `gpu_busy`, not memory low.
+        let mut gpu_held = node(4.0, 2_048, 1);
+        gpu_held.inventory.memory_cap_mb = Some(12_288);
+        hold(&mut gpu_held, 1.0, 0, Some("GPU-0"));
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&gpu_held), &req(1.0, 4_096, 1), &never),
+            Wait::GpuBusy
+        );
+    }
+
+    /// H2 §8.10 "Why a queued job waits" (SI-H2-24), the order: `offer_cooldown`, `gpu_busy` or `node_busy`,
+    /// `node_memory_low`, `node_paused` (any node paused by its owner) or else `node_on_battery`, then the offline
+    /// codes.
+    #[test]
+    fn on_battery_is_told_apart_from_paused_and_the_codes_keep_their_order() {
+        let never = |_: NodeId| false;
+        let job = req(1.0, 4_096, 0);
+        let mut off = node(4.0, 8_192, 0);
+        off.available = false;
+        let mut battery = node(4.0, 8_192, 0);
+        battery.inventory.battery_paused = Some(true);
+        battery.available = false;
+        battery.paused = true;
+        battery.on_battery = true;
+        let mut paused = node(4.0, 8_192, 0);
+        paused.inventory.owner_paused = Some(true);
+        paused.available = false;
+        paused.paused = true;
+        let low = live_node(4.0, 12_288, 2_048);
+        let mut busy = node(4.0, 8_192, 0);
+        hold(&mut busy, 4.0, 0, None);
+        let free = node(4.0, 8_192, 0);
+        let cooling = |n: NodeId| n == free.node_id;
+
+        assert_eq!(fits(&battery, &job), Err(Misfit::Unavailable), "no new placement");
+        assert_eq!(
+            why_waiting(std::slice::from_ref(&battery), &job, &never),
+            Wait::NodeOnBattery
+        );
+        assert_eq!(
+            why_waiting(&[off.clone(), battery.clone()], &job, &never),
+            Wait::NodeOnBattery
+        );
+        assert_eq!(
+            why_waiting(&[battery.clone(), paused.clone()], &job, &never),
+            Wait::NodePaused,
+            "any node paused by its owner comes first"
+        );
+        assert_eq!(
+            why_waiting(&[paused.clone(), off.clone()], &job, &never),
+            Wait::NodePaused
+        );
+        assert_eq!(
+            why_waiting(&[battery.clone(), paused.clone(), low.clone()], &job, &never),
+            Wait::NodeMemoryLow
+        );
+        assert_eq!(
+            why_waiting(&[battery.clone(), low.clone(), busy.clone()], &job, &never),
+            Wait::NodeBusy
+        );
+        assert_eq!(
+            why_waiting(&[battery, paused, low, busy, off.clone(), free.clone()], &job, &cooling),
+            Wait::OfferCooldown
+        );
+        assert_eq!(why_waiting(&[off], &job, &never), Wait::NoNodeOnline);
+        assert_eq!(Wait::NodeMemoryLow.code(), "node_memory_low");
+        assert_eq!(Wait::NodeOnBattery.code(), "node_on_battery");
+    }
+
     /// The codes on the wire (`Job.reason_code`): each wait has its own, and they are the ones of `p2pc-proto`.
     #[test]
     fn every_wait_has_its_own_code() {
@@ -1242,7 +1422,9 @@ mod tests {
             Wait::OfferCooldown,
             Wait::GpuBusy,
             Wait::NodeBusy,
+            Wait::NodeMemoryLow,
             Wait::NodePaused,
+            Wait::NodeOnBattery,
             Wait::NoGpuNodeOnline,
             Wait::NoNodeOnline,
         ];

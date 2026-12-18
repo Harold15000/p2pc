@@ -294,6 +294,15 @@ more. With `--all` it fetches every page.
 a job waits (`reason`: for example that no machine offers a device it asks for), `status` shows that line; a job that
 asked for devices has a `devices` line. `cancel` is idempotent on the server.
 
+Two of those reasons come from machines that follow their owner (`--json` has them as `reason_code`):
+
+| `reason_code` | `reason` | What happens next |
+|---|---|---|
+| `node_memory_low` | the PCs that could run it are short of free memory right now; it starts when their owners free some | The job starts by itself once a machine has had the memory free for 30 seconds. |
+| `node_on_battery` | the PC that could run it is on battery; it starts about a minute after it is plugged in | The job starts by itself about a minute after the machine is plugged in. |
+
+Jobs that already run on such a machine are not touched.
+
 ### `p2pc machines`
 
 Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`, and `(paused)` while the machine's owner
@@ -302,6 +311,15 @@ has paused sharing with `p2pc-agent share set --paused true`), approval, platfor
 last seen. `p2pc machines show` has the same in its `devices` line. A machine offers a device only while its owner has
 it turned on (`p2pc-agent share set --devices kvm`) and the machine's own check of the device passes; see
 [Job devices](#job-devices).
+
+A machine that offers only the memory that is free right now (`p2pc-agent share set --memory available`, or the
+desktop app) shows it in the RAM column as free/offered **of its cap**, with what limits the offer:
+`5 GiB/6.5 GiB of 12 GiB, free memory`. The reasons are `share` (the machine has its whole cap free), `free memory`,
+`Windows free memory` (a Windows PC whose own programs use the memory) and `memory pressure` (the offer is 0 until
+the pressure passes). `p2pc machines show` has the offer in its `memory offered` line. A machine that takes no new
+job because it runs on battery says `(paused: on battery)` in its state, apart from `(paused)`, which is its owner's
+pause; with both, `(paused, on battery)`. Neither stops a job that already runs. See
+[Live capacity](../deploy/README.md#live-capacity-sharing-only-the-memory-that-is-free).
 
 `p2pc machines show|drain|resume|rm ID_OR_NAME` take a machine's **name or ID**.
 

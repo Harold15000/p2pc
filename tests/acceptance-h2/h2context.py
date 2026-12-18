@@ -37,6 +37,8 @@ class Options:
     h1_cli: Path | None = None  # the v0.1 release's p2pc binary (AC-H2-12)
     h1_sdk: Path | None = None  # the v0.1 release's sdk/python folder (AC-H2-12)
     kvm_agent: list[str] | None = None  # --kvm-agent: the command that runs this node's p2pc-agent (AC-H2-15)
+    live_node: str | None = None  # --live-node: the ID of the Linux node the balloon runs on (AC-H2-17)
+    live_node_shell: list[str] | None = None  # --live-node-shell: runs a command line on that node (AC-H2-17)
     cargo: bool = True
     include_ignored: bool = False
 

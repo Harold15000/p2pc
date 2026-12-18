@@ -628,6 +628,7 @@ async fn wsl2_binfmt_entry_alone_is_only_a_note() {
             report: &Ok(report),
             egress_socket: crate::doctor::EgressSocketState::Ok,
             relays: crate::doctor::RelayState::NotEnrolled,
+            live: None,
         });
         assert!(ready, "{text}");
         assert!(
@@ -1457,6 +1458,7 @@ async fn doctor_as_another_user_says_the_agent_users_containers_conf_was_not_che
         report: &Ok(report),
         egress_socket: crate::doctor::EgressSocketState::Ok,
         relays: crate::doctor::RelayState::NotEnrolled,
+        live: None,
     });
     assert!(text.contains(note), "{text}");
     assert_eq!(other.problems, own.problems);

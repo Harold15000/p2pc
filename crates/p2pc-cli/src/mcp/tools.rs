@@ -900,7 +900,7 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 fn machine(node: &Node) -> Value {
-    json!({
+    let mut machine = json!({
         "id": node.id,
         "name": node.name,
         "state": node.state,
@@ -913,7 +913,20 @@ fn machine(node: &Node) -> Value {
         "offered": node.inventory.offered,
         "free": node.free,
         "last_seen": node.last_seen.map(|t| t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()),
-    })
+    });
+    // Live capacity (H2 §8.10 "Where it shows"): only what the node sent. A machine without these keys offers a
+    // fixed share and is not paused on battery.
+    let inv = &node.inventory;
+    if let Some(cap) = inv.memory_cap_mb {
+        machine["memory_cap_mb"] = json!(cap);
+    }
+    if let Some(why) = inv.memory_limited_by {
+        machine["memory_limited_by"] = json!(why);
+    }
+    if let Some(paused) = inv.battery_paused {
+        machine["battery_paused"] = json!(paused);
+    }
+    machine
 }
 
 /// The log lines as JSON, as many as fit in `max_bytes` once serialized as an array. Returns them and how many lines

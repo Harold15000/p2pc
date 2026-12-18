@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The security invariants of AC-H2-11: SI-H2-1 to SI-H2-23 (spec H2 §15.1) and H1's SI-1 to SI-13.
+"""The security invariants of AC-H2-11: SI-H2-1 to SI-H2-24 (spec H2 §15.1) and H1's SI-1 to SI-13.
 
 **Which tests belong to an invariant** is read from the code, not kept here:
 

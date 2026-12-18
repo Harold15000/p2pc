@@ -1379,6 +1379,49 @@ async fn machines_show_state_and_free_capacity() {
     assert_eq!(machines[1]["draining"], true);
 }
 
+/// H2 §8.10 "Where it shows" (SI-H2-24): `p2pc_machines` gives the memory a machine offers now with its cap and the
+/// reason, and says when it is paused because it runs on battery. A machine that sends none of it has no such keys.
+#[tokio::test]
+async fn machines_show_the_live_memory_offer_and_a_battery_pause() {
+    let mut live = fixtures::node(NodeId::generate(), "laptop");
+    live.inventory.memory_mb = 16_384;
+    live.inventory.offered.memory_mb = 6656;
+    live.inventory.memory_cap_mb = Some(12_288);
+    live.inventory.memory_limited_by = Some(p2pc_proto::api::MemoryLimitedBy::FreeMemory);
+    live.inventory.battery_paused = Some(true);
+    let fixed = fixtures::node(NodeId::generate(), "workstation");
+    let items = vec![live, fixed];
+    let s = session(move |req| match req.route().as_str() {
+        "GET /v1/nodes" => MockResponse::json(
+            200,
+            &serde_json::to_value(Page {
+                items: items.clone(),
+                next_cursor: None,
+            })
+            .unwrap(),
+        ),
+        _ => MockResponse::empty(404),
+    })
+    .await;
+    let r = s.call("p2pc_machines", json!({})).await;
+    assert!(!r.is_error, "{r:?}");
+    let machines = r.value["machines"].as_array().unwrap();
+    assert_eq!(machines[0]["offered"]["memory_mb"], 6656);
+    assert_eq!(machines[0]["memory_cap_mb"], 12_288);
+    assert_eq!(machines[0]["memory_limited_by"], "free_memory");
+    assert_eq!(machines[0]["battery_paused"], true);
+    for key in ["memory_cap_mb", "memory_limited_by", "battery_paused"] {
+        assert!(machines[1].get(key).is_none(), "{key}: {}", machines[1]);
+    }
+    // The tool says what the fields mean.
+    let tools = s.mcp.list_all_tools().await.unwrap();
+    let tool = tools.iter().find(|t| t.name == "p2pc_machines").unwrap();
+    let text = tool.description.as_deref().unwrap();
+    for word in ["memory_cap_mb", "memory_limited_by", "battery_paused"] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn machines_without_the_nodes_read_scope_is_a_clear_tool_error_and_the_session_survives() {
     let s = session(|req| match req.route().as_str() {

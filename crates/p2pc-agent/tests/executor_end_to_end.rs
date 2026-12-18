@@ -233,6 +233,7 @@ where
             node: None,
             volumes: None,
             blob_inputs: false,
+            live: None,
         },
         connector: Arc::new(IrohConnector::new(
             SecretKey::generate(),

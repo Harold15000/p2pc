@@ -707,3 +707,247 @@ fn status_json_counts_the_running_leases() {
     assert!(unknown["running_leases"].is_null(), "{unknown}");
     drop(running);
 }
+
+/// H2 §8.10: `share set --memory available|fixed` and `--on-battery pause|run` write `[share] memory_mode` and
+/// `on_battery`; `--memory` takes no figure (`--memory-mb` sets the cap); `config show` prints the two keys and the
+/// PSI thresholds in force.
+#[test]
+fn share_set_switches_the_memory_mode_and_the_battery_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), "# mine\n");
+    let show = || -> String {
+        let out = agent(dir.path())
+            .args(["config", "show", "--config"])
+            .arg(&config)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    let defaults = show();
+    for line in [
+        "memory_mode = \"fixed\"",
+        "on_battery = \"pause\"",
+        "memory_psi_high = 20.0",
+        "memory_psi_low = 10.0",
+    ] {
+        assert!(defaults.contains(line), "`{line}` missing in:\n{defaults}");
+    }
+    agent_without_tools(dir.path())
+        .args(["share", "set", "--memory", "available", "--config"])
+        .arg(&config)
+        .assert()
+        .success()
+        .stdout(contains(
+            "Memory: the node offers what is free right now, within the cap",
+        ));
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("# mine"), "{text}");
+    assert!(text.contains("memory_mode = \"available\""), "{text}");
+    assert!(!text.contains("on_battery"), "only what was named is written:\n{text}");
+    assert!(show().contains("memory_mode = \"available\""));
+    // No `--memory <MiB>` shortcut: an unknown value is an error, and nothing is written.
+    agent_without_tools(dir.path())
+        .args(["share", "set", "--memory", "4096", "--config"])
+        .arg(&config)
+        .assert()
+        .code(2)
+        .stderr(contains("--memory-mb"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
+    // The battery rule, with nothing else: no hardware check stands in its way.
+    agent_without_tools(dir.path())
+        .args(["share", "set", "--on-battery", "run", "--config"])
+        .arg(&config)
+        .assert()
+        .success()
+        .stdout(contains("On battery: the node keeps taking new jobs"));
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("on_battery = \"run\""), "{text}");
+    assert!(text.contains("memory_mode = \"available\""), "{text}");
+    // Back.
+    agent_without_tools(dir.path())
+        .args(["share", "set", "--memory", "fixed", "--on-battery", "pause", "--config"])
+        .arg(&config)
+        .assert()
+        .success()
+        .stdout(contains("Memory: the node offers its cap, whatever is free"))
+        .stdout(contains("On battery: the node pauses for new jobs"));
+    let shown = show();
+    assert!(shown.contains("memory_mode = \"fixed\""), "{shown}");
+    assert!(shown.contains("on_battery = \"pause\""), "{shown}");
+    // "Nothing to change" names the new options too.
+    agent_without_tools(dir.path())
+        .args(["share", "set", "--config"])
+        .arg(&config)
+        .assert()
+        .code(1)
+        .stderr(contains("--memory").and(contains("--on-battery")));
+    // Thresholds out of order are a refused config.
+    let bad = write_config(dir.path(), "[share]\nmemory_psi_high = 10\nmemory_psi_low = 20\n");
+    agent(dir.path())
+        .args(["config", "show", "--config"])
+        .arg(&bad)
+        .assert()
+        .failure()
+        .stderr(contains("share.memory_psi"));
+}
+
+/// H2 §8.10 "WSL2" (SI-H2-24): `host-report` stores each accepted line in `<data_dir>/host-report.json`, mode 0600,
+/// refuses every other line with a reason on stderr (never the line itself), and ends when its input does.
+#[test]
+fn host_report_stores_the_accepted_lines_and_refuses_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), "");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let input = [
+        r#"{"v":1,"total_mb":32768,"available_mb":20000,"power":"ac"}"#,
+        r#"{"v":1,"total_mb":32768,"available_mb":40000,"power":"ac"}"#,
+        r#"{"v":1,"total_mb":32768,"available_mb":9000,"power":"battery","user":"marker-7f3a"}"#,
+        "marker-7f3a not json",
+        r#"{"v":1,"total_mb":32768,"available_mb":9000,"power":"battery"}"#,
+        "",
+    ]
+    .join("\n");
+    let out = agent(dir.path())
+        .args(["host-report", "--config"])
+        .arg(&config)
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.matches("refused").count(), 3, "{stderr}");
+    assert!(
+        !stderr.contains("marker-7f3a"),
+        "a refused line is never echoed:\n{stderr}"
+    );
+    let file = data.join("host-report.json");
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(stored["v"], 1);
+    assert_eq!(stored["total_mb"], 32768);
+    assert_eq!(stored["available_mb"], 9000, "the last accepted line");
+    assert_eq!(stored["power"], "battery");
+    assert!(stored["boottime_ms"].as_u64().is_some_and(|ms| ms > 0), "{stored}");
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    // Nothing else is left in the data dir.
+    let names: Vec<String> = fs::read_dir(&data)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["host-report.json"]);
+    // Without a data dir there is nowhere to store a report: an error, not a new directory.
+    let nowhere = tempfile::tempdir().unwrap();
+    let config = write_config(nowhere.path(), "");
+    agent(nowhere.path())
+        .args(["host-report", "--config"])
+        .arg(&config)
+        .write_stdin(r#"{"v":1,"total_mb":32768,"available_mb":9000,"power":"ac"}"#.to_string() + "\n")
+        .assert()
+        .failure();
+    assert!(!nowhere.path().join("data").exists());
+}
+
+/// H2 §8.10 "Where it shows" (SI-H2-24): `status --json` has `live_capacity`: the mode, the cap, the offer now and
+/// what limits it, the reserve, `MemAvailable`, PSI and its state, the power state and the pause on battery. With a
+/// running agent, where its rules stand is what counts (the offer held at 0, the pause that lasts 60 s after power is
+/// back); `doctor` shows the same.
+#[test]
+fn status_json_and_doctor_show_live_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), "");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let status = |config: &Path| -> serde_json::Value {
+        let out = agent(dir.path())
+            .args(["status", "--json", "--config"])
+            .arg(config)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["live_capacity"].take()
+    };
+    // The agent's default: `fixed`, the cap is the offer; the memory is not read.
+    let live = status(&config);
+    assert_eq!(live["memory_mode"], "fixed", "{live}");
+    assert_eq!(live["on_battery"], "pause", "{live}");
+    let cap = live["memory_cap_mb"].as_u64().expect("the 75 % default");
+    assert_eq!(live["offered_memory_mb"], cap, "{live}");
+    assert!(live["battery_paused"].is_boolean(), "{live}");
+    assert!(live["power"].is_string(), "{live}");
+    for unread in [
+        "memory_limited_by",
+        "reserve_mb",
+        "mem_available_mb",
+        "psi_some_avg10",
+        "pressure",
+    ] {
+        assert!(live[unread].is_null(), "{unread}: {live}");
+    }
+    assert!(live["notes"].is_array(), "{live}");
+    // `available`: this machine's figures, within the cap.
+    let config = write_config(
+        dir.path(),
+        "[share]\nmemory_mode = \"available\"\non_battery = \"run\"\n",
+    );
+    let live = status(&config);
+    assert_eq!(live["memory_mode"], "available", "{live}");
+    assert_eq!(live["on_battery"], "run", "{live}");
+    assert_eq!(live["memory_cap_mb"], cap, "{live}");
+    let offered = live["offered_memory_mb"].as_u64().unwrap();
+    assert!(offered <= cap && (offered == cap || offered % 256 == 0), "{live}");
+    assert!(live["mem_available_mb"].as_u64().is_some(), "{live}");
+    assert!(live["reserve_mb"].as_u64().is_some_and(|mb| mb >= 2048), "{live}");
+    assert!(live["memory_limited_by"].is_string(), "{live}");
+    assert!(live["pressure"].is_string(), "{live}");
+    assert_eq!(live["battery_paused"], false, "`on_battery = \"run\"`: {live}");
+    // A running agent (this process holds its lock) that holds the offer at 0: its state is what is shown.
+    fs::write(
+        data.join("agent-live.json"),
+        r#"{"memory_mode":"available","on_battery":"run","memory_cap_mb":4096,"offered_memory_mb":0,
+            "memory_limited_by":"memory_pressure","pressure":"high","battery_paused":false,
+            "meminfo_unreadable":false}"#,
+    )
+    .unwrap();
+    let before = status(&config);
+    assert_eq!(
+        before["memory_cap_mb"], cap,
+        "no agent runs: an earlier run's file says nothing"
+    );
+    let running = p2pc_agent::node::lock_data_dir(&data).unwrap();
+    let live = status(&config);
+    assert_eq!(live["memory_cap_mb"], 4096, "{live}");
+    assert_eq!(live["offered_memory_mb"], 0, "{live}");
+    assert_eq!(live["memory_limited_by"], "memory_pressure", "{live}");
+    assert_eq!(live["pressure"], "high", "{live}");
+    assert!(
+        live["mem_available_mb"].as_u64().is_some(),
+        "this read's figure: {live}"
+    );
+    // `doctor` shows the same, whatever else it finds on this machine.
+    let out = agent_without_tools(dir.path())
+        .args(["doctor", "--config"])
+        .arg(&config)
+        .assert()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("Live capacity: memory mode available, on battery: run\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Memory offered now: 0 MiB of 4096 MiB (limited by memory_pressure)\n"),
+        "{text}"
+    );
+    assert!(text.contains("  Memory pressure: high"), "{text}");
+    assert!(text.contains("  MemAvailable: "), "{text}");
+    assert!(text.contains("  Power: "), "{text}");
+    drop(running);
+}

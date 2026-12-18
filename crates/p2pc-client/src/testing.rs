@@ -774,6 +774,9 @@ pub mod fixtures {
                 volumes_mb: None,
                 owner_paused: None,
                 devices: Vec::new(),
+                memory_cap_mb: None,
+                memory_limited_by: None,
+                battery_paused: None,
             },
             free: Capacity {
                 cpu: 3.5,

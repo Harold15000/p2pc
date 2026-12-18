@@ -607,6 +607,45 @@ pub struct InventoryUpdate {
     pub changed: bool,
     /// The owner's drain request on the node.
     pub draining: bool,
+    /// The new inventory offers more than the stored one did ([`offers_more`]): an offered figure rose, a job device
+    /// was gained, or a pause ended.
+    pub offers_more: bool,
+}
+
+impl InventoryUpdate {
+    /// Whether the update re-arms the offer cap (§8 "Offer cap", H2 §8.10 "Scheduler"): only when it offers more, on a
+    /// node that is not draining. Anything else only stores the inventory, so the frequent updates of a node that
+    /// follows its free memory never start offer storms.
+    #[must_use]
+    pub const fn re_arms(&self) -> bool {
+        self.offers_more && !self.draining
+    }
+}
+
+/// Whether `new` offers more than `old` did (H2 §8.10 "Scheduler"): an offered figure rose (`offered.cpu`,
+/// `offered.memory_mb`, `offered.gpu`, `offered.disk_mb`, or the memory cap, [`Inventory::memory_ceiling_mb`]), a job
+/// device is offered that was not (H2 §11.6 "Protocol": a node change for the offer cap), or a pause (the owner's or
+/// the battery's) ended. Never for a node that is paused now: it takes no new work. A fall, a device that is no
+/// longer offered, a pause starting and a change of `memory_limited_by` alone are not more.
+#[must_use]
+pub fn offers_more(old: &Inventory, new: &Inventory) -> bool {
+    if new.is_paused() {
+        return false;
+    }
+    let (o, n) = (&old.offered, &new.offered);
+    // A disk limit that goes away (an agent that stops reporting it) is a rise; one that appears is not.
+    let disk_rose = match (o.disk_mb, n.disk_mb) {
+        (Some(before), Some(now)) => now > before,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    old.is_paused()
+        || n.cpu > o.cpu
+        || n.memory_mb > o.memory_mb
+        || n.gpu > o.gpu
+        || disk_rose
+        || new.memory_ceiling_mb() > old.memory_ceiling_mb()
+        || new.devices.iter().any(|d| !old.devices.contains(d))
 }
 
 /// An inventory in a canonical order, so two reports of the same machine compare equal: GPUs by index then UUID,
@@ -625,7 +664,8 @@ pub fn normalized(inventory: &Inventory) -> Inventory {
 }
 
 /// Replaces the inventory (`InventoryUpdate`) when it changed, compared normalized. Protocol side. `None` for a
-/// deleted node. The scheduler re-arms the offer cap only for a real change on a node that is not draining (§8).
+/// deleted node. The scheduler re-arms the offer cap only for an update that offers more on a node that is not
+/// draining (§8, H2 §8.10: [`InventoryUpdate::re_arms`]).
 pub async fn update_inventory(
     conn: &mut Conn,
     id: NodeId,
@@ -639,9 +679,11 @@ pub async fn update_inventory(
     let Some((stored, draining)) = row else {
         return Ok(None);
     };
-    // An unreadable stored inventory is replaced, and counts as a change.
-    let changed =
-        serde_json::from_str::<Inventory>(&stored).map_or(true, |old| normalized(&old) != normalized(inventory));
+    // An unreadable stored inventory is replaced, and counts as a change that offers more (unless the node is paused).
+    let (changed, more) = match serde_json::from_str::<Inventory>(&stored) {
+        Ok(old) => (normalized(&old) != normalized(inventory), offers_more(&old, inventory)),
+        Err(_) => (true, !inventory.is_paused()),
+    };
     if changed {
         sqlx::query("UPDATE nodes SET inventory = ?, hostname = ? WHERE id = ? AND deleted_at IS NULL")
             .bind(json(inventory)?)
@@ -653,6 +695,7 @@ pub async fn update_inventory(
     Ok(Some(InventoryUpdate {
         changed,
         draining: draining != 0,
+        offers_more: changed && more,
     }))
 }
 
@@ -878,6 +921,106 @@ mod tests {
             normalized(&a),
             normalized(&inv(&[0, 1], &["podman", "other"], &["crun", "runsc"], 4096))
         );
+    }
+
+    /// H2 §8.10 "Scheduler" (SI-H2-24): what makes an `InventoryUpdate` re-arm the offer cap. A rise of an offered
+    /// figure (`offered.*`, `memory_cap_mb`) or the end of a pause does; a fall, a pause starting, a change of
+    /// `memory_limited_by` alone or anything on a node that stays paused does not.
+    #[test]
+    fn an_update_offers_more_only_when_a_figure_rises_or_a_pause_ends() {
+        use p2pc_proto::api::MemoryLimitedBy;
+        let base: Inventory = serde_json::from_value(serde_json::json!({
+            "hostname": "n", "platform": "linux", "cpu": {"model": "Example CPU", "cores": 8},
+            "memory_mb": 16384, "os": "Ubuntu 24.04", "arch": "x86_64",
+            "gpus": [{"uuid": "GPU-0", "index": 0, "name": "Example GPU", "driver_version": "1", "vram_mb": 1024}],
+            "gpu_status": {"status": "ok"},
+            "sandbox": [{"driver": "podman", "class": "container", "runtimes": ["crun"], "ready": true}],
+            "offered": {"cpu": 4.0, "memory_mb": 4096, "gpu": 0, "disk_mb": 1000}, "agent_version": "0.1.0",
+            "memory_cap_mb": 8192, "memory_limited_by": "free_memory", "battery_paused": false, "owner_paused": false,
+        }))
+        .unwrap();
+        let after = |edit: &dyn Fn(&mut Inventory)| {
+            let mut new = base.clone();
+            edit(&mut new);
+            offers_more(&base, &new)
+        };
+        assert!(!after(&|_| {}), "nothing changed");
+        assert!(after(&|i| i.offered.memory_mb = 4352));
+        assert!(!after(&|i| i.offered.memory_mb = 3840), "a fall");
+        assert!(!after(&|i| i.offered.memory_mb = 0));
+        assert!(after(&|i| i.offered.cpu = 4.5));
+        assert!(!after(&|i| i.offered.cpu = 3.0));
+        assert!(after(&|i| i.offered.gpu = 1));
+        assert!(after(&|i| i.offered.disk_mb = Some(1001)));
+        assert!(!after(&|i| i.offered.disk_mb = Some(999)));
+        assert!(after(&|i| i.offered.disk_mb = None), "the disk limit is gone");
+        assert!(after(&|i| i.memory_cap_mb = Some(8448)));
+        assert!(!after(&|i| i.memory_cap_mb = Some(6144)));
+        assert!(
+            !after(&|i| i.memory_limited_by = Some(MemoryLimitedBy::WindowsFreeMemory)),
+            "the reason alone"
+        );
+        assert!(!after(&|i| i.battery_paused = Some(true)), "a pause starting");
+        assert!(!after(&|i| i.owner_paused = Some(true)));
+        assert!(
+            !after(&|i| {
+                i.offered.memory_mb = 8192;
+                i.battery_paused = Some(true);
+            }),
+            "a rise on a node that is paused now offers nothing more"
+        );
+        assert!(
+            !after(&|i| i.sandbox[0].problems = vec!["x: y".into()]),
+            "no figure moved"
+        );
+        // One rise is enough, whatever else falls.
+        assert!(after(&|i| {
+            i.offered.memory_mb = 1024;
+            i.offered.cpu = 5.0;
+        }));
+        // H2 §11.6 "Protocol": a job device the node starts to offer is a node change too; one it stops offering is a
+        // fall. The order of the names is not a change.
+        assert!(after(&|i| i.devices = vec!["kvm".into()]), "a device gained");
+        let mut with_kvm = base.clone();
+        with_kvm.devices = vec!["kvm".into(), "other".into()];
+        let mut fewer = with_kvm.clone();
+        fewer.devices = vec!["other".into()];
+        assert!(!offers_more(&with_kvm, &fewer), "a device lost");
+        assert!(offers_more(&fewer, &with_kvm));
+        let mut reordered = with_kvm.clone();
+        reordered.devices.reverse();
+        assert!(!offers_more(&with_kvm, &reordered));
+        let mut paused = with_kvm.clone();
+        paused.owner_paused = Some(true);
+        assert!(
+            !offers_more(&fewer, &paused),
+            "a device gained on a node that is paused now"
+        );
+        // Back to the `fixed` mode: the cap goes, and the offer is the share again.
+        assert!(after(&|i| {
+            i.memory_cap_mb = None;
+            i.memory_limited_by = None;
+            i.offered.memory_mb = 8192;
+        }));
+        // Into the `available` mode from a fixed share of 4096: the cap is the share, the offer is lower.
+        let mut fixed = base.clone();
+        fixed.memory_cap_mb = None;
+        fixed.memory_limited_by = None;
+        let mut live = fixed.clone();
+        live.memory_cap_mb = Some(4096);
+        live.offered.memory_mb = 2048;
+        assert!(!offers_more(&fixed, &live));
+        // A pause ending: the battery's, the owner's; not while the other one holds.
+        let mut paused = base.clone();
+        paused.battery_paused = Some(true);
+        assert!(offers_more(&paused, &base), "power is back");
+        let mut owner = base.clone();
+        owner.owner_paused = Some(true);
+        assert!(offers_more(&owner, &base), "resumed");
+        let mut both = paused.clone();
+        both.owner_paused = Some(true);
+        assert!(!offers_more(&both, &owner), "still paused by its owner");
+        assert!(offers_more(&both, &base));
     }
 
     #[test]

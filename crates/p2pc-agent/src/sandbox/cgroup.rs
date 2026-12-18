@@ -123,6 +123,15 @@ pub trait Cgroups: Send + Sync + 'static {
     fn stats(&self, lease: &LeaseId) -> CgroupStats {
         CgroupStats::read(&self.path(lease))
     }
+    /// `memory.current` of the lease cgroup, in bytes: what the lease uses now (H2 §8.10). `None` when the cgroup is
+    /// gone or the file cannot be read. Blocking, like [`Cgroups::stats`].
+    fn memory_current(&self, lease: &LeaseId) -> Option<u64> {
+        std::fs::read_to_string(self.path(lease).join("memory.current"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
 }
 
 /// Removes the cgroup directory `dir` and every child cgroup in it, depth first.
@@ -421,6 +430,26 @@ mod tests {
             "a removed cgroup reads as zeros"
         );
         cg.remove(&lease()).await.unwrap();
+    }
+
+    /// H2 §8.10 (SI-H2-24): what a lease uses now is its cgroup's `memory.current`; a cgroup that is gone, or a file
+    /// that is not a number, reads as unknown, which the offer counts as 0.
+    #[test]
+    fn memory_current_is_read_from_the_lease_cgroup() {
+        let root = tempfile::tempdir().unwrap();
+        let cg = FsCgroups::new(root.path());
+        let id = lease();
+        assert_eq!(cg.memory_current(&id), None, "no cgroup yet");
+        let dir = cg.path(&id);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(cg.memory_current(&id), None, "no file");
+        fs::write(dir.join("memory.current"), "134217728\n").unwrap();
+        assert_eq!(cg.memory_current(&id), Some(134_217_728));
+        fs::write(dir.join("memory.current"), "max\n").unwrap();
+        assert_eq!(cg.memory_current(&id), None);
+        fs::write(dir.join("memory.current"), "").unwrap();
+        assert_eq!(cg.memory_current(&id), None);
+        assert_eq!(cg.memory_current(&lease()), None, "another lease");
     }
 
     #[test]

@@ -200,6 +200,7 @@ slice is defined in §12). The Linux installers are unchanged.
 | Daily caps | **Changed.** The cap query counts ledger rows by their `charge_day` (the UTC day each slice is charged to) instead of by `jobs.created_at`, plus open reservations, never counting a reservation and the rows written against it twice. A batch slice is charged to its job's creation day, so batch jobs keep H1's numbers exactly. A capped principal's service is charged one UTC day at a time (a daily reservation) instead of by its whole `timeout_s` at creation, and is stopped when the day's cap is reached. | §12 |
 | WSL image | Ships `p2pc-server`; `p2pc-node-run` becomes `p2pc-run` (agent, and hub when enabled); the upgrade carries `/var/lib/p2pc-server` too. | §8.5 |
 | Agent config | Share limits can change at run time (`p2pc-agent share set`), sent as `InventoryUpdate`. | §8.2 |
+| Live capacity (added 2026-12-18, from a real pilot) | Additive: `[share] memory_mode = "available"` (the desktop app's default; H1's fixed share stays the agent's default) offers `min(cap, free memory − reserve)`, sampled every 5 s, and 0 under memory pressure; a node pauses itself on battery (`[share] on_battery`); the capability `live_capacity` with `Inventory.memory_cap_mb`, `memory_limited_by` and `battery_paused`; the lease rejection `memory_unavailable`; the queue codes `node_memory_low` and `node_on_battery`; on WSL2 the app reports Windows' free memory and power through `p2pc-agent host-report`. Running work is never touched; eligibility uses the cap (H1 §8). | §8.10 |
 | MCP server | One new tool, `p2pc_blob_put`, which reads a local file only from one upload directory, never through a symbolic link (SI-H2-21). `p2pc_run` takes blob digests, never local paths. The H1 tools are unchanged. | §7.8 |
 | `install.ps1` | Kept for developers. The app does not call it; `p2pc-wsl` reimplements its install, upgrade and uninstall rules with the same checks and the same state layout, and a parity test pins them (§8.3). | §8.3 |
 | Job devices (added 2026-12-17, from a real pilot) | Additive: `resources.devices` (only `kvm`), the owner's opt-in `[share] devices` (`p2pc-agent share set --devices`), the capability `job_devices` with `Inventory.devices`, placement only on nodes that offer every requested device (`reason_code` `device_not_offered`, error `unsupported_device`), the lease rejection `device_unavailable`, a key's `allowed_devices` (`403 job_device_not_allowed`; never a device principal), and one `--device` argument for the job that asked and no other (H1 §5, §8, §9). The same check on every profile; WSL2 is announced only after AC-H2-15 passes there (O-18). | §11.6 |
@@ -638,6 +639,7 @@ New agent capabilities in `Hello.features`. The hub sends a lease that needs one
 | `blob_inputs` | any job whose `inputs` reference a blob |
 | `leave` | the agent may send `Leave` |
 | `share_update` | the agent applies share changes live (informative; no lease needs it) |
+| `live_capacity` | nothing (informative): with it the agent sends `Inventory.memory_cap_mb`, `memory_limited_by` and `battery_paused` (§8.10, added 2026-12-18) |
 | `approval` | the agent understands `Welcome.pending_approval` and `NodeApproved` (informative: approval is enforced by the scheduler, never by the agent) |
 | `job_devices` | any job with `resources.devices`. The agent declares it whether or not its owner opted in, and sends `Inventory.devices` with it (§11.6, added 2026-12-17) |
 
@@ -934,6 +936,7 @@ The Lease frame limit (1 MiB, H1 §6) still applies to the whole job; blob input
   `no_gpu_node_online` or `no_node_online`.
   `waiting_for_volume_node` comes from the affinity wait above, and `not_accepted` from H1's offer cap. A newer hub may
   add codes: a client shows a code it does not know as "waiting". The web app may word a queued job (§9.4) from it.
+  Live capacity (§8.10, added 2026-12-18) adds `node_memory_low` and `node_on_battery`, and their place in that order.
 
 ### 7.3 Endpoints added
 
@@ -1297,7 +1300,7 @@ output) apply to every new command.
 | 1 | **Welcome** | What P2PC does and does not do, in five lines: it runs only what you start, nothing is visible on your network, you can stop or uninstall at any time, no account, no telemetry. Then one explicit choice with **nothing preselected**: "Check for updates and verify the web app automatically: Yes / No" (§14.1, §9.6; hard rule 6). "Start" stays disabled until the user picks one; Settings has the same toggle. The beta testers' guide asks testers to choose "Yes". | — |
 | 2 | **Checks** | Windows build ≥ 22000 (Windows 10 21H2+ works for H1 but is not supported by the beta app); virtualization on in the firmware; WSL present and ≥ 2.0; WSL default version 2; ≥ 20 GiB free on the profile's drive; NVIDIA driver present (warning only). These are `install.ps1`'s checks (H1 deploy README), same thresholds (its `-MinFreeGB 20` counts in units of 2^30 bytes, so GiB). In the background the node image download starts (§8.3). | 15 s |
 | 2a | **Install WSL** (only if missing or too old) | Explains why, then runs `wsl.exe --install --no-distribution` **elevated** (one UAC prompt) [S6]. If the Virtual Machine Platform had to be enabled (exit 3010 or 1641, or WSL still missing after an install that exited 0), asks for the **one reboot** and registers a `HKCU\…\RunOnce` entry so the app reopens at step 2 after it. | 1-2 min + reboot |
-| 3 | **Share** | Three controls: CPU cores (1 … the WSL VM's processors), RAM (1 GiB … the WSL VM's memory, which WSL caps at 50 % of the host's RAM by default [S7]; the app never edits `.wslconfig`, H1 §9.0), GPU on/off (only if the node reports an offerable GPU), and one "Disk space for P2PC" control, the share `D` for jobs and volumes (disk arithmetic below). A "Keep this PC awake while sharing" switch (§8.6). Meanwhile the image is verified and imported (`wsl --import … --version 2`). | 30-90 s (import < 1 min, H1 deploy README) |
+| 3 | **Share** | Three controls: CPU cores (1 … the WSL VM's processors), RAM (1 GiB … the WSL VM's memory, which WSL caps at 50 % of the host's RAM by default [S7]; the app never edits `.wslconfig`, H1 §9.0) with the switch "Only use memory this PC is not using" (on by default: the app sets `memory_mode = "available"` and the control is its cap, §8.10), GPU on/off (only if the node reports an offerable GPU), and one "Disk space for P2PC" control, the share `D` for jobs and volumes (disk arithmetic below). A "Keep this PC awake while sharing" switch (§8.6) and a "Share on battery" switch (off by default, §8.10). Meanwhile the image is verified and imported (`wsl --import … --version 2`). | 30-90 s (import < 1 min, H1 deploy README) |
 | 4 | **Create or join** | "Create my cloud" (first PC) or "Join my cloud" (§5.4). Create, in this order: computes the hub's blob quota (below), runs `p2pc-server init --owner-device <the app's device NodeId> --label …`, writes the quota into `server.toml`, writes `hub.enabled` and enables and starts the scheduled task (registered disabled until then), names the hub with `PATCH /v1/server {hub_name: "My cloud"}`, makes a join token with `pre_approved: true` over the app's own device connection (so the hub PC's own node is `approved` at once, §5.4), joins the local agent through stdin, and restarts `p2pc-run` so the enrolled agent runs. "Try again" resumes at the sub-step that failed. | 15-30 s |
 | 5 | **Add my phone** | A QR code with a pairing ticket (phone profile, 10 min), the web app URL as text, and "Skip for now". Lists each phone that paired with the code as "Paired: <platform> — not you? Revoke" (§5.3 step 5); once one is paired and not revoked, "Skip for now" reads "Continue". | 30-60 s |
 | — | **Ready** | "Your cloud is ready", the PC list, the phone list, and (hub PC) the sentence of §8.6. | — |
@@ -1376,6 +1379,9 @@ output) apply to every new command.
 
 - **Pause / resume** set `owner_paused` through `p2pc-agent share set --paused true|false` run with `wsl.exe` (§6.1).
   They work on every PC, with or without the hub. The node's existing H1 drain by the API stays separate.
+- **Battery and free memory** (§8.10) are the agent's own: `battery_paused` shows as `paused` with "On battery",
+  and Resume does not end it. The Share controls also run `share set --memory available|fixed` and `--on-battery
+  pause|run`.
 - **Share changes** run `p2pc-agent share set --cpu … --memory-mb … --gpu all|none --disk-mb … --volumes-mb …`. The
   agent validates (never above hardware, H1 §6), writes `agent.toml` atomically and sends `InventoryUpdate` within 10 s.
   Leases already running keep their reservation; lowering the share below what runs only stops new placements.
@@ -1506,6 +1512,111 @@ covers the hub PC's own token.
 - Output from jobs and services shown in the app (logs, chat answers) is untrusted data and is rendered as text
   (§9.5).
 - Logs (`%LOCALAPPDATA%\P2PC\logs`, size-rotated) contain no secret, ticket, invite code or join token (SI-H2-1).
+
+### 8.10 Live capacity (added 2026-12-18, from a real pilot)
+
+A node's memory share is a fixed figure (H1 §8: 75 % of RAM by default). On a personal PC or a laptop the owner uses
+that memory too: with a browser or a game open, the hub still places up to the fixed share there, and the job, or the
+owner's own program, runs out of memory. A real pilot measured a laptop's free memory moving between 3.5 and 4 GiB
+within 20 minutes. Live capacity makes the node offer the memory that is really free, minus a margin for its owner,
+updated within seconds, and pause on battery. **It never touches what runs:** a running lease keeps its reservation
+and its limits, and is never stopped, throttled or killed because of this section; only new placements stop.
+
+- **Two memory modes,** `[share] memory_mode` in `agent.toml`:
+  - `fixed` (the agent's default, H1 unchanged): `offered.memory_mb` is the owner's cap, `share.memory_mb` or the
+    75 % default;
+  - `available`: the offer for new jobs is `min(cap, free − reserve)`, never below 0, rounded down to a multiple of
+    256 MiB, where `cap` is the same owner's cap, `free` is `MemAvailable` (`/proc/meminfo`) plus what the node's
+    running leases use now (the sum of each lease cgroup's `memory.current`, each capped at the lease's reservation;
+    0 when it cannot be read), and `reserve = max(2 GiB, 10 % of MemTotal)`. Adding the leases' use back is what
+    keeps the hub's `free = offered − reservations` (H1 §8) right: a lease's reservation is already counted there, and
+    only the part it has not touched yet is subtracted from what is free.
+
+  The desktop app sets `available` at first run on every PC (§8.2 step 3), so it is the default of the personal PC
+  profile; a Linux node opts in with `p2pc-agent share set --memory available`. `--memory fixed` goes back
+  (there is no `--memory <MiB>` shortcut; an unknown value is an error). In `available` mode `--memory-mb` sets the cap. A share change applies within 10 s, as in §8.4.
+- **Sampling.** Every 5 s the agent reads, through the same seams as its detection (so tests run on a fake `/proc`
+  and `/sys`), the power state (below) and, in `available` mode, `/proc/meminfo`, the lease cgroups and, when it
+  exists, `/proc/pressure/memory`. A failed read keeps the last sample for at most 15 s; after that the offer is 0 (fail
+  closed, never the cap), and doctor says why.
+- **Pressure.** When PSI's `some avg10` is above `share.memory_psi_high` (default 20), the offer is 0 until `some
+  avg10` stays below `share.memory_psi_low` (default 10) for 30 s in a row (`0 < low < high ≤ 100`, else the config
+  is refused). Without `/proc/pressure/memory` (a kernel without PSI) this rule is off, and doctor notes it.
+- **When it is sent.** The offer the hub has is the last one sent. The agent sends an `InventoryUpdate` when its new
+  offer differs from that one by more than `max(512 MiB, 5 % of MemTotal)`, or, for a smaller change, at most once every
+  60 s; never more than one every 5 s, whatever the cause (§8.4's share changes included: a later one waits for the 5 s
+  to pass and carries the latest state). **Hysteresis:** a fall is sent at once; a rise counts only once it has held for
+  30 s (the value used is the lowest sample of the last 30 s), so the offer does not swing with a browser tab. Pressure
+  and battery changes always count as a change.
+- **Battery** (every profile, both memory modes). `[share] on_battery = "pause"` (default) or `"run"`, also `p2pc-agent
+  share set --on-battery pause|run`. While the node has a system battery and no external power, it pauses itself for
+  new jobs: `battery_paused`, separate from the owner's pause (§8.4, `owner_paused`) and from the H1 drain. It is
+  sharing again 60 s after power comes back (60 s with power in a row). Running jobs and services keep running. On
+  native Linux the agent reads `/sys/class/power_supply/*`: a supply of `type` `Battery` whose `scope` is not `Device`
+  (a mouse's or a headset's battery is `Device`) is a system battery; external power is any supply of `type` `Mains`
+  or `USB` (and `USB_*`) with `online` 1; with a system battery and no such supply listed at all, a battery `status`
+  of `Discharging` means no external power. A node with no system battery never pauses for this.
+- **WSL2** (the Windows profile, H1 §9.0). Inside the WSL VM, `MemAvailable` and `/sys/class/power_supply` describe
+  the VM, not Windows: the VM can show free memory while Windows has none, and the agent never uses Windows interop or
+  the Windows filesystem (CONTRIBUTING hard rule 8, H1 §9.0). So the **desktop app** reports the Windows side:
+  - while it runs, every 5 s it reads `GlobalMemoryStatusEx` (total and available physical memory) and
+    `GetSystemPowerStatus` (AC line status, and whether a system battery exists), and writes one JSON line,
+    `{"v":1,"total_mb":…,"available_mb":…,"power":"ac"|"battery"|"no_battery"|"unknown"}`, to the standard input of one
+    long-lived `wsl.exe -d p2pc-node -u root --exec /usr/local/bin/p2pc-agent host-report`, the same way it already runs
+    `p2pc-agent` commands (§8.4); it starts it again with a backoff (1 s doubling to 30 s) when it ends;
+  - `host-report` reads at most 256 bytes per line, refuses anything but exactly those fields with sane values
+    (`available_mb ≤ total_mb ≤ 16 TiB`, a known `power`), stamps each accepted line with the distro's
+    `CLOCK_BOOTTIME`, and replaces `<data_dir>/host-report.json` atomically, mode 0600. It is the only writer;
+  - the agent reads that file without following links, of at most 4 KiB, owned by its own user, and uses it only
+    while it is at most 15 s old on that clock. Then the offer is also bounded by `windows_free − windows_reserve`,
+    computed as above with Windows' figures (`reserve = max(2 GiB, 10 % of Windows' total)`, the leases' use added
+    back), and `power` takes the place of `/sys/class/power_supply`, which the agent does not read on WSL2 (only
+    `battery` pauses the node);
+  - without a fresh report (the app is closed, or not started at sign-in, §8.1) the agent uses the VM's figures alone
+    and does not pause on battery; doctor shows `host_report_stale` with the fix ("keep the P2PC app running"). The
+    report can only **lower** the offer or pause the node: whatever it says, the offer stays within the cap and the
+    VM's own figure, and a process that could forge it (the same Windows user) can already run anything as root in the
+    distro.
+- **Protocol** (H1 §6 "Compatibility"). An agent that implements this section declares the capability `live_capacity`
+  (§6.1, informative: no lease needs it) and, with it, sends three optional `Inventory` fields: `memory_cap_mb` (the
+  owner's cap; at most `memory_mb`, and `offered.memory_mb` at most it) and `memory_limited_by` (what sets
+  `offered.memory_mb` now: `share`, `free_memory`, `windows_free_memory` or `memory_pressure`; an unknown value is read
+  as absent), both only in `available` mode, and `battery_paused` (bool). The hub refuses an inventory that breaks these
+  bounds, as it does for `offered` (H1 §6). An older hub ignores the fields and places by `offered.memory_mb`, which is
+  then simply smaller; an older agent sends none and keeps H1's behaviour.
+- **What the hub learns** is the offer, the cap, one reason and one bool, nothing else (SI-H2-24): no process, no
+  Windows figure, no PSI value, no battery level. The free memory it implies, rounded to 256 MiB, is no more than H1's
+  `Heartbeat.load.mem_used_mb` already carries every 5 s.
+- **Scheduler** (H1 §8). Whether a node could ever fit a job (static eligibility, `no_matching_node`, the `feasible`
+  of `POST /v1/estimate`) uses `memory_cap_mb` when the node sent it, else `offered.memory_mb`; free capacity and best
+  fit use `offered.memory_mb` as today. A node with `battery_paused` is treated as paused by its owner: no new
+  placement. An `InventoryUpdate` re-arms the offer cap (H1 §8) only when it raises an offered figure
+  (`offered.*`, `memory_cap_mb`) or ends a pause (owner or battery) on a node that is not draining; a fall, or a
+  change of `memory_limited_by` alone, only stores the inventory, so frequent updates never start offer storms.
+- **Why a queued job waits** (§7.2) gains two codes: `node_memory_low`, when an eligible node would fit the job by
+  `memory_cap_mb` minus its reservations but not by `offered.memory_mb` minus them (reason: "the PCs that could run it
+  are short of free memory right now; it starts when their owners free some"), and `node_on_battery`, for a node
+  paused only by `battery_paused` (reason: "the PC that could run it is on battery; it starts about a minute after it
+  is plugged in"). Order: after `gpu_busy` or `node_busy` comes `node_memory_low`, then `node_paused` (any node paused
+  by its owner) or else `node_on_battery`, then `no_gpu_node_online` or `no_node_online`. Clients show both as
+  "waiting" until they know them.
+- **Lease acceptance.** In `available` mode the agent takes a fresh sample (`/proc/meminfo`, and PSI, with the host
+  report as last read) and checks the job's memory against that offer minus its own held reservations, not against
+  the offer it last sent. If only memory fails there, it answers `LeaseRejected{reason: "memory_unavailable"}` (a
+  rejected offer, never an attempt; a hub that does not know the reason reads it as a generic rejection, H1 §6) and
+  sends an `InventoryUpdate` as soon as the 5 s rule allows; anything else that does not fit stays
+  `insufficient_capacity`. While `battery_paused`, it answers `draining`, as for the owner's pause. The hub places the
+  job again as for any rejected offer (H1 §8: the same node is not offered it again for 60 s).
+- **Where it shows.** `p2pc-agent doctor` and `p2pc-agent status --json` show, locally, the mode, the cap, the offer
+  now, `memory_limited_by`, the reserve, `MemAvailable`, PSI and its state, the power state and, on WSL2, the host
+  report's age; doctor's notes are `psi_unavailable`, `meminfo_unreadable` and `host_report_stale`, none of them
+  blocking. `p2pc machines` (and MCP `p2pc_machines`) shows each node's offered memory with its reason
+  ("6.5 GiB of 12 GiB, free memory") and "paused: on battery" apart from "paused". The desktop app shows the
+  `paused` state of §8.4 with "On battery" when only `battery_paused` holds; its Resume does not override it (Settings
+  has "Share on battery"). The SDK's `Inventory` model and the OpenAPI document gain the three fields.
+- **Docs.** `deploy/README.md`: the two memory modes and `--on-battery` for a Linux node; `docs/cli.md`: `p2pc
+  machines`' memory column and the two queue codes; the beta testers' guide: that the app must stay running to follow
+  Windows' free memory and to pause on battery. Tests: SI-H2-24. Acceptance: AC-H2-16, AC-H2-17.
 
 ## 9. Web app (phone and any browser)
 
@@ -2325,6 +2436,7 @@ H1's SI-1 to SI-13 stay in force and keep their tests.
 | SI-H2-21 | The MCP tool `p2pc_blob_put` reads only regular, non-hidden files inside the configured upload directory, of at most `max_blob_mb`, through no symbolic link in any component, from one descriptor (§7.8). `p2pc mcp` creates the directory 0700 and refuses an unsafe one. Tests (each refused with `path_not_allowed` and nothing uploaded): `../` traversal and a `..` component in the middle; an absolute path outside the directory (`/etc/passwd`, the CLI's credentials file); a symbolic link inside the directory to a file outside it, one to a directory outside it used as a middle component, and the upload directory itself replaced by a link; a hidden file and a file under a hidden directory; a FIFO (the call does not block), a socket and a device node; a sparse file over `max_blob_mb`; a file that grows during the upload. Start-up tests: an upload directory with group or other access, one that is the home directory, and one that contains the credentials directory are refused. |
 | SI-H2-22 | The desktop app's web app verification (§9.6) accepts a deployed build only with a manifest signed by the release key and a `web_version` at or above its persisted high-water mark, which starts at its own release's web build version and never goes down; a newer valid build is a notice, never the tampering warning. Tests with test-signed fixtures: the app's own build (verified); a newer valid build (verified, a notice, the mark rises); then the previous build, validly signed (the rollback warning, also after an app restart); a missing manifest, a bad signature and a manifest signed with another key (the unsigned warning offering a self-hosted copy; "Not verified: self-built copy" when `web_app_origin` is not the official origin); a valid manifest with one changed file (the red tampering warning); a valid build whose `min_hub_version` is above the local hub (the update-the-hub notice). |
 | SI-H2-23 | A job gets a host device only when it asked for it, its principal may ask for it and its node offers it (§11.6, added 2026-12-17): each requested name maps to one fixed argument and the agent passes no other device; a node offers a device only once its owner listed it and while its check passes; the hub places a device job only on a node that declared `job_devices` and offers every requested name; a key asks only with `admin` or a matching `allowed_devices`, and a device principal never does. Tests: golden argv with and without `resources.devices` (without it, unchanged byte for byte); `POST /v1/jobs` and `POST /v1/estimate` with an unknown name, a path such as `/dev/sda`, a name twice and five names get `422` and create nothing; a non-`admin` key without `kvm` in `allowed_devices`, and a device principal, an `admin` one included, get `403 job_device_not_allowed`, while an `admin` key and a key that lists `kvm` pass; creating or revoking a key whose `allowed_devices` name a device the caller may not ask for gets `403 escalation_denied`, and `allowed_devices` on an `admin` key gets `422`; a scheduler property test never places a device job on a node without the capability or without the device, and `device_not_offered` is the reason when only such nodes exist; the agent answers `invalid_job` to an unknown name and `device_unavailable` to a device it does not offer (not listed, `/dev/kvm` missing, a symbolic link, a block device, a group-only mode, runsc), and starts nothing; on a real node opted in to `kvm`, a job without the request finds no `/dev/kvm`; a `devices` default in a test `containers.conf` fails doctor and makes the sandbox not ready. |
+| SI-H2-24 | Live capacity (§8.10, added 2026-12-18) only stops new placements, and tells the hub only the offer and why. No lease is cancelled, killed or throttled, nor are its limits changed, because the offer fell, the node went on battery or a host report arrived; the offer never exceeds the owner's cap or `free − reserve` from the node's own figures, whatever a host report says; an `InventoryUpdate` carries nothing of it beyond `offered`, `memory_cap_mb`, `memory_limited_by` and `battery_paused`. Tests: a property test over sequences of fake `/proc/meminfo`, PSI, lease-cgroup and `power_supply` samples and host reports checks the offer bound, the 5 s minimum spacing, the hysteresis and the pressure and battery rules, and that the executor got no cancel and no limit change; `host-report` refuses an over-long line, a line that is not JSON, an extra or missing field, a negative or oversized number, `available_mb > total_mb` and an unknown `power`; the agent ignores a report older than 15 s, a symbolic link, a file over 4 KiB and one owned by another user; a golden `InventoryUpdate` of a fake node in `available` mode, under pressure and on battery, holds only those fields; with `memory_mode = "fixed"` and no battery, `Hello` and `InventoryUpdate` are what they were before §8.10 apart from the capability and `battery_paused: false`. |
 
 ### 15.2 Threat model additions
 
@@ -2375,6 +2487,8 @@ Chrome, on 4G/5G with Wi-Fi off; (e) a Linux machine on the same LAN for scans. 
 | AC-H2-13 | Relays: the phone reaches the hub through our own HTTP-mode relay and through n0's; with the production relay map (§10.3) a job with egress on a WSL2 node opens the egress gate and downloads a model. | **Scripted** (from E12) + manual (phone). |
 | AC-H2-14 | Docs: a beta tester guide (install with SmartScreen, the first-run choice on automatic checks, where it asks testers to choose "Yes", the possible Windows firewall prompt, share, pair, chat, transcribe, uninstall), a self-hosting guide (relay and web app), and updated `SECURITY.md` and residual risks let a tester do AC-H2-1 to AC-H2-5 without help. | Manual: one tester who did not build it. |
 | AC-H2-15 | Job devices (§11.6, added 2026-12-17): on a native Linux node with hardware virtualization, opted in to `kvm`, a job run with `--device kvm` opens `/dev/kvm` read-write and gets 12 from `KVM_GET_API_VERSION` (the version the pilot's emulator reported), and the same job without `--device kvm` finds no `/dev/kvm`. After `p2pc-agent share set --devices none` on that node, with no other node offering `kvm`, `p2pc estimate --device kvm` is not feasible and a new `--device kvm` job stays `queued` with `reason_code` `device_not_offered`; turning `kvm` on again runs it within 30 s. | **Scripted**. |
+| AC-H2-16 | Live capacity on a fake node (§8.10, added 2026-12-18): an agent in `available` mode whose `/proc` and `/sys` are a test directory, joined to a test hub. Lowering `MemAvailable` by 4 GiB lowers `offered.memory_mb` in `GET /v1/nodes/{id}` within 10 s with `memory_limited_by` `free_memory`; a job that no longer fits stays `queued` with `reason_code` `node_memory_low` while a running job keeps running and ends `succeeded`; raising `MemAvailable` back places the job within 45 s. PSI `some avg10` 25 makes the offer 0 (`memory_pressure`) within 10 s, and 9 for 30 s brings it back. A system battery with no external power sets `battery_paused` within 10 s, a new job waits with `node_on_battery` and a running one finishes; with power back, the job is placed 60-75 s later. A lease that arrives just after `MemAvailable` fell is answered `memory_unavailable`, and no attempt is counted. With `memory_mode = "fixed"` none of this changes the offer. | **Scripted**: an integration test that the module runs by name. |
+| AC-H2-17 | Live capacity on real nodes (§8.10): on a native Linux test node in `available` mode and idle, a memory balloon outside P2PC that takes half its offer lowers `offered.memory_mb` in `GET /v1/nodes/{id}` within 15 s (`free_memory`); the hub stops placing there jobs that no longer fit (they wait with `node_memory_low`, or run on another node), and a job already running there ends `succeeded`; freeing the balloon raises the offer within 45 s. On the Windows test PC, with the app running, a balloon on the Windows side does the same within 15 s with `windows_free_memory`; on a Windows laptop, unplugging it sets `battery_paused` within 15 s and plugging it in clears it within 75 s. | **Scripted** (Linux node, the balloon over the lab's SSH) + manual (Windows test PC and laptop). |
 
 Checked against the limits: a 30 MB audio file is well under `max_blob_mb` (2 GiB) and the template's `disk_mb`
 (4 GiB); with the §8.2 formula the default 90 GiB disk share gives jobs `min(50 GiB, 90 GiB / 2)` = 45 GiB and volumes
@@ -2484,6 +2598,7 @@ T2-14 and must land before T2-15. The desktop lane (T2-40 → T2-45) is about 14
 | O-16 | Putting the two proposed hard-rule exceptions of §4.3 in force: persistent volumes (ADR-015) and inbound iroh connections on the hub PC (ADR-016, §10.5). | Architect | **Closed (2026-11-11).** The architect accepted this spec after E11 part 1 (2026-11-10, §18 E11: an Ollama GPU service ran in the WSL2 node distro under Podman 4.9.3 with `--userns=auto`, `--cap-drop=all`, `no-new-privileges` and a CDI GPU, and `:U` did not follow a planted symlink to a root-owned file outside the volume). One separate change ("docs: put the H2 hard-rule exceptions in force (O-16)") amended CONTRIBUTING hard rule 3 and H1 §9's "Never" line, and hard rule 4 and H1 §10, together, and marked ADR-015 and ADR-016 Accepted; T2-22, T2-11, T2-41, T2-43 and T2-44 are no longer blocked by it (§17). The invite-listener clause of the listening exception is subject to E10, whose invite-listener check passed on 2026-12-05 (§18, E10 part 1). If that check fails in any later run, that clause lapses until one reviewed change amends hard rule 4, H1 §10 and ADR-016 together. A joining-PC listener with an IP transport is never covered. E11 part 2a (2026-11-12, done) showed that `:U` re-owns no target outside the volume, through links to a file and to a directory and across a remount, and that `:idmap` is not usable there, so `:U` stays; T2-22 and T2-50 wait on nothing more from E11. E11 part 2b runs after T2-22 as part of T2-60 and is a precondition of nothing. |
 | O-17 | Loopback path from the app to its hub (§10.1). | Architect | H3, after a reviewed change of §4.3 and ADR-016. |
 | O-18 | Job devices on WSL2 (§11.6): run AC-H2-15 on a real WSL2 node (Windows 11, nested virtualization), with `/dev/kvm` set to 0666 by a boot step in the node distro. | Architect | The architect runs it on a test machine (added 2026-12-17). It does not block the merge for native Linux; the release notes list WSL2 only after it passes. |
+| O-19 | Live capacity on WSL2 while the desktop app is closed (§8.10): only the app reports Windows' free memory and power; the scheduled task (H1 §9.0) could start a small reporter too. Not verified yet: whether the WSL2 kernel has `/proc/pressure/memory`. | Architect | The VM's figures alone and no battery pause while the app is closed (added 2026-12-18); AC-H2-17's Windows part checks the rest. |
 
 ## 19. Sources
 

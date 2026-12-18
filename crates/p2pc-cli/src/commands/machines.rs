@@ -3,7 +3,7 @@
 //! `machines`: list, show, drain, resume and remove. Machines are addressed by name or by ID.
 
 use p2pc_client::{Client, ListParams, fetch_all};
-use p2pc_proto::api::{MAX_PAGE_LIMIT, Node, NodeState};
+use p2pc_proto::api::{Inventory, MAX_PAGE_LIMIT, MemoryLimitedBy, Node, NodeState};
 use p2pc_proto::ids::NodeId;
 use time::OffsetDateTime;
 
@@ -56,17 +56,54 @@ async fn list(ctx: &mut Ctx<'_, '_>) -> Result<u8, CliError> {
     Ok(0)
 }
 
-/// `online` or `offline`, then `(draining)`, `(paused)` (the owner paused sharing: `inventory.owner_paused`) or both.
+/// `online` or `offline`, then in brackets what keeps new jobs away: `draining`, `paused` (the owner paused sharing:
+/// `inventory.owner_paused`) and the battery (`inventory.battery_paused`, H2 §8.10), which reads `paused: on battery`
+/// on its own and `on battery` beside the owner's pause.
 fn node_state(node: &Node) -> String {
     let state = match node.state {
         NodeState::Online => "online",
         NodeState::Offline => "offline",
     };
-    match (node.draining, node.inventory.is_owner_paused()) {
-        (false, false) => state.to_string(),
-        (true, false) => format!("{state} (draining)"),
-        (false, true) => format!("{state} (paused)"),
-        (true, true) => format!("{state} (draining, paused)"),
+    let (paused, on_battery) = (
+        node.inventory.is_owner_paused(),
+        node.inventory.battery_paused == Some(true),
+    );
+    let mut notes = Vec::new();
+    if node.draining {
+        notes.push("draining");
+    }
+    match (paused, on_battery) {
+        (true, true) => notes.extend(["paused", "on battery"]),
+        (true, false) => notes.push("paused"),
+        (false, true) => notes.push("paused: on battery"),
+        (false, false) => {}
+    }
+    if notes.is_empty() {
+        state.to_string()
+    } else {
+        format!("{state} ({})", notes.join(", "))
+    }
+}
+
+/// What limits the memory offer of a node that follows its free memory, in words.
+const fn limited_by(why: MemoryLimitedBy) -> &'static str {
+    match why {
+        MemoryLimitedBy::Share => "share",
+        MemoryLimitedBy::FreeMemory => "free memory",
+        MemoryLimitedBy::WindowsFreeMemory => "Windows free memory",
+        MemoryLimitedBy::MemoryPressure => "memory pressure",
+    }
+}
+
+/// The memory a node offers now (H2 §8.10 "Where it shows"). A node that follows its free memory sent its cap:
+/// "6.5 GiB of 12 GiB, free memory" (the reason is left out when this version does not know it). Any other node
+/// offers a fixed share: "8 GiB".
+fn offered_memory(inv: &Inventory) -> String {
+    let offered = fmt_mib(inv.offered.memory_mb);
+    match (inv.memory_cap_mb, inv.memory_limited_by) {
+        (Some(cap), Some(why)) => format!("{offered} of {}, {}", fmt_mib(cap), limited_by(why)),
+        (Some(cap), None) => format!("{offered} of {}", fmt_mib(cap)),
+        (None, _) => offered,
     }
 }
 
@@ -92,7 +129,7 @@ fn node_table(nodes: &[Node], now: OffsetDateTime) -> Table {
             wire_name(&n.approval),
             wire_name(&n.inventory.platform),
             format!("{}/{}", fmt_cpu(free.cpu), fmt_cpu(offered.cpu)),
-            format!("{}/{}", fmt_mib(free.memory_mb), fmt_mib(offered.memory_mb)),
+            format!("{}/{}", fmt_mib(free.memory_mb), offered_memory(&n.inventory)),
             format!("{}/{}", free.gpu, offered.gpu),
             crate::job_devices::fmt_offered(&n.inventory.devices, "-"),
             n.last_seen.map_or_else(|| "never".to_string(), |at| fmt_age(now, at)),
@@ -193,6 +230,10 @@ fn node_details(n: &Node, now: OffsetDateTime) -> String {
             ),
         ),
     ];
+    // Only for a node that follows its free memory (H2 §8.10): what it offers of its cap, and why.
+    if inv.memory_cap_mb.is_some() {
+        rows.push(("memory offered", offered_memory(inv)));
+    }
     for gpu in &inv.gpus {
         let vram = gpu.vram_mb.map_or_else(|| "unknown memory".to_string(), fmt_mib);
         rows.push(("gpu", format!("{}, {vram}, driver {}", gpu.name, gpu.driver_version)));

@@ -528,6 +528,7 @@ def test_enums_match_openapi(schemas: dict[str, Any]) -> None:
     assert set(m.SETUP_STATES) == api_enum(schemas, "SetupState")
     assert set(m.SETUP_FAILURES) == api_enum(schemas, "SetupFailure")
     assert set(m.NODE_APPROVALS) == api_enum(schemas, "NodeApproval")
+    assert set(m.MEMORY_LIMITED_BY) == api_enum(schemas, "MemoryLimitedBy")
     assert set(m.TEMPLATE_UIS) == api_enum(schemas, "TemplateUi")
     assert set(m.GPU_REQUIREMENTS) == api_enum(schemas, "GpuRequirement")
 

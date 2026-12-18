@@ -14,6 +14,7 @@ interrupted (the partial report is still written).
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import subprocess
 import sys
@@ -65,6 +66,19 @@ def _parser() -> argparse.ArgumentParser:
         "the harness then turns the node's kvm on, off and on again and runs jobs through the hub of P2PC_SERVER",
     )
     p.add_argument(
+        "--live-node",
+        metavar="NODE_ID",
+        help="AC-H2-17: the ID (node_…) of a native Linux test node that is idle and in available mode; with "
+        "--live-node-shell the harness holds half of its offered memory in a balloon and watches the offer and two "
+        "jobs through the hub of P2PC_SERVER",
+    )
+    p.add_argument(
+        "--live-node-shell",
+        metavar="COMMAND",
+        help="AC-H2-17: the command that runs a command line on the node of --live-node, for example the lab's SSH "
+        "('ssh -o BatchMode=yes lab-node'); the balloon is a python3 one-liner run through it, outside P2PC",
+    )
+    p.add_argument(
         "--no-cargo", action="store_true", help="do not run the workspace's tests (AC-H2-11 and the criteria that use them)"
     )
     p.add_argument(
@@ -98,8 +112,12 @@ def _check_relay(value: str) -> str | None:
     return None
 
 
+_NODE_ID_RE = re.compile(r"node_[0-9A-HJKMNP-TV-Z]{26}")
+
+
 def _split_command(value: str) -> list[str] | None:
-    """``--kvm-agent`` as an argv (it is never run through a shell), or None when it is not a command."""
+    """``--kvm-agent`` or ``--live-node-shell`` as an argv (it is never run through a shell here), or None when it
+    is not a command."""
     try:
         return shlex.split(value) or None
     except ValueError:
@@ -168,6 +186,15 @@ def main(argv: list[str] | None = None, *, loader: Callable[[], list] = h2criter
         kvm_agent = _split_command(args.kvm_agent)
         if kvm_agent is None:
             problems.append("--kvm-agent: a command, for example 'sudo -n runuser -u p2pc -- /usr/local/bin/p2pc-agent'")
+    live_node_shell = None
+    if (args.live_node is None) != (args.live_node_shell is None):
+        problems.append("--live-node and --live-node-shell go together: the node's ID and the command that reaches it")
+    elif args.live_node is not None:
+        if not _NODE_ID_RE.fullmatch(args.live_node):
+            problems.append("--live-node: the node's ID (node_…), as `p2pc machines` prints it")
+        live_node_shell = _split_command(args.live_node_shell)
+        if live_node_shell is None:
+            problems.append("--live-node-shell: a command, for example 'ssh -o BatchMode=yes lab-node' (see --live-node)")
     ids = [m.ID for m in mods]
     selected = mods
     if args.only is not None:
@@ -198,6 +225,8 @@ def main(argv: list[str] | None = None, *, loader: Callable[[], list] = h2criter
         h1_cli=args.h1_cli,
         h1_sdk=args.h1_sdk,
         kvm_agent=kvm_agent,
+        live_node=args.live_node,
+        live_node_shell=live_node_shell,
         cargo=not args.no_cargo,
         include_ignored=args.include_ignored,
     )
@@ -220,6 +249,7 @@ def main(argv: list[str] | None = None, *, loader: Callable[[], list] = h2criter
         "h1_cli": bool(args.h1_cli),
         "h1_sdk": bool(args.h1_sdk),
         "kvm_agent": bool(kvm_agent),
+        "live_node": bool(live_node_shell),
         "cargo": options.cargo,
         "include_ignored": options.include_ignored,
     }

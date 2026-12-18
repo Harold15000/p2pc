@@ -46,6 +46,111 @@ pub fn meminfo_total_mb(text: &str) -> Option<u64> {
     Some(kib / 1024)
 }
 
+/// The two figures of `/proc/meminfo` the live memory offer is computed from (H2 §8.10), in MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemInfo {
+    /// `MemTotal`.
+    pub total_mb: u64,
+    /// `MemAvailable`: what new work can use without swapping, as the kernel estimates it.
+    pub available_mb: u64,
+}
+
+/// `MemTotal` and `MemAvailable` from `/proc/meminfo`. `None` unless both are there and make sense (some memory, and
+/// no more available than there is): the caller fails closed, it never guesses a figure.
+#[must_use]
+pub fn meminfo(text: &str) -> Option<MemInfo> {
+    let kib = |name: &str| -> Option<u64> {
+        let (_, v) = text.lines().filter_map(key_value).find(|(k, _)| *k == name)?;
+        v.strip_suffix("kB").unwrap_or(v).trim().parse().ok()
+    };
+    let (total, available) = (kib("MemTotal")?, kib("MemAvailable")?);
+    (total > 0 && available <= total).then_some(MemInfo {
+        total_mb: total / 1024,
+        available_mb: available / 1024,
+    })
+}
+
+/// `some avg10` from `/proc/pressure/memory` (PSI, H2 §8.10): the share of the last 10 s in which some task waited
+/// for memory, 0 to 100. `None` when the line or the field is missing or is not such a number.
+#[must_use]
+pub fn psi_some_avg10(text: &str) -> Option<f64> {
+    let mut words = text
+        .lines()
+        .map(str::split_whitespace)
+        .find_map(|mut w| (w.next() == Some("some")).then_some(w))?;
+    let value: f64 = words.find_map(|w| w.strip_prefix("avg10="))?.parse().ok()?;
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
+}
+
+/// One entry of `/sys/class/power_supply` (H2 §8.10 "Battery").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerSupply {
+    /// Its `type`: `Battery`, `Mains`, `USB`, `USB_C`, `UPS`…
+    pub kind: String,
+    /// Its `scope`, when it has one: `Device` is the battery of a mouse or a headset, not the machine's.
+    pub scope: Option<String>,
+    /// Its `online`, when it reads as 0 or 1.
+    pub online: Option<bool>,
+    /// Its `status`: `Charging`, `Discharging`, `Full`…
+    pub status: Option<String>,
+}
+
+impl PowerSupply {
+    /// From the contents of the entry's files (`None`: the file is missing or unreadable).
+    #[must_use]
+    pub fn from_files(kind: &str, scope: Option<&str>, online: Option<&str>, status: Option<&str>) -> Self {
+        Self {
+            kind: kind.trim().to_string(),
+            scope: scope.map(|s| s.trim().to_string()),
+            online: online.and_then(|o| match o.trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            }),
+            status: status.map(|s| s.trim().to_string()),
+        }
+    }
+
+    /// A battery of the machine itself.
+    fn is_system_battery(&self) -> bool {
+        self.kind == "Battery" && self.scope.as_deref() != Some("Device")
+    }
+
+    /// A supply that brings power from outside: `Mains`, `USB` and the `USB_*` kinds.
+    fn is_external(&self) -> bool {
+        self.kind == "Mains" || self.kind == "USB" || self.kind.starts_with("USB_")
+    }
+}
+
+/// Where a node's power comes from, as far as the battery rule cares (H2 §8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    /// No system battery: the node never pauses for this.
+    NoBattery,
+    /// A system battery, and external power.
+    External,
+    /// A system battery and no external power.
+    Battery,
+}
+
+/// The battery rule of H2 §8.10 over the entries of `/sys/class/power_supply`: a supply of type `Battery` whose scope
+/// is not `Device` is a system battery; external power is any `Mains`, `USB` or `USB_*` supply with `online` 1; with a
+/// system battery and no such supply listed at all, a battery `status` of `Discharging` means no external power.
+#[must_use]
+pub fn power(supplies: &[PowerSupply]) -> Power {
+    let mut batteries = supplies.iter().filter(|s| s.is_system_battery()).peekable();
+    if batteries.peek().is_none() {
+        return Power::NoBattery;
+    }
+    let mut external = supplies.iter().filter(|s| s.is_external()).peekable();
+    let on_battery = if external.peek().is_some() {
+        !external.any(|s| s.online == Some(true))
+    } else {
+        batteries.any(|b| b.status.as_deref() == Some("Discharging"))
+    };
+    if on_battery { Power::Battery } else { Power::External }
+}
+
 fn unquote(v: &str) -> &str {
     let v = v.trim();
     for q in ['"', '\''] {
@@ -828,5 +933,146 @@ mod tests {
             ["cpuset", "cpu", "io", "memory", "pids"]
         );
         assert!(controller_words("\n").is_empty());
+    }
+
+    /// H2 §8.10 (SI-H2-24): the two figures of `/proc/meminfo` the live offer is computed from.
+    #[test]
+    fn meminfo_gives_the_total_and_what_is_available() {
+        let text =
+            "MemTotal:       16303428 kB\nMemFree:          812340 kB\nMemAvailable:    9437184 kB\nBuffers: 1 kB\n";
+        assert_eq!(
+            meminfo(text),
+            Some(MemInfo {
+                total_mb: 15_921,
+                available_mb: 9216
+            })
+        );
+        // Both are needed, and neither is guessed: a kernel without `MemAvailable`, a cut file, a field that is not a
+        // number, more available than there is.
+        for bad in [
+            "",
+            "MemTotal: 16303428 kB\n",
+            "MemAvailable: 9437184 kB\n",
+            "MemTotal: lots kB\nMemAvailable: 9437184 kB\n",
+            "MemTotal: 16303428 kB\nMemAvailable: -5 kB\n",
+            "MemTotal: 1024 kB\nMemAvailable: 2048 kB\n",
+            "MemTotal: 0 kB\nMemAvailable: 0 kB\n",
+        ] {
+            assert_eq!(meminfo(bad), None, "{bad:?}");
+        }
+    }
+
+    /// H2 §8.10: PSI's `some avg10` of `/proc/pressure/memory`.
+    #[test]
+    fn psi_gives_some_avg10() {
+        let text =
+            "some avg10=25.31 avg60=4.10 avg300=1.02 total=123456\nfull avg10=3.00 avg60=0.50 avg300=0.10 total=4567\n";
+        assert_eq!(psi_some_avg10(text), Some(25.31));
+        assert_eq!(
+            psi_some_avg10("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+            Some(0.0)
+        );
+        assert_eq!(
+            psi_some_avg10("full avg10=1.00 avg60=0.00 avg300=0.00 total=0\nsome avg300=1.00 avg10=9.00\n"),
+            Some(9.0)
+        );
+        for bad in [
+            "",
+            "full avg10=3.00 avg60=0.50 avg300=0.10 total=4567\n",
+            "some avg60=4.10\n",
+            "some avg10=high\n",
+            "some avg10=nan\n",
+            "some avg10=-1.00\n",
+            "some avg10=100.01\n",
+            "something avg10=1.00\n",
+        ] {
+            assert_eq!(psi_some_avg10(bad), None, "{bad:?}");
+        }
+    }
+
+    fn supply(kind: &str, scope: Option<&str>, online: Option<&str>, status: Option<&str>) -> PowerSupply {
+        PowerSupply::from_files(kind, scope, online, status)
+    }
+
+    /// H2 §8.10 "Battery": which `/sys/class/power_supply` entries make a system battery, which are external power,
+    /// and what a battery's own status says when no supply is listed.
+    #[test]
+    fn power_supplies_tell_a_node_on_battery_from_one_with_power() {
+        let battery = |status: &str| supply("Battery\n", None, None, Some(status));
+        let mains = |online: &str| supply("Mains\n", None, Some(online), None);
+        // No battery at all (a desktop, a server, a VM): never on battery, whatever else is listed.
+        assert_eq!(power(&[]), Power::NoBattery);
+        assert_eq!(power(&[mains("0\n")]), Power::NoBattery);
+        assert_eq!(
+            power(&[supply("UPS", None, Some("1"), Some("Discharging"))]),
+            Power::NoBattery
+        );
+        // A mouse's or a headset's battery is `Device`: not the system's.
+        let mouse = supply("Battery", Some("Device\n"), None, Some("Discharging\n"));
+        assert_eq!(power(std::slice::from_ref(&mouse)), Power::NoBattery);
+        assert_eq!(power(&[mouse.clone(), mains("0")]), Power::NoBattery);
+        // A laptop: the mains adapter decides.
+        assert_eq!(power(&[battery("Discharging\n"), mains("1\n")]), Power::External);
+        assert_eq!(power(&[battery("Charging\n"), mains("0\n")]), Power::Battery);
+        assert_eq!(power(&[battery("Full"), mains("0"), mouse.clone()]), Power::Battery);
+        assert_eq!(
+            power(&[supply("Battery", Some("System"), None, Some("Full")), mains("0")]),
+            Power::Battery
+        );
+        // USB power counts, in every flavour; one supply online is enough.
+        for usb in ["USB", "USB_C", "USB_PD", "USB_DCP", "USB_PD_DRP"] {
+            assert_eq!(
+                power(&[battery("Discharging"), supply(usb, None, Some("1"), None)]),
+                Power::External,
+                "{usb}"
+            );
+            assert_eq!(
+                power(&[battery("Charging"), supply(usb, None, Some("0"), None)]),
+                Power::Battery,
+                "{usb}"
+            );
+        }
+        assert_eq!(
+            power(&[
+                battery("Discharging"),
+                mains("0"),
+                supply("USB_C", None, Some("1"), None)
+            ]),
+            Power::External
+        );
+        // A supply whose `online` cannot be read is listed, and not known to give power.
+        assert_eq!(
+            power(&[battery("Full"), supply("Mains", None, None, None)]),
+            Power::Battery
+        );
+        assert_eq!(power(&[battery("Full"), mains("yes")]), Power::Battery);
+        // No supply listed at all: only `Discharging` means no external power.
+        assert_eq!(power(&[battery("Discharging\n")]), Power::Battery);
+        for status in ["Charging", "Full", "Not charging", "Unknown", ""] {
+            assert_eq!(power(&[battery(status)]), Power::External, "{status:?}");
+        }
+        assert_eq!(
+            power(&[supply("Battery", None, None, None)]),
+            Power::External,
+            "no status file"
+        );
+        assert_eq!(
+            power(&[battery("Full"), battery("Discharging")]),
+            Power::Battery,
+            "two batteries, one in use"
+        );
+        // Other kinds of supply (a wireless pad) are not what the rule names.
+        assert_eq!(
+            power(&[battery("Discharging"), supply("Wireless", None, Some("1"), None)]),
+            Power::Battery
+        );
+        assert_eq!(
+            power(&[battery("Charging"), supply("Wireless", None, Some("1"), None)]),
+            Power::External
+        );
+        assert_eq!(
+            power(&[battery("Discharging"), supply("USBX", None, Some("1"), None)]),
+            Power::Battery
+        );
     }
 }
