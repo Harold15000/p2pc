@@ -260,6 +260,12 @@ impl Core {
         self.live.as_ref()
     }
 
+    /// The last look of the status poll read the agent's status, from a distro that runs, and the state has not left
+    /// `sharing`, `paused` or `attention` since: [`Self::live`] is what the agent says now, not what it said before.
+    pub fn status_read(&self) -> bool {
+        self.node_read
+    }
+
     /// Whether the host reporter (§8.10 "WSL2", [`crate::host_report`]) may run now: first run has finished, the
     /// state is `sharing`, `paused` or `attention` (not after a final error), no action holds the slot (a control, a
     /// share change, a join or a restart of the node), the last look read the agent's status, and that agent has live

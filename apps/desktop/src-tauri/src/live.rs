@@ -16,6 +16,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::core::CommandError;
+
 /// `share.memory_mode` (§8.10 "Two memory modes").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -233,6 +235,21 @@ pub struct UpgradeFacts<'a> {
     pub recorded: Option<MemoryMode>,
     /// The agent's live capacity from its status. `None`: an agent from before §8.10, or not read yet.
     pub live: Option<&'a LiveCapacity>,
+    /// The app's last look read the agent's status (the distro runs, and `live` is what it says now), not one kept
+    /// from an earlier look ([`crate::core::Core::status_read`]).
+    pub fresh: bool,
+}
+
+/// What came of an attempt ([`MemoryUpgrade::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeOutcome {
+    /// The agent took it: the settings flag is written.
+    Done,
+    /// It did not run now (another action held the slot, or the state does not permit it): the next look tries
+    /// again.
+    TryLater,
+    /// The command ran and failed: the next start of the app tries again.
+    Failed,
 }
 
 /// The one-time switch: at most one attempt per start of the app, until one succeeds.
@@ -244,7 +261,8 @@ pub struct MemoryUpgrade {
 impl MemoryUpgrade {
     /// What to do now.
     pub fn step(&self, facts: UpgradeFacts<'_>) -> UpgradeStep {
-        if facts.done || !facts.finished {
+        // Only from a status read now: a `live` kept from an earlier look may be from before a stop or an upgrade.
+        if facts.done || !facts.finished || !facts.fresh {
             return UpgradeStep::Nothing;
         }
         // An old agent has no `--memory`: skipped, and tried again once it has one (after an image upgrade).
@@ -260,9 +278,19 @@ impl MemoryUpgrade {
         UpgradeStep::Run
     }
 
-    /// The attempt of this start failed: the next start tries again.
-    pub fn failed(&mut self) {
-        self.tried = true;
+    /// What came of an attempt: `ran` is `run_reserved`'s answer (its own error: the slot or the state refused)
+    /// around `Setup::switch_to_available_memory`'s. Only a command that ran and failed waits for the next start;
+    /// `Busy` (the slot, or first run's own lock) and `NotAllowed` (the state, or a status that is no longer fresh)
+    /// are tried again at the next look.
+    pub fn settle(&mut self, ran: Result<Result<(), CommandError>, CommandError>) -> UpgradeOutcome {
+        match ran {
+            Ok(Ok(())) => UpgradeOutcome::Done,
+            Err(_) | Ok(Err(CommandError::Busy | CommandError::NotAllowed)) => UpgradeOutcome::TryLater,
+            Ok(Err(_)) => {
+                self.tried = true;
+                UpgradeOutcome::Failed
+            }
+        }
     }
 }
 
@@ -452,6 +480,7 @@ mod tests {
             finished: true,
             recorded: None,
             live,
+            fresh: true,
         }
     }
 
@@ -489,7 +518,7 @@ mod tests {
         let fixed = agent(MemoryMode::Fixed);
         let mut upgrade = MemoryUpgrade::default();
         assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Run);
-        upgrade.failed();
+        assert_eq!(upgrade.settle(Ok(Err(CommandError::Failed))), UpgradeOutcome::Failed);
         assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Nothing);
         // The next start of the app.
         let next_start = MemoryUpgrade::default();
@@ -510,5 +539,38 @@ mod tests {
             UpgradeStep::Record
         );
         assert_eq!(upgrade.step(facts(Some(&available))), UpgradeStep::Record);
+    }
+
+    #[test]
+    fn the_switch_runs_only_from_a_status_read_now() {
+        let fixed = agent(MemoryMode::Fixed);
+        let available = agent(MemoryMode::Available);
+        let upgrade = MemoryUpgrade::default();
+        // A `live` kept from an earlier look (the distro stopped since, or the look could not read the status):
+        // nothing runs and nothing is recorded from it.
+        for live in [&fixed, &available] {
+            let stale = UpgradeFacts {
+                fresh: false,
+                ..facts(Some(live))
+            };
+            assert_eq!(upgrade.step(stale), UpgradeStep::Nothing);
+        }
+        assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Run);
+    }
+
+    #[test]
+    fn a_busy_slot_or_a_state_that_does_not_permit_it_is_tried_again_at_the_next_look() {
+        let fixed = agent(MemoryMode::Fixed);
+        let mut upgrade = MemoryUpgrade::default();
+        for not_now in [
+            Err(CommandError::Busy),
+            Err(CommandError::NotAllowed),
+            Ok(Err(CommandError::Busy)),
+            Ok(Err(CommandError::NotAllowed)),
+        ] {
+            assert_eq!(upgrade.settle(not_now), UpgradeOutcome::TryLater, "{not_now:?}");
+            assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Run, "{not_now:?}");
+        }
+        assert_eq!(upgrade.settle(Ok(Ok(()))), UpgradeOutcome::Done);
     }
 }

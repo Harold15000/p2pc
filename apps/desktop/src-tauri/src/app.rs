@@ -59,7 +59,7 @@ use crate::invite::remove::{self as removal, RemoveFailure};
 use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
-use crate::live::{MemoryUpgrade, UpgradeFacts, UpgradeStep};
+use crate::live::{MemoryUpgrade, UpgradeFacts, UpgradeOutcome, UpgradeStep};
 use crate::navigation::{self, Navigation};
 use crate::node::agent;
 use crate::node::monitor::{Monitor, POLL_INTERVAL, TIMER_FILE};
@@ -337,13 +337,17 @@ fn spawn_status_poll(app: AppHandle, node: Arc<AppNode>, timer_file: Option<Path
 }
 
 /// The one-time switch of §8.10 "Desktop app": a PC set up before live capacity gets "Only use memory this PC is not
-/// using" once, after a look that read an agent with it ([`MemoryUpgrade`] decides). It holds the app's slot while
-/// `share set` runs. A refused command is tried again at the next start of the app; a state or a busy slot that does
-/// not permit it now waits for a later look.
+/// using" once, after a look that read the status of an agent with it now ([`MemoryUpgrade`] decides). It holds the
+/// app's slot while `share set` runs. A refused command is tried again at the next start of the app; a busy slot, a
+/// state that does not permit it, or a status that is no longer fresh waits for a later look.
 fn upgrade_memory_mode(app: &AppHandle, shared: &Shared, upgrade: &mut MemoryUpgrade) {
     let done = shared.settings.lock().map_or(true, |s| s.memory_available_set);
     let record = shared.setup.record().ok();
-    let live = shared.core.lock().ok().and_then(|core| core.live().cloned());
+    // What the last look read, under one lock: `live` counts only when that look read the status now.
+    let (live, fresh) = shared
+        .core
+        .lock()
+        .map_or((None, false), |core| (core.live().cloned(), core.status_read()));
     let facts = UpgradeFacts {
         done,
         finished: record.as_ref().is_some_and(|r| r.finished().is_some()),
@@ -352,6 +356,7 @@ fn upgrade_memory_mode(app: &AppHandle, shared: &Shared, upgrade: &mut MemoryUpg
             .and_then(|r| r.share)
             .and_then(|share| share.memory_mode),
         live: live.as_ref(),
+        fresh,
     };
     match upgrade.step(facts) {
         UpgradeStep::Nothing => {}
@@ -360,16 +365,22 @@ fn upgrade_memory_mode(app: &AppHandle, shared: &Shared, upgrade: &mut MemoryUpg
         }
         UpgradeStep::Run => {
             let setup = Arc::clone(&shared.setup);
-            match run_reserved(&shared.core, node_runs, || (setup.switch_to_available_memory(), None)) {
-                Ok(Ok(())) => {
+            let ran = run_reserved(&shared.core, node_runs, || {
+                // Asked again with the slot held: a look between the two reads may have found the distro stopped.
+                if !shared.core.lock().is_ok_and(|core| core.status_read()) {
+                    return (Err(CommandError::NotAllowed), None);
+                }
+                (setup.switch_to_available_memory(), None)
+            });
+            match upgrade.settle(ran) {
+                UpgradeOutcome::Done => {
                     eprintln!("p2pc: memory: now only the memory this PC is not using is offered");
                     let _ = save_setting(app, |s| s.memory_available_set = true);
                 }
-                Ok(Err(_)) => {
+                UpgradeOutcome::Failed => {
                     eprintln!("p2pc: memory: the switch to available memory failed; trying again at the next start");
-                    upgrade.failed();
                 }
-                Err(_) => {}
+                UpgradeOutcome::TryLater => {}
             }
         }
     }
