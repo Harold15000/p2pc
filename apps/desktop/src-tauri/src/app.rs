@@ -50,7 +50,8 @@ use crate::autostart::{self, AutostartError};
 use crate::bridge::Bridge;
 use crate::bridge::glue as bridge;
 use crate::capabilities::MAIN_WINDOW;
-use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run_reserved};
+use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, change_then_read, run_reserved};
+use crate::host_report::{HaltBeforeStop, HostReporter, Reporter, SystemReading, WslSpawn};
 use crate::invite::failure::JoinFailure;
 use crate::invite::listener::Listener;
 use crate::invite::place::{self as join_rules, Place, Start};
@@ -58,7 +59,9 @@ use crate::invite::remove::{self as removal, RemoveFailure};
 use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
+use crate::live::{MemoryUpgrade, UpgradeFacts, UpgradeOutcome, UpgradeStep};
 use crate::navigation::{self, Navigation};
+use crate::node::agent;
 use crate::node::monitor::{Monitor, POLL_INTERVAL, TIMER_FILE};
 use crate::settings::{Settings, SettingsFile, Startup, startup};
 use crate::setup::flow::{Setup, SetupView, ShareRequest, WebAccessView};
@@ -67,7 +70,7 @@ use crate::setup::hub::{NoDevice, OwnerDevice};
 use crate::setup::record::{RecordFile, ShareRecord};
 use crate::setup::starting_machine;
 use crate::setup::wsl_host::{WslHost, WslHostParts, compiled_image_pin};
-use crate::state::{Control, Event, Machine, Role, State as AppState};
+use crate::state::{Control, Event, Machine, Role, State as AppState, TrayColor};
 use crate::tray::{self as tray_model, Effect, ICON_SIZE, MenuEntry};
 use crate::update::distro::Choice;
 use crate::update::glue::{self as updates, AppFacts, UpdateView, Updates, WebShown};
@@ -98,6 +101,9 @@ struct Shared {
     keep_awake: KeepAwake,
     /// "Join my cloud" (§5.4): the screen, and the one invite it serves.
     joining: Arc<Joining>,
+    /// The host reporter (§8.10 "WSL2"): Windows' free memory and power for the agent. Halted before every action
+    /// that stops, upgrades, terminates, unregisters or uninstalls the distro, and on quit.
+    reporter: Arc<HostReporter>,
 }
 
 impl Shared {
@@ -199,6 +205,9 @@ pub fn run() -> ExitCode {
             if let Some(shared) = app.try_state::<Shared>() {
                 shared.joining.cancel();
                 let _ = shared.setup.close_pairing();
+                // The host reporter's child is killed and reaped, and its thread ends: no child is left behind in
+                // the distro, and none starts while the process exits.
+                shared.reporter.shutdown();
             }
         }
         _ => {}
@@ -237,6 +246,7 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
         setup: Arc::clone(&first_run),
         keep_awake: KeepAwake::start_for_this_os(),
         joining: Arc::new(Joining::default()),
+        reporter: Arc::new(start_host_reporter(app.handle(), Arc::clone(&node))),
     });
     app.manage(Updates::new(app.handle(), hub, first_run));
     app.manage(Bridge::new(link));
@@ -286,20 +296,95 @@ fn build_setup(layout: Option<Layout>, hub: &Arc<AppHub>) -> Setup {
 
 // --- The node's status (§8.4, §8.8) ---
 
+/// The host reporter's thread (§8.10 "WSL2"). It asks the app's state at every step whether it may run
+/// ([`Core::reporter_allowed`]): before `Shared` is managed, and with a poisoned lock, it may not.
+fn start_host_reporter(app: &AppHandle, node: Arc<AppNode>) -> HostReporter {
+    let reporter = Reporter::new(
+        WslSpawn,
+        SystemReading,
+        move || node.distro_running(),
+        |line: &str| eprintln!("p2pc: {line}"),
+    );
+    let app = app.clone();
+    let gate = move || {
+        app.try_state::<Shared>()
+            .and_then(|shared| shared.core.lock().ok().map(|core| core.reporter_allowed()))
+            .unwrap_or(false)
+    };
+    HostReporter::start(reporter, gate, || ThreadPause.now())
+}
+
 /// The status poll: every ten seconds, what the node reports enters the state machine ([`crate::node::monitor`]).
 /// The tray (and with it keep-awake) follows when something changed; the window sees it in its next `status`.
 fn spawn_status_poll(app: AppHandle, node: Arc<AppNode>, timer_file: Option<PathBuf>) {
     std::thread::spawn(move || {
         let mut monitor = Monitor::new(timer_file);
+        let mut upgrade = MemoryUpgrade::default();
         loop {
-            if let Some(shared) = app.try_state::<Shared>()
-                && monitor.tick(&shared.core, node.as_ref(), ThreadPause.now())
-            {
-                refresh_tray(&app);
+            if let Some(shared) = app.try_state::<Shared>() {
+                // The monitor stops the node itself when the cloud is gone: the host reporter's child goes first.
+                let probe = HaltBeforeStop {
+                    probe: node.as_ref(),
+                    reporter: shared.reporter.as_ref(),
+                };
+                if monitor.tick(&shared.core, &probe, ThreadPause.now()) {
+                    refresh_tray(&app);
+                }
+                upgrade_memory_mode(&app, &shared, &mut upgrade);
             }
             std::thread::sleep(POLL_INTERVAL);
         }
     });
+}
+
+/// The one-time switch of §8.10 "Desktop app": a PC set up before live capacity gets "Only use memory this PC is not
+/// using" once, after a look that read the status of an agent with it now ([`MemoryUpgrade`] decides). It holds the
+/// app's slot while `share set` runs. A refused command is tried again at the next start of the app; a busy slot, a
+/// state that does not permit it, or a status that is no longer fresh waits for a later look.
+fn upgrade_memory_mode(app: &AppHandle, shared: &Shared, upgrade: &mut MemoryUpgrade) {
+    let done = shared.settings.lock().map_or(true, |s| s.memory_available_set);
+    let record = shared.setup.record().ok();
+    // What the last look read, under one lock: `live` counts only when that look read the status now.
+    let (live, fresh) = shared
+        .core
+        .lock()
+        .map_or((None, false), |core| (core.live().cloned(), core.status_read()));
+    let facts = UpgradeFacts {
+        done,
+        finished: record.as_ref().is_some_and(|r| r.finished().is_some()),
+        recorded: record
+            .as_ref()
+            .and_then(|r| r.share)
+            .and_then(|share| share.memory_mode),
+        live: live.as_ref(),
+        fresh,
+    };
+    match upgrade.step(facts) {
+        UpgradeStep::Nothing => {}
+        UpgradeStep::Record => {
+            let _ = save_setting(app, |s| s.memory_available_set = true);
+        }
+        UpgradeStep::Run => {
+            let setup = Arc::clone(&shared.setup);
+            let ran = run_reserved(&shared.core, node_runs, || {
+                // Asked again with the slot held: a look between the two reads may have found the distro stopped.
+                if !shared.core.lock().is_ok_and(|core| core.status_read()) {
+                    return (Err(CommandError::NotAllowed), None);
+                }
+                (setup.switch_to_available_memory(), None)
+            });
+            match upgrade.settle(ran) {
+                UpgradeOutcome::Done => {
+                    eprintln!("p2pc: memory: now only the memory this PC is not using is offered");
+                    let _ = save_setting(app, |s| s.memory_available_set = true);
+                }
+                UpgradeOutcome::Failed => {
+                    eprintln!("p2pc: memory: the switch to available memory failed; trying again at the next start");
+                }
+                UpgradeOutcome::TryLater => {}
+            }
+        }
+    }
 }
 
 /// The `HKCU\…\RunOnce` key of this OS (first-run step 2a).
@@ -405,17 +490,33 @@ fn current_machine(app: &AppHandle) -> Machine {
     }
 }
 
-fn tray_icon(machine: &Machine) -> Image<'static> {
-    Image::new_owned(
-        tray_model::icon_rgba(machine.state().tray_color()),
-        ICON_SIZE,
-        ICON_SIZE,
-    )
+/// What the tray shows: the machine, and the words and colour of the shown state (`paused` with "On battery" while
+/// only the agent's battery pause holds, §8.10).
+struct TrayView {
+    machine: Machine,
+    label: &'static str,
+    color: TrayColor,
 }
 
-fn build_menu(app: &AppHandle, machine: &Machine) -> tauri::Result<Menu<Wry>> {
+fn current_tray(app: &AppHandle) -> TrayView {
+    let core = app
+        .try_state::<Shared>()
+        .and_then(|shared| shared.core.lock().ok().map(|c| c.clone()));
+    let core = core.unwrap_or_default();
+    TrayView {
+        machine: core.machine().clone(),
+        label: core.shown_label(),
+        color: core.shown_state().tray_color(),
+    }
+}
+
+fn tray_icon(view: &TrayView) -> Image<'static> {
+    Image::new_owned(tray_model::icon_rgba(view.color), ICON_SIZE, ICON_SIZE)
+}
+
+fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
-    for entry in tray_model::menu(machine) {
+    for entry in tray_model::menu(&view.machine, view.label) {
         match entry {
             MenuEntry::Text(text) => menu.append(&MenuItem::new(app, text, false, None::<&str>)?)?,
             MenuEntry::Separator => menu.append(&PredefinedMenuItem::separator(app)?)?,
@@ -428,11 +529,11 @@ fn build_menu(app: &AppHandle, machine: &Machine) -> tauri::Result<Menu<Wry>> {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let machine = current_machine(app);
-    let menu = build_menu(app, &machine)?;
+    let view = current_tray(app);
+    let menu = build_menu(app, &view)?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(tray_icon(&machine))
-        .tooltip(tray_model::tooltip(&machine))
+        .icon(tray_icon(&view))
+        .tooltip(tray_model::tooltip(view.label))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
@@ -466,13 +567,17 @@ fn sync_keep_awake(app: &AppHandle) {
 
 fn refresh_tray(app: &AppHandle) {
     sync_keep_awake(app);
-    let machine = current_machine(app);
+    // The host reporter looks at the state again now, rather than at its next sample.
+    if let Some(shared) = app.try_state::<Shared>() {
+        shared.reporter.wake();
+    }
+    let view = current_tray(app);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    let _ = tray.set_icon(Some(tray_icon(&machine)));
-    let _ = tray.set_tooltip(Some(tray_model::tooltip(&machine)));
-    if let Ok(menu) = build_menu(app, &machine) {
+    let _ = tray.set_icon(Some(tray_icon(&view)));
+    let _ = tray.set_tooltip(Some(tray_model::tooltip(view.label)));
+    if let Ok(menu) = build_menu(app, &view) {
         let _ = tray.set_menu(Some(menu));
     }
 }
@@ -510,9 +615,15 @@ async fn run_control(app: &AppHandle, name: &str) -> Result<StatusView, CommandE
     let ticket = shared.core()?.begin(name)?;
     let (control, role) = (ticket.control(), ticket.role());
     let node = Arc::clone(&shared.node);
-    let outcome = tauri::async_runtime::spawn_blocking(move || node.run(control, role))
-        .await
-        .unwrap_or(Err(ControlError::Failed));
+    let reporter = Arc::clone(&shared.reporter);
+    // The slot is held now (the reporter's gate is closed): its child is killed and reaped before the node is
+    // stopped, paused or started, and none starts again before the control has finished.
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        reporter.halt();
+        node.run(control, role)
+    })
+    .await
+    .unwrap_or(Err(ControlError::Failed));
     let view = shared.core()?.finish(ticket, outcome);
     refresh_tray(app);
     view
@@ -713,6 +824,9 @@ async fn reserved<T: Send + 'static>(
         let shared = app2.state::<Shared>();
         let setup = Arc::clone(&shared.setup);
         run_reserved(&shared.core, permitted, || {
+            // A share change, the web app's address (it restarts the node) and "Join again" (it restarts it too):
+            // no host reporter while they run.
+            shared.reporter.halt();
             let result = work(&setup);
             let event = result.is_ok().then_some(done).flatten();
             (result, event)
@@ -727,7 +841,27 @@ async fn reserved<T: Send + 'static>(
 /// force from `setup_status`.
 #[tauri::command]
 async fn share_change(app: AppHandle, request: ShareRequest) -> Result<ShareRecord, CommandError> {
-    reserved(&app, node_runs, None, move |s| s.change_share(request)).await
+    // The switches of §8.10 go only to an agent whose status has live capacity now (its image may be older or newer
+    // than first run's).
+    let live_capacity = app.state::<Shared>().core()?.live().is_some();
+    let app2 = app.clone();
+    let changed = blocking(move || {
+        let shared = app2.state::<Shared>();
+        // The window shows the switches as the agent has them: its status is read again at once, not at the next
+        // poll, and with the slot still held, so that no stop comes between `share set` and the read.
+        change_then_read(
+            &shared.core,
+            node_runs,
+            || {
+                shared.reporter.halt();
+                shared.setup.change_share(request, live_capacity)
+            },
+            || agent::read_status(shared.node.host()).map(|status| status.live),
+        )?
+    })
+    .await;
+    refresh_tray(&app);
+    changed
 }
 
 /// Settings on the hub PC: the web app's address that pairing QR codes point to, and the hub's relays (§9.6 item 3).
@@ -793,6 +927,7 @@ async fn join_with(app: &AppHandle, place: Place, token: JoinToken) -> Result<()
             let outcome = tauri::async_runtime::spawn_blocking(move || {
                 let shared = app2.state::<Shared>();
                 run_reserved(&shared.core, join_rules::joins_again, || {
+                    shared.reporter.halt();
                     let joined = setup.rejoin_cloud(&token);
                     let event = joined.is_ok().then_some(Event::FaultCleared);
                     (joined, event)
@@ -932,10 +1067,17 @@ async fn join_start_sharing(app: AppHandle) -> Result<JoinView, CommandError> {
 #[tauri::command]
 fn start_uninstaller(app: AppHandle, shared: State<'_, Shared>) -> Result<(), CommandError> {
     let started = run_reserved(&shared.core, join_rules::removes, || {
+        // The uninstaller stops and unregisters the distro: the host reporter's child is gone before it starts.
+        shared.reporter.halt();
         let started = std::env::current_exe()
             .map_err(|_| RemoveFailure::NotStarted)
             .and_then(|exe| removal::start_uninstaller(&exe))
             .map(|_process| ());
+        // Started: the app quits, and the reporter ends for good while the slot still keeps its gate closed. Not
+        // started: the app goes on, with its reporter.
+        if started.is_ok() {
+            shared.reporter.shutdown();
+        }
         (started, None)
     })?;
     match started {
@@ -979,6 +1121,9 @@ async fn upgrade_distro(app: &AppHandle) -> Result<(), CommandError> {
             .map_err(|_| CommandError::NotAllowed)?;
     }
     refresh_tray(app);
+    // `updating` closes the host reporter's gate; its child is killed and reaped before the distro is touched.
+    let reporter = Arc::clone(&app.state::<Shared>().reporter);
+    let _ = tauri::async_runtime::spawn_blocking(move || reporter.halt()).await;
     let outcome = updates::run_distro_upgrade(app).await;
     {
         let shared = app.state::<Shared>();

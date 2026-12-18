@@ -292,6 +292,22 @@ export function joinedAgo(ago: string): string {
 export const SHARE_APPLYING = "Applying the share…";
 export const SHARE_APPLIED = "Applied. Work that already runs keeps what it has.";
 
+// --- Live capacity (§8.10): the two switches ---
+
+export const MEMORY_AVAILABLE_LABEL = "Only use memory this PC is not using";
+export const MEMORY_AVAILABLE_NOTE =
+  "P2PC offers what Windows leaves free, up to the figure above, and leaves you a margin. Work that already runs " +
+  "keeps its memory.";
+/** The RAM control while the memory switch is on: the figure is a cap. */
+export const MEMORY_CAP_LABEL = "At most this much RAM";
+/** First run's RAM control while the memory switch is on, written out: docs/beta-guide.md quotes it. */
+export const MEMORY_CAP_GIB_LABEL = "At most this much RAM (GiB)";
+export const MEMORY_FIXED_LABEL = "RAM";
+export const ON_BATTERY_LABEL = "Share on battery";
+export const ON_BATTERY_NOTE =
+  "Off: a laptop takes no new work while it runs on its battery. A desktop PC with no battery is never paused by this.";
+export const ON_BATTERY_SAVING = "Saving…";
+
 /** §8.8 `join_pending`: the fixed words, with the node phrase to compare on the hub PC. */
 export function joinPending(message: string, nodePhrase: string | null): string {
   return nodePhrase === null ? message : `${message}. This PC's phrase: ${nodePhrase}`;

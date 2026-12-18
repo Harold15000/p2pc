@@ -13,6 +13,7 @@
 //! | the hub PC's removed node is welcomed again | the mark is cleared (`NodeRejoined`) |
 //! | the owner's pause differs from the app's state | the app follows the node |
 //! | the task was disabled, or enabled again, outside the app | `stopped`, or started |
+//! | the agent's live capacity (§8.10), or that the status could not be read | kept in [`Core`] ([`NodeSeen`]): "On battery", the switches, the host reporter's gate |
 //!
 //! Rules it keeps:
 //!
@@ -37,7 +38,7 @@ use serde_json::{Value, json};
 
 use super::agent::{self, AgentStatus, Connection};
 use super::control::WslNode;
-use crate::core::{Core, JoinPending};
+use crate::core::{Core, JoinPending, NodeSeen};
 use crate::state::{AttentionCode, Control, Event, Machine, Role, State};
 
 /// How often the app looks at its node.
@@ -217,19 +218,19 @@ fn read_timer(file: &Path) -> Option<(Duration, bool)> {
 
 /// What one look found.
 enum Found {
-    /// Events for the state machine, in order, and the `join_pending` notice.
-    Plan(Vec<Event>, Option<JoinPending>),
+    /// Events for the state machine, in order, the `join_pending` notice, and what the node said of its live capacity.
+    Plan(Vec<Event>, Option<JoinPending>, NodeSeen),
     /// The fourteen days are over: the node is stopped first, then `hub_gone` is raised.
     Gone,
 }
 
 impl Found {
     fn nothing() -> Self {
-        Found::Plan(Vec::new(), None)
+        Found::Plan(Vec::new(), None, NodeSeen::NotRead)
     }
 
     fn event(event: Event) -> Self {
-        Found::Plan(vec![event], None)
+        Found::Plan(vec![event], None, NodeSeen::NotRead)
     }
 }
 
@@ -276,7 +277,7 @@ impl Monitor {
         }
         // Everything below runs without the lock: it starts programs.
         let applied = match self.look(&machine, role, probe, now) {
-            Found::Plan(events, pending) => apply(core, epoch, &events, pending),
+            Found::Plan(events, pending, seen) => apply(core, epoch, &events, pending, seen),
             Found::Gone => self.stop_for_good(core, epoch, probe),
         };
         if applied.is_some() {
@@ -389,7 +390,7 @@ impl Monitor {
         let pending = status
             .pending_approval
             .then(|| JoinPending::new(status.node_phrase.clone()));
-        Found::Plan(events, pending)
+        Found::Plan(events, pending, NodeSeen::Read(status.live))
     }
 
     /// `hub_gone` (§8.8): the app stops the watchdog (H1 `-Stop`) and never retries on its own. The app's slot is
@@ -416,17 +417,25 @@ impl Monitor {
 
 /// Applies what a look found, unless the state changed or an action started while it looked: then it is older than
 /// what happened, and dropped (`None`). An event the state refuses changes nothing.
-fn apply(core: &Mutex<Core>, epoch: u64, events: &[Event], pending: Option<JoinPending>) -> Option<bool> {
+fn apply(
+    core: &Mutex<Core>,
+    epoch: u64,
+    events: &[Event],
+    pending: Option<JoinPending>,
+    seen: NodeSeen,
+) -> Option<bool> {
     let mut core = core.lock().ok()?;
     if core.busy() || core.epoch() != epoch {
         return None;
     }
     let before = core.machine().clone();
+    // Before the events: one that leaves the node not running forgets that it was read.
+    let live = core.set_node_seen(seen);
     for event in events {
         let _ = core.apply(*event);
     }
     let notice = core.set_join_pending(pending);
-    Some(notice || *core.machine() != before)
+    Some(notice || live || *core.machine() != before)
 }
 
 #[cfg(test)]
@@ -452,6 +461,7 @@ mod tests {
             owner_paused: Some(false),
             server_version: None,
             running_leases: RunningLeases::NotSaid,
+            live: None,
         }
     }
 
@@ -623,6 +633,68 @@ mod tests {
             .expect_err("the control failed");
         assert!(!w.look());
         assert!(!w.probe.looks().is_empty());
+    }
+
+    fn live(battery_paused: bool) -> crate::live::LiveCapacity {
+        crate::live::LiveCapacity {
+            memory_mode: crate::live::MemoryMode::Available,
+            on_battery: crate::live::OnBattery::Pause,
+            memory_cap_mb: Some(12288),
+            offered_memory_mb: Some(6656),
+            memory_limited_by: Some(crate::live::LimitedBy::FreeMemory),
+            battery_paused,
+            host_report_stale: false,
+        }
+    }
+
+    #[test]
+    fn the_node_s_live_capacity_reaches_the_core_and_on_battery_shows_at_once() {
+        let mut w = World::new(Role::Joined);
+        w.probe.says(AgentStatus {
+            live: Some(live(false)),
+            ..agent(Connection::Connected)
+        });
+        // The switches appear: what the window shows changed.
+        assert!(w.look());
+        assert!(w.core.lock().expect("lock").reporter_allowed());
+        w.probe.says(AgentStatus {
+            live: Some(live(true)),
+            ..agent(Connection::Connected)
+        });
+        assert!(w.look(), "the tray turns yellow");
+        let view = w.core.lock().expect("lock").status();
+        assert_eq!((view.state, view.label), (State::Paused, "On battery"));
+        // The owner did not pause: the machine is not moved to `paused`, and no Resume is followed.
+        assert_eq!(w.state(), (State::Sharing, None));
+        assert!(!w.look(), "nothing new");
+    }
+
+    #[test]
+    fn a_look_that_does_not_read_the_status_closes_the_host_reporter_s_gate() {
+        let mut w = World::new(Role::Joined);
+        w.probe.says(AgentStatus {
+            live: Some(live(false)),
+            ..agent(Connection::Connected)
+        });
+        w.look();
+        assert!(w.core.lock().expect("lock").reporter_allowed());
+        // The distro was terminated outside the app, between two runs of the watchdog.
+        w.probe.running.set(Some(false));
+        w.look();
+        assert!(!w.core.lock().expect("lock").reporter_allowed());
+        w.probe.running.set(Some(true));
+        w.look();
+        assert!(w.core.lock().expect("lock").reporter_allowed());
+        // The status cannot be read.
+        *w.probe.status.borrow_mut() = None;
+        w.look();
+        assert!(!w.core.lock().expect("lock").reporter_allowed());
+        // An agent from before §8.10.
+        w.probe.connection(Connection::Connected);
+        w.look();
+        let core = w.core.lock().expect("lock");
+        assert!(!core.reporter_allowed());
+        assert_eq!(core.status().live, None);
     }
 
     #[test]

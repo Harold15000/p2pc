@@ -62,17 +62,25 @@ The app goes through these steps. You can stop at any step and come back later.
 3. **What this PC shares.** How much of this PC your cloud may use: **CPU cores**, **RAM (GiB)**, **Share the GPU**
    (only with a suitable NVIDIA card), and **Disk space for P2PC**. The app marks the 50 GiB that the AI chat and
    transcription need: keep the disk space at or above that mark. **Keep this PC awake while sharing** stops Windows
-   from putting the PC to sleep while it shares. The suggested values are fine: click **Continue**. You can change
-   them later.
+   from putting the PC to sleep while it shares.
+   - **Only use memory this PC is not using** is on: P2PC offers only the memory Windows has free, minus a margin
+     for you, and the RAM figure becomes the most it may take (**At most this much RAM (GiB)**). Turn it off to
+     offer that figure whatever you are using.
+   - **Share on battery** is off: a laptop takes no new work while it runs on its battery, and starts again about a
+     minute after you plug it in. A desktop PC with no battery is never paused by it.
+
+   The suggested values are fine: click **Continue**. You can change them later: the memory switch with the share on
+   **This PC**, **Share on battery** in **Settings**.
 4. **Create or join.** On your first PC, click **Create my cloud**. (On a second PC you click **Join my cloud**
    instead: see [Add a second PC](#6-add-a-second-pc).)
 5. **Add my phone.** Pair your phone now: see the next section.
 6. **Your cloud is ready.** Done.
 
-**Keep the P2PC app running while this PC shares**: its icon stays near the clock (do not choose **Quit**). The app
-tells P2PC how much memory Windows has free and whether the PC runs on battery, so that P2PC takes only memory you
-are not using and starts no new work on battery. Work that already runs is never stopped for this. While the app is
-closed, P2PC cannot see either.
+**Keep the P2PC app running while this PC shares**: it starts when you sign in, and its icon stays near the clock
+(do not choose **Quit**). The app tells P2PC how much memory Windows has free and whether the PC runs on battery, so
+that P2PC takes only memory you are not using and starts no new work on battery. Work that already runs is never
+stopped for this. While the app is closed, P2PC cannot see either: **This PC** then says "Keep the P2PC app running so
+P2PC follows this PC's free memory."
 
 **The Windows firewall.** At some point Windows may show **"Windows Security"** with **"Windows Defender Firewall has
 blocked some features of this app"** for P2PC. P2PC works whichever answer you give: it adds no firewall rule, and its

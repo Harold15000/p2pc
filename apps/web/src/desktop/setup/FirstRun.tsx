@@ -19,6 +19,7 @@ import {
   CREATE_HINT,
   INSTALL_WSL,
   JOINED_FINISH,
+  MEMORY_CAP_GIB_LABEL,
   NOT_YOU,
   PAIR_PHONE_HINT,
   QR_LABEL,
@@ -42,6 +43,7 @@ import {
   templatesNote,
   templatesWarning,
 } from "../messages";
+import { BatterySwitch, MemorySwitch } from "../live";
 import { type ShareRequest, commandErrorOf } from "../native";
 import type { DownloadView, PhoneView, SetupError, SetupView, ShareView } from "../views";
 import { Qr } from "./Qr";
@@ -440,6 +442,12 @@ function ShareStep(props: {
   const [gpu, setGpu] = useState(share.chosen?.gpu ?? share.gpu_default);
   const [disk, setDisk] = useState(String(share.chosen?.share_gib ?? share.disk_default_gib ?? share.disk_min_gib));
   const [keepAwake, setKeepAwake] = useState(false);
+  // §8.10: the memory switch is on at first run, "Share on battery" off. Shown, and sent, only when the node's agent
+  // has live capacity.
+  const live = share.live_capacity;
+  const [memoryAvailable, setMemoryAvailable] = useState((share.chosen?.memory_mode ?? "available") === "available");
+  const [onBattery, setOnBattery] = useState(share.chosen?.on_battery === "run");
+  const capped = live && memoryAvailable;
   const diskGib = Number(disk);
   return (
     <>
@@ -458,7 +466,8 @@ function ShareStep(props: {
       </p>
       <p class="field">
         <label>
-          RAM (GiB)
+          {/* docs/beta-guide.md quotes both labels: they stay written out. */}
+          {capped ? MEMORY_CAP_GIB_LABEL : "RAM (GiB)"}
           <input
             type="number"
             min={1}
@@ -469,6 +478,7 @@ function ShareStep(props: {
           />
         </label>
       </p>
+      {live && <MemorySwitch checked={memoryAvailable} onChange={setMemoryAvailable} />}
       {share.gpu_offerable && (
         <p>
           <label class="pc-check">
@@ -503,6 +513,7 @@ function ShareStep(props: {
           Keep this PC awake while sharing
         </label>
       </p>
+      {live && <BatterySwitch checked={onBattery} onChange={setOnBattery} />}
       <p class="row">
         <button
           type="button"
@@ -515,6 +526,9 @@ function ShareStep(props: {
                 memory_mb: Number(memory) * MIB_PER_GIB,
                 gpu: share.gpu_offerable && gpu,
                 share_gib: diskGib,
+                ...(live
+                  ? { memory_mode: memoryAvailable ? "available" : "fixed", on_battery: onBattery ? "run" : "pause" }
+                  : {}),
               },
               keepAwake,
             )

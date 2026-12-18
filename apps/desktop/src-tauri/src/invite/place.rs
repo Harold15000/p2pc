@@ -81,6 +81,7 @@ mod tests {
                 default_cpu: 2,
                 default_memory_mb: 4096,
                 networking: NetworkingMode::Nat,
+                live_capacity: false,
             }),
             share: Some(ShareRecord {
                 cpu: 2,
@@ -89,6 +90,8 @@ mod tests {
                 share_gib: 20,
                 disk_mb: 10_240,
                 volumes_mb: 10_240,
+                memory_mode: None,
+                on_battery: None,
             }),
             ..SetupRecord::default()
         }

@@ -83,6 +83,21 @@ pub fn should_hold(wish: Wish, power: Option<PowerStatus>) -> bool {
     wish.wants_awake() && power_allows(power)
 }
 
+/// `SYSTEM_POWER_STATUS`'s two fields as Windows gives them. Read once here, and mapped twice: by
+/// [`power_status_from_windows`] for this setting, and by [`crate::host_report::host_power`] for the agent (§8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawPower {
+    /// `ACLineStatus`: 0 offline, 1 online, 255 unknown.
+    pub ac_line_status: u8,
+    /// `BatteryFlag`: bit 128 "no system battery", 255 unknown.
+    pub battery_flag: u8,
+}
+
+/// `GetSystemPowerStatus` on Windows, or `None` when the call failed (and always elsewhere).
+pub fn system_power() -> Option<RawPower> {
+    os::raw_power()
+}
+
 /// The supply from Windows' `SYSTEM_POWER_STATUS` fields. `ACLineStatus`: 0 offline, 1 online, 255 unknown.
 /// `BatteryFlag`: bit 128 set means "no system battery", 255 unknown. Unknown means a battery on battery power, which
 /// holds nothing.
@@ -172,7 +187,12 @@ use windows_impl as os;
 
 #[cfg(not(windows))]
 mod unsupported {
-    use super::{ExecutionState, PowerSource, PowerStatus};
+    use super::{ExecutionState, PowerSource, PowerStatus, RawPower};
+
+    /// Reads nothing.
+    pub fn raw_power() -> Option<RawPower> {
+        None
+    }
 
     /// Holds nothing: reports every call as refused.
     #[derive(Debug, Clone, Copy)]
@@ -201,7 +221,20 @@ mod windows_impl {
         ES_CONTINUOUS, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetThreadExecutionState,
     };
 
-    use super::{ExecutionState, PowerSource, PowerStatus, power_status_from_windows};
+    use super::{ExecutionState, PowerSource, PowerStatus, RawPower, power_status_from_windows};
+
+    /// `GetSystemPowerStatus`.
+    #[allow(unsafe_code)]
+    pub fn raw_power() -> Option<RawPower> {
+        let mut raw = SYSTEM_POWER_STATUS::default();
+        // SAFETY: `raw` is a valid, writable `SYSTEM_POWER_STATUS` that lives for the whole call; the function only
+        // writes into it.
+        unsafe { GetSystemPowerStatus(&mut raw) }.ok()?;
+        Some(RawPower {
+            ac_line_status: raw.ACLineStatus,
+            battery_flag: raw.BatteryFlag,
+        })
+    }
 
     /// `SetThreadExecutionState` for the thread that calls it ([`super::KeepAwake`]'s own).
     #[derive(Debug, Clone, Copy)]
@@ -227,13 +260,9 @@ mod windows_impl {
     pub struct Power;
 
     impl PowerSource for Power {
-        #[allow(unsafe_code)]
         fn status(&mut self) -> Option<PowerStatus> {
-            let mut raw = SYSTEM_POWER_STATUS::default();
-            // SAFETY: `raw` is a valid, writable `SYSTEM_POWER_STATUS` that lives for the whole call; the function
-            // only writes into it.
-            unsafe { GetSystemPowerStatus(&mut raw) }.ok()?;
-            Some(power_status_from_windows(raw.ACLineStatus, raw.BatteryFlag))
+            let raw = raw_power()?;
+            Some(power_status_from_windows(raw.ac_line_status, raw.battery_flag))
         }
     }
 }

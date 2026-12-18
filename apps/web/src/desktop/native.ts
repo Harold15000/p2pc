@@ -45,8 +45,11 @@ export function commandErrorOf(reason: unknown): CommandError {
   return new CommandError(typeof reason === "string" && CODES.has(reason) ? (reason as CommandCode) : "failed");
 }
 
-/** The share a form asks for (setup/flow.rs `ShareRequest`). */
-export type ShareRequest = Pick<ShareRecord, "cpu" | "memory_mb" | "gpu" | "share_gib">;
+/**
+ * The share a form asks for (setup/flow.rs `ShareRequest`). The two switches of §8.10 are sent only when the node's
+ * agent has live capacity; a switch left out is not changed.
+ */
+export type ShareRequest = Pick<ShareRecord, "cpu" | "memory_mb" | "gpu" | "share_gib" | "memory_mode" | "on_battery">;
 
 export type DistroChoice = "now" | "tonight" | "later";
 

@@ -15,6 +15,7 @@ import {
   ManualTicks,
   control,
   joinView,
+  liveView,
   setupView,
   shareView,
   statusView,
@@ -28,6 +29,10 @@ import {
   CLOUD_READY,
   CONFIRMATIONS,
   JOIN_SCAN,
+  MEMORY_AVAILABLE_LABEL,
+  MEMORY_CAP_LABEL,
+  ON_BATTERY_LABEL,
+  ON_BATTERY_NOTE,
   REMOVE_FAILED,
   SHARE_APPLIED,
   WEB_ACCESS_ORIGIN_LABEL,
@@ -366,6 +371,121 @@ describe("This PC (§8.4)", () => {
     expect(app.argsOf("share_change")).toEqual([{ request: { cpu: 2, memory_mb: 8192, gpu: true, share_gib: 60 } }]);
   });
 
+  it("on battery: shows paused with On battery, in yellow, says when sharing starts again, and offers no Resume", async () => {
+    const notice =
+      "Sharing starts again about a minute after you plug in. To share on battery, turn on Share on battery in Settings.";
+    app.status = statusView({
+      state: "paused",
+      label: "On battery",
+      tray: "yellow",
+      controls: [control("stop_sharing", "Stop sharing", true)],
+      battery_notice: notice,
+      live: liveView({ on_battery: "pause" }),
+    });
+    mount();
+    await shows("On battery");
+    expect(root.querySelector(".pc-dot.pc-dot-yellow")).not.toBeNull();
+    expect(text()).toContain(notice);
+    expect(buttonsIn(root, "Resume")).toEqual([]);
+  });
+
+  it("shows what the node offers now and why, and asks to keep the app running when its report is stale", async () => {
+    const offer = "Offering 6.5 GiB of memory now (of at most 12 GiB): the rest is in use on this PC.";
+    const follow = "Keep the P2PC app running so P2PC follows this PC's free memory.";
+    app.status = statusView({ live: liveView({ offer, follow_note: follow }) });
+    mount();
+    await shows(offer);
+    expect(text()).toContain(follow);
+    // An agent without live capacity: neither line.
+    app.status = statusView({ live: null });
+    ticks.fire(STATUS_POLL_MS);
+    await until(() => !text().includes(offer), "the offer line gone", root);
+    expect(text()).not.toContain(follow);
+  });
+
+  it("drops the offer line and the follow note once sharing stops", async () => {
+    const offer = "Offering 6.5 GiB of memory now (of at most 12 GiB): the rest is in use on this PC.";
+    const follow = "Keep the P2PC app running so P2PC follows this PC's free memory.";
+    app.status = statusView({ live: liveView({ offer, follow_note: follow }) });
+    mount();
+    await shows(offer);
+    // "Stop sharing": the app no longer reads the agent, and says nothing from its last reading.
+    app.status = statusView({
+      state: "stopped",
+      label: "Stopped",
+      tray: "grey",
+      controls: [control("start", "Start sharing")],
+      live: null,
+    });
+    ticks.fire(STATUS_POLL_MS);
+    await shows("Stopped");
+    expect(text()).not.toContain(offer);
+    expect(text()).not.toContain(follow);
+  });
+
+  it("changes the memory switch with the share: the RAM figure is the cap while it is on", async () => {
+    app.status = statusView({ live: liveView({ memory_mode: "available" }) });
+    app.setup = setupView({
+      step: "ready",
+      share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available" } }),
+    });
+    mount();
+    await shows("What this PC shares");
+    const memorySwitch = checkbox(MEMORY_AVAILABLE_LABEL);
+    expect(memorySwitch.checked).toBe(true);
+    expect((field(`${MEMORY_CAP_LABEL} in GiB`) as HTMLInputElement).value).toBe("8");
+    memorySwitch.click();
+    await shows("RAM in GiB");
+    app.answers.set("share_change", (args) => ({ ...(args.request as object) }));
+    const looks = app.argsOf("status").length;
+    buttonIn(root, "Apply").click();
+    await shows(SHARE_APPLIED);
+    // Only the memory mode: "Share on battery" is Settings'.
+    expect(app.argsOf("share_change")).toEqual([
+      { request: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "fixed" } },
+    ]);
+    // The status is asked again, so that the new form starts from what is in force.
+    expect(app.argsOf("status").length).toBeGreaterThan(looks);
+  });
+
+  for (const mode of ["available", "fixed"] as const) {
+    it(`follows the agent's memory mode (${mode}) once its status is read, and a figure changed alone sends no mode`, async () => {
+      // The window opens before the app's first look at the node: no live capacity known yet.
+      app.status = statusView({ live: null });
+      app.setup = setupView({
+        step: "ready",
+        share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available" } }),
+      });
+      mount();
+      await shows("What this PC shares");
+      expect(text()).not.toContain(MEMORY_AVAILABLE_LABEL);
+
+      app.status = statusView({ live: liveView({ memory_mode: mode }) });
+      ticks.fire(STATUS_POLL_MS);
+      await shows(MEMORY_AVAILABLE_LABEL);
+      expect(checkbox(MEMORY_AVAILABLE_LABEL).checked).toBe(mode === "available");
+      expect(text()).toContain(mode === "available" ? `${MEMORY_CAP_LABEL} in GiB` : "RAM in GiB");
+
+      type(field("CPU cores"), "2");
+      await settle();
+      app.answers.set("share_change", (args) => ({ ...(args.request as object) }));
+      buttonIn(root, "Apply").click();
+      await shows(SHARE_APPLIED);
+      expect(app.argsOf("share_change")).toEqual([{ request: { cpu: 2, memory_mb: 8192, gpu: true, share_gib: 80 } }]);
+    });
+  }
+
+  it("has no memory switch on an agent without live capacity", async () => {
+    app.setup = setupView({
+      step: "ready",
+      share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80 } }),
+    });
+    mount();
+    await shows("What this PC shares");
+    expect(text()).not.toContain(MEMORY_AVAILABLE_LABEL);
+    expect(text()).toContain("RAM in GiB");
+  });
+
   it("has no share form before a share was chosen", async () => {
     app.setup = setupView({ step: "ready", share: shareView() });
     mount();
@@ -404,6 +524,67 @@ describe("Settings", () => {
     box.click();
     await shows("That did not work. Try again.");
     expect(box.checked).toBe(false);
+  });
+
+  it("turns Share on battery on with the share in force, and shows what the agent has", async () => {
+    app.status = statusView({ live: liveView({ on_battery: "pause" }) });
+    app.setup = setupView({
+      step: "ready",
+      share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available" } }),
+    });
+    await openSettings();
+    await shows(ON_BATTERY_LABEL);
+    expect(text()).toContain(ON_BATTERY_NOTE);
+    const box = checkbox(ON_BATTERY_LABEL);
+    expect(box.checked).toBe(false);
+    app.answers.set("share_change", (args) => {
+      app.status = statusView({ live: liveView({ on_battery: "run" }) });
+      return { ...(args.request as object) };
+    });
+    box.click();
+    await until(() => app.argsOf("share_change").length === 1, "share_change", root);
+    expect(app.argsOf("share_change")).toEqual([
+      { request: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, on_battery: "run" } },
+    ]);
+    await until(() => checkbox(ON_BATTERY_LABEL).checked, "on as the agent has it", root);
+  });
+
+  it("puts Share on battery back when the app refuses, and hides it on an agent without live capacity", async () => {
+    app.status = statusView({ live: liveView({ on_battery: "pause" }) });
+    app.setup = setupView({
+      step: "ready",
+      share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80 } }),
+    });
+    await openSettings();
+    await shows(ON_BATTERY_LABEL);
+    app.refuse.set("share_change", "failed");
+    checkbox(ON_BATTERY_LABEL).click();
+    await shows("That did not work. Try again.");
+    await until(() => !checkbox(ON_BATTERY_LABEL).checked, "off again", root);
+
+    app.status = statusView({ live: null });
+    ticks.fire(STATUS_POLL_MS);
+    await until(() => !text().includes(ON_BATTERY_LABEL), "hidden", root);
+  });
+
+  it("has no Share on battery once sharing stops", async () => {
+    app.status = statusView({ live: liveView({ on_battery: "pause" }) });
+    app.setup = setupView({
+      step: "ready",
+      share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available" } }),
+    });
+    await openSettings();
+    await shows(ON_BATTERY_LABEL);
+    app.status = statusView({
+      state: "stopped",
+      label: "Stopped",
+      tray: "grey",
+      controls: [control("start", "Start sharing")],
+      live: null,
+    });
+    ticks.fire(STATUS_POLL_MS);
+    await until(() => !text().includes(ON_BATTERY_LABEL), "hidden", root);
+    expect(text()).not.toContain(ON_BATTERY_NOTE);
   });
 
   it("sets the web app's address and the relays on the hub PC only (§9.6 item 3)", async () => {

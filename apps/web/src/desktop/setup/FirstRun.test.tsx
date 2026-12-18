@@ -13,7 +13,17 @@ import { FakeApp, ManualTicks, setupView, shareView, statusView } from "../../te
 import type { DeviceConnection } from "../../transport/types";
 import type { DesktopServices } from "../context";
 import { DesktopApp } from "../DesktopApp";
-import { CHANGE_LATER, VIRTUALIZATION_GUIDE, WAITING_FOR_PHONE, WELCOME_LINES, templatesWarning } from "../messages";
+import {
+  CHANGE_LATER,
+  MEMORY_AVAILABLE_LABEL,
+  MEMORY_CAP_GIB_LABEL,
+  ON_BATTERY_LABEL,
+  ON_BATTERY_NOTE,
+  VIRTUALIZATION_GUIDE,
+  WAITING_FOR_PHONE,
+  WELCOME_LINES,
+  templatesWarning,
+} from "../messages";
 import { NativeApp } from "../native";
 import { DESKTOP_PAGES } from "../page-modules";
 import type { PhoneView, SetupError, SetupView } from "../views";
@@ -211,6 +221,53 @@ describe("first run (§8.2)", () => {
     await until(() => app.argsOf("setup_share").length === 1, "setup_share", root);
     expect(app.argsOf("setup_share")).toEqual([
       { request: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 40 }, keep_awake: true },
+    ]);
+  });
+
+  it("step 3: with live capacity, follows the free memory by default, pauses on battery, and sends both", async () => {
+    app.setup = setupView({ step: "share", share: shareView({ live_capacity: true }) });
+    mount();
+    await shows("Disk space for P2PC");
+    const memorySwitch = input(MEMORY_AVAILABLE_LABEL);
+    const batterySwitch = input(ON_BATTERY_LABEL);
+    expect([memorySwitch.checked, batterySwitch.checked]).toEqual([true, false]);
+    // While the memory switch is on, the RAM figure is the cap.
+    expect(input(MEMORY_CAP_GIB_LABEL).value).toBe("8");
+    expect(text()).toContain(ON_BATTERY_NOTE);
+    buttonIn(root, "Continue").click();
+    await until(() => app.argsOf("setup_share").length === 1, "setup_share", root);
+    expect(app.argsOf("setup_share")).toEqual([
+      {
+        request: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available", on_battery: "pause" },
+        keep_awake: false,
+      },
+    ]);
+  });
+
+  it("step 3: sends the switches as turned, and the RAM figure is the share again with memory off", async () => {
+    app.setup = setupView({ step: "share", share: shareView({ live_capacity: true }) });
+    mount();
+    await shows("Disk space for P2PC");
+    input(MEMORY_AVAILABLE_LABEL).click();
+    await shows("RAM (GiB)");
+    input(ON_BATTERY_LABEL).click();
+    await settle();
+    buttonIn(root, "Continue").click();
+    await until(() => app.argsOf("setup_share").length === 1, "setup_share", root);
+    const [args] = app.argsOf("setup_share") as Array<{ request: Record<string, unknown> }>;
+    expect([args?.request.memory_mode, args?.request.on_battery]).toEqual(["fixed", "run"]);
+  });
+
+  it("step 3: an agent without live capacity gets neither switch nor flag", async () => {
+    app.setup = setupView({ step: "share", share: shareView({ live_capacity: false }) });
+    mount();
+    await shows("Disk space for P2PC");
+    expect(text()).not.toContain(MEMORY_AVAILABLE_LABEL);
+    expect(text()).not.toContain(ON_BATTERY_LABEL);
+    buttonIn(root, "Continue").click();
+    await until(() => app.argsOf("setup_share").length === 1, "setup_share", root);
+    expect(app.argsOf("setup_share")).toEqual([
+      { request: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80 }, keep_awake: false },
     ]);
   });
 

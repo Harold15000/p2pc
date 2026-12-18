@@ -11,6 +11,7 @@ use p2pc_wsl::runner::{Output, POWERSHELL_EXE, RunError, WSL_EXE, encode_powersh
 
 use super::*;
 use crate::autostart::AutostartError;
+use crate::live::OnBattery;
 
 type Matcher = Box<dyn Fn(&Invocation) -> bool + Send + Sync>;
 
@@ -169,6 +170,7 @@ fn the_inventory_gives_the_controls_ranges_and_defaults() {
             gpu_offerable: true,
             default_cpu: 15,
             default_memory_mb: 27_000,
+            live_capacity: false,
         })
     );
     // A GPU whose driver or CDI is not ok, or none at all, is not offered.
@@ -335,10 +337,45 @@ fn node_facts_create_the_agent_config_then_read_the_inventory() {
         Output::with(0, INVENTORY),
     );
     let h = host(runner);
-    assert_eq!(h.node_facts().expect("facts").cpu_cores, 16);
-    assert_eq!(h.runner.distro_commands().len(), 3);
+    let facts = h.node_facts().expect("facts");
+    assert_eq!(facts.cpu_cores, 16);
+    // The status was not readable here: an agent without live capacity, never an error.
+    assert!(!facts.live_capacity);
+    assert_eq!(h.runner.distro_commands().len(), 4);
+    assert_eq!(
+        h.runner.distro_commands().last().expect("the status"),
+        &STATUS_COMMAND.map(String::from)
+    );
     for inv in h.runner.calls() {
         assert_eq!(inv.time_limit(), Some(IN_DISTRO_TIMEOUT));
+    }
+}
+
+#[test]
+fn node_facts_say_whether_the_agent_has_live_capacity() {
+    // (the status' `live_capacity`, has it)
+    let cases = [
+        (
+            r#"{"live_capacity": {"memory_mode": "fixed", "on_battery": "pause"}}"#,
+            true,
+        ),
+        (r#"{"live_capacity": null}"#, false),
+        (r#"{"enrolled": false}"#, false),
+        (
+            r#"{"live_capacity": {"memory_mode": "sometimes", "on_battery": "pause"}}"#,
+            false,
+        ),
+        ("not json", false),
+    ];
+    for (status, has) in cases {
+        let runner = FakeRunner::default();
+        runner.on(runs(&["/usr/bin/test", "-e", AGENT_CONFIG]), Output::with(0, ""));
+        runner.on(
+            runs(&[AGENT_BIN, "--config", AGENT_CONFIG, "inventory", "--json"]),
+            Output::with(0, INVENTORY),
+        );
+        runner.on(runs(&STATUS_COMMAND), Output::with(0, status));
+        assert_eq!(host(runner).node_facts().expect("facts").live_capacity, has, "{status}");
     }
 }
 
@@ -376,6 +413,8 @@ fn the_share_is_set_with_the_agent_s_share_set() {
         share_gib: 120,
         disk_mb: 51_200,
         volumes_mb: 71_680,
+        memory_mode: None,
+        on_battery: None,
     };
     h.apply_share(&share).expect("share");
     assert_eq!(
@@ -412,6 +451,8 @@ fn the_gpu_setting_is_sent_as_all_or_none_never_as_a_boolean() {
             share_gib: 50,
             disk_mb: 25_600,
             volumes_mb: 25_600,
+            memory_mode: None,
+            on_battery: None,
         };
         let command = share_set_command(&share);
         let at = command.iter().position(|a| a == "--gpu").expect("--gpu");
@@ -422,6 +463,87 @@ fn the_gpu_setting_is_sent_as_all_or_none_never_as_a_boolean() {
         );
         assert_eq!(command.len(), 15, "the other flags are unchanged: {command:?}");
     }
+}
+
+#[test]
+fn the_switches_go_in_the_same_share_set_after_the_figures() {
+    let share = ShareRecord {
+        cpu: 6,
+        memory_mb: 12_288,
+        gpu: false,
+        share_gib: 120,
+        disk_mb: 51_200,
+        volumes_mb: 71_680,
+        memory_mode: Some(MemoryMode::Available),
+        on_battery: Some(OnBattery::Run),
+    };
+    let command = share_set_command(&share);
+    assert_eq!(
+        command[5..],
+        [
+            "--cpu",
+            "6",
+            "--memory-mb",
+            "12288",
+            "--gpu",
+            "none",
+            "--disk-mb",
+            "51200",
+            "--volumes-mb",
+            "71680",
+            "--memory",
+            "available",
+            "--on-battery",
+            "run"
+        ]
+        .map(String::from)
+    );
+    // Each one alone, and the other word of each.
+    let memory_only = share_set_command(&ShareRecord {
+        memory_mode: Some(MemoryMode::Fixed),
+        on_battery: None,
+        ..share
+    });
+    assert_eq!(memory_only[15..], ["--memory", "fixed"].map(String::from));
+    let battery_only = share_set_command(&ShareRecord {
+        memory_mode: None,
+        on_battery: Some(OnBattery::Pause),
+        ..share
+    });
+    assert_eq!(battery_only[15..], ["--on-battery", "pause"].map(String::from));
+}
+
+#[test]
+fn the_one_time_switch_sets_the_memory_mode_alone() {
+    let runner = FakeRunner::default();
+    runner.on(
+        starts(&[AGENT_BIN, "--config", AGENT_CONFIG, "share", "set"]),
+        Output::with(0, ""),
+    );
+    let h = host(runner);
+    h.set_memory_mode(MemoryMode::Available).expect("set");
+    assert_eq!(
+        h.runner.distro_commands(),
+        [[
+            AGENT_BIN,
+            "--config",
+            AGENT_CONFIG,
+            "share",
+            "set",
+            "--memory",
+            "available"
+        ]
+        .map(String::from)]
+    );
+    let refusing = FakeRunner::default();
+    refusing.on(
+        starts(&[AGENT_BIN]),
+        Output::with(2, "error: unexpected argument '--memory'"),
+    );
+    let err = host(refusing)
+        .set_memory_mode(MemoryMode::Available)
+        .expect_err("refused");
+    assert_eq!(err.code, SetupErrorCode::ShareFailed);
 }
 
 #[test]
@@ -436,6 +558,8 @@ fn a_refused_share_is_share_failed_with_the_exit_code() {
         share_gib: 1,
         disk_mb: 512,
         volumes_mb: 512,
+        memory_mode: None,
+        on_battery: None,
     };
     let err = host(runner).apply_share(&share).expect_err("refused");
     assert_eq!(err.code, SetupErrorCode::ShareFailed);

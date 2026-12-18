@@ -5,7 +5,8 @@
 //!
 //! The settings: start at sign-in (§8.1: "started at sign-in from `HKCU\…\Run` (opt-out in Settings)"), the
 //! update-check choice of §8.2 step 1 (T2-43; T2-45's updater reads it), and "Keep this PC awake while sharing" of §8.2
-//! step 3 and §8.6 (T2-43 records it). New fields take their default (`#[serde(default)]`), so an older file still
+//! step 3 and §8.6 (T2-43 records it), and whether the one-time switch to "Only use memory this PC is not using" of
+//! §8.10 is done. New fields take their default (`#[serde(default)]`), so an older file still
 //! loads; unknown fields are ignored, so a newer file still loads after a downgrade.
 
 use std::fs;
@@ -31,6 +32,9 @@ pub struct Settings {
     pub update_checks: Option<bool>,
     /// "Keep this PC awake while sharing" (§8.2 step 3, §8.6). Off by default.
     pub keep_awake: bool,
+    /// The one-time switch of a PC set up before live capacity (§8.10, `live::MemoryUpgrade`) is done, or was not
+    /// needed. Once true it never runs again, so a later "off" sticks. `false` in a file from before this version.
+    pub memory_available_set: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +43,7 @@ impl Default for Settings {
             autostart: true,
             update_checks: None,
             keep_awake: false,
+            memory_available_set: false,
         }
     }
 }
@@ -168,9 +173,12 @@ mod tests {
         fs::write(file.path(), br#"{"autostart": false}"#).expect("write");
         let s = file.load().expect("load");
         assert_eq!((s.autostart, s.update_checks, s.keep_awake), (false, None, false));
+        // A PC set up before live capacity: the one-time switch is still to do (§8.10).
+        assert!(!s.memory_available_set);
         let chosen = Settings {
             update_checks: Some(true),
             keep_awake: true,
+            memory_available_set: true,
             ..Settings::default()
         };
         file.save(&chosen).expect("save");

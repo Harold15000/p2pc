@@ -33,6 +33,23 @@ export interface JoinPending {
   node_phrase: string | null;
 }
 
+/** "Only use memory this PC is not using" (§8.10): `available` follows the free memory, `fixed` offers the figure. */
+export type MemoryMode = "available" | "fixed";
+
+/** "Share on battery" (§8.10): `pause` (off, the default) or `run` (on). */
+export type OnBattery = "pause" | "run";
+
+/** Live capacity as the node's agent says it (live.rs `LiveView`). `null` on an agent from before §8.10. */
+export interface LiveView {
+  /** The switches' values in force. */
+  memory_mode: MemoryMode;
+  on_battery: OnBattery;
+  /** "Offering 6.5 GiB of memory now (of at most 12 GiB): …", in `available` mode with the figures only. */
+  offer: string | null;
+  /** The host report is stale: the app must keep running for P2PC to follow this PC's free memory. */
+  follow_note: string | null;
+}
+
 /** The `status` command's answer (core.rs `StatusView`). */
 export interface StatusView {
   state: AppState;
@@ -51,6 +68,9 @@ export interface StatusView {
   busy: boolean;
   /** A control picked in the tray that the window now asks to confirm (§8.4). */
   ask_confirm: ControlId | null;
+  /** While only the battery pause holds (§8.10): when sharing starts again, and how to share on battery. */
+  battery_notice: string | null;
+  live: LiveView | null;
 }
 
 /** The app's settings (settings.rs). */
@@ -91,9 +111,13 @@ export interface DownloadView {
 /** The share in force (setup/record.rs `ShareRecord`). */
 export interface ShareRecord {
   cpu: number;
+  /** In `available` memory mode, the cap ("At most"). */
   memory_mb: number;
   gpu: boolean;
   share_gib: number;
+  /** The switches as this app last sent them; absent when it sent none (an agent from before §8.10). */
+  memory_mode?: MemoryMode;
+  on_battery?: OnBattery;
 }
 
 /** What the share form offers (§8.2 step 3, §8.4). */
@@ -112,6 +136,8 @@ export interface ShareView {
   /** The disk the AI chat and transcription need. */
   templates_gib: number;
   chosen: ShareRecord | null;
+  /** The node's agent has live capacity (§8.10): only then are the two switches shown. */
+  live_capacity: boolean;
 }
 
 /** The pairing QR code as a module matrix: rows of `0` and `1`. */
