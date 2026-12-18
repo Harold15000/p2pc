@@ -2685,6 +2685,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "minisign",
+ "p2pc-agent",
  "p2pc-cli",
  "p2pc-client",
  "p2pc-net",
