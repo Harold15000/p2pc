@@ -15,6 +15,7 @@ use p2pc_wsl::image::Progress;
 
 use super::*;
 use crate::keystore::KeyError;
+use crate::live::{MemoryMode, OnBattery};
 use crate::setup::disk::GIB;
 use crate::setup::host::{HubInit, JoinToken, NodeFacts};
 use crate::setup::hub::{PairedDevice, TicketUse};
@@ -62,6 +63,7 @@ struct Script {
     facts: NodeFacts,
     networking: NetworkingMode,
     apply_share: Result<(), SetupError>,
+    set_memory_mode: Result<(), SetupError>,
     hub_initialised: bool,
     init_hub: Result<HubInit, SetupError>,
     enable_hub: VecDeque<Result<(), SetupError>>,
@@ -86,9 +88,11 @@ impl Default for Script {
                 gpu_offerable: true,
                 default_cpu: 15,
                 default_memory_mb: 24_000,
+                live_capacity: false,
             },
             networking: NetworkingMode::Nat,
             apply_share: Ok(()),
+            set_memory_mode: Ok(()),
             hub_initialised: false,
             init_hub: Ok(HubInit {
                 owner_device_id: "dev_owner".into(),
@@ -182,6 +186,10 @@ impl SetupHost for FakeHost {
         self.call("apply_share");
         self.shares.lock().expect("lock").push(*share);
         self.script().apply_share.clone()
+    }
+    fn set_memory_mode(&self, mode: MemoryMode) -> Result<(), SetupError> {
+        self.call(format!("set_memory_mode {}", mode.as_str()));
+        self.script().set_memory_mode.clone()
     }
     fn hub_initialised(&self) -> Result<bool, SetupError> {
         self.call("hub_initialised");
@@ -411,6 +419,8 @@ fn share(gib: u64) -> ShareRequest {
         memory_mb: 16_384,
         gpu: false,
         share_gib: gib,
+        memory_mode: None,
+        on_battery: None,
     }
 }
 
@@ -804,6 +814,8 @@ fn the_share_is_split_and_applied() {
             memory_mb: 8192,
             gpu: true,
             share_gib: 120,
+            memory_mode: None,
+            on_battery: None,
         })
         .expect("share");
     assert_eq!(v.step, Step::CreateOrJoin);
@@ -817,9 +829,69 @@ fn the_share_is_split_and_applied() {
             share_gib: 120,
             disk_mb: 50 * 1024,
             volumes_mb: 70 * 1024,
+            memory_mode: None,
+            on_battery: None,
         }
     );
     assert_eq!(w.saved().share, Some(applied));
+}
+
+#[test]
+fn the_switches_go_only_to_an_agent_with_live_capacity() {
+    let switches = ShareRequest {
+        memory_mode: Some(MemoryMode::Available),
+        on_battery: Some(OnBattery::Pause),
+        ..share(90)
+    };
+    // An image whose agent predates §8.10: no switch in the view, and a request with one is refused before anything
+    // runs.
+    let w = World::new();
+    let s = w.start();
+    s.welcome(true).expect("welcome");
+    s.run_checks().expect("checks");
+    let v = s.prepare_node(false).expect("prepare");
+    assert!(!v.share.expect("share").live_capacity);
+    assert_eq!(s.apply_share(switches), Err(CommandError::InvalidArgument));
+    assert_eq!(w.host.count("apply_share"), 0);
+
+    // With live capacity: shown, sent in the same `share set`, and recorded.
+    let w = World::new();
+    w.host.script().facts.live_capacity = true;
+    let s = w.start();
+    s.welcome(true).expect("welcome");
+    s.run_checks().expect("checks");
+    let v = s.prepare_node(false).expect("prepare");
+    assert!(v.share.expect("share").live_capacity);
+    assert!(w.saved().node.expect("node").live_capacity);
+    s.apply_share(switches).expect("share");
+    let applied = w.host.shares.lock().expect("lock")[0];
+    assert_eq!(
+        (applied.memory_mode, applied.on_battery),
+        (Some(MemoryMode::Available), Some(OnBattery::Pause))
+    );
+    assert_eq!(w.saved().share, Some(applied));
+}
+
+#[test]
+fn a_request_from_an_older_window_has_no_switch() {
+    let request: ShareRequest =
+        serde_json::from_str(r#"{"cpu": 2, "memory_mb": 4096, "gpu": false, "share_gib": 60}"#).expect("parse");
+    assert!(!request.has_live_switches());
+    let both: ShareRequest = serde_json::from_str(
+        r#"{"cpu": 2, "memory_mb": 4096, "gpu": false, "share_gib": 60, "memory_mode": "fixed", "on_battery": "run"}"#,
+    )
+    .expect("parse");
+    assert_eq!(
+        (both.memory_mode, both.on_battery),
+        (Some(MemoryMode::Fixed), Some(OnBattery::Run))
+    );
+    // A word the app does not know is refused, as an unknown field is.
+    assert!(
+        serde_json::from_str::<ShareRequest>(
+            r#"{"cpu": 2, "memory_mb": 4096, "gpu": false, "share_gib": 60, "memory_mode": "4096"}"#
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::live::{MemoryMode, OnBattery};
 use crate::state::Role;
 
 use super::web_access::WebAccess;
@@ -79,6 +80,10 @@ pub struct NodeRecord {
     pub default_memory_mb: u64,
     /// WSL's networking mode (§10.5).
     pub networking: NetworkingMode,
+    /// The agent in the image has live capacity (§8.10): the Share step shows the two switches. `false` in a record
+    /// from before this version.
+    #[serde(default)]
+    pub live_capacity: bool,
 }
 
 /// The share chosen at step 3 and applied with `p2pc-agent share set` (§8.4).
@@ -93,6 +98,13 @@ pub struct ShareRecord {
     pub disk_mb: u64,
     /// `volumes_mb`.
     pub volumes_mb: u64,
+    /// `--memory`, as this app last sent it (§8.10). `None`: not sent (an agent without live capacity, or a share from
+    /// before this version), and left out of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mode: Option<MemoryMode>,
+    /// `--on-battery`, as `memory_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_battery: Option<OnBattery>,
 }
 
 /// "Create my cloud" (step 4), one flag per sub-step, in the order they run.
@@ -302,6 +314,7 @@ mod tests {
             default_cpu: 7,
             default_memory_mb: 12_000,
             networking: NetworkingMode::Nat,
+            live_capacity: false,
         }
     }
 
@@ -313,6 +326,8 @@ mod tests {
             share_gib: 90,
             disk_mb: 46_080,
             volumes_mb: 46_080,
+            memory_mode: None,
+            on_battery: None,
         }
     }
 

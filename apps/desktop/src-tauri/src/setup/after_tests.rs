@@ -4,6 +4,7 @@
 //! the relays, and "Join again" on the hub PC. The fakes are the first-run flow's.
 
 use super::*;
+use crate::live::{MemoryMode, OnBattery};
 use crate::setup::web_access::WebAccess;
 
 const OTHER_ORIGIN: &str = "https://cloud.example.invalid";
@@ -35,12 +36,17 @@ fn a_share_change_runs_share_set_again_and_is_recorded() {
     let before = w.host.calls().len();
     let quota = w.saved().hub.expect("hub").blobs_quota_mb;
     let changed = s
-        .change_share(ShareRequest {
-            cpu: 4,
-            memory_mb: 8192,
-            gpu: true,
-            share_gib: 90,
-        })
+        .change_share(
+            ShareRequest {
+                cpu: 4,
+                memory_mb: 8192,
+                gpu: true,
+                share_gib: 90,
+                memory_mode: None,
+                on_battery: None,
+            },
+            false,
+        )
         .expect("changed");
     let split = disk::split(90);
     assert_eq!(
@@ -52,6 +58,8 @@ fn a_share_change_runs_share_set_again_and_is_recorded() {
             share_gib: 90,
             disk_mb: split.disk_mb,
             volumes_mb: split.volumes_mb,
+            memory_mode: None,
+            on_battery: None,
         }
     );
     // One `p2pc-agent share set`, with exactly these values; nothing else on the PC is touched.
@@ -71,18 +79,22 @@ fn the_disk_share_is_kept_or_lowered_never_raised() {
     let s = ready(&w);
     let before = w.host.calls().len();
     for gib in [0, 91, 500] {
-        assert_eq!(s.change_share(share(gib)), Err(CommandError::InvalidArgument), "{gib}");
+        assert_eq!(
+            s.change_share(share(gib), false),
+            Err(CommandError::InvalidArgument),
+            "{gib}"
+        );
     }
     assert!(since_ready(&w, before).is_empty(), "nothing ran for a refused share");
-    let lowered = s.change_share(share(40)).expect("lowered");
+    let lowered = s.change_share(share(40), false).expect("lowered");
     assert_eq!(lowered.share_gib, 40);
     assert_eq!((lowered.disk_mb, lowered.volumes_mb), {
         let split = disk::split(40);
         (split.disk_mb, split.volumes_mb)
     });
     // The new share is the new ceiling.
-    assert_eq!(s.change_share(share(41)), Err(CommandError::InvalidArgument));
-    assert_eq!(s.change_share(share(40)).map(|r| r.share_gib), Ok(40));
+    assert_eq!(s.change_share(share(41), false), Err(CommandError::InvalidArgument));
+    assert_eq!(s.change_share(share(40), false).map(|r| r.share_gib), Ok(40));
 }
 
 #[test]
@@ -107,7 +119,11 @@ fn a_share_change_is_checked_against_the_node_as_in_first_run() {
         // This PC offers no GPU.
         ShareRequest { gpu: true, ..good },
     ] {
-        assert_eq!(s.change_share(bad), Err(CommandError::InvalidArgument), "{bad:?}");
+        assert_eq!(
+            s.change_share(bad, false),
+            Err(CommandError::InvalidArgument),
+            "{bad:?}"
+        );
     }
     assert!(since_ready(&w, before).is_empty());
     assert_eq!(w.saved().share.map(|r| r.cpu), Some(8));
@@ -120,10 +136,65 @@ fn a_share_the_agent_refuses_is_failed_and_not_recorded() {
     let recorded = w.saved().share;
     w.host.script().apply_share = Err(SetupError::new(SetupErrorCode::ShareFailed));
     assert_eq!(
-        s.change_share(ShareRequest { cpu: 2, ..share(90) }),
+        s.change_share(ShareRequest { cpu: 2, ..share(90) }, false),
         Err(CommandError::Failed)
     );
     assert_eq!(w.saved().share, recorded);
+}
+
+#[test]
+fn a_share_change_carries_the_switches_only_to_an_agent_with_live_capacity() {
+    let w = World::new();
+    let s = ready(&w);
+    let before = w.host.calls().len();
+    let memory = ShareRequest {
+        memory_mode: Some(MemoryMode::Fixed),
+        ..share(90)
+    };
+    // The agent's status has no live capacity now: refused, nothing runs.
+    assert_eq!(s.change_share(memory, false), Err(CommandError::InvalidArgument));
+    assert!(since_ready(&w, before).is_empty());
+
+    let changed = s.change_share(memory, true).expect("changed");
+    let sent = *w.host.shares.lock().expect("lock").last().expect("sent");
+    assert_eq!((sent.memory_mode, sent.on_battery), (Some(MemoryMode::Fixed), None));
+    assert_eq!(w.saved().share, Some(changed));
+
+    // "Share on battery" from Settings: only that flag is sent, and the memory mode sent before stays recorded.
+    let battery = ShareRequest {
+        on_battery: Some(OnBattery::Run),
+        ..share(90)
+    };
+    let changed = s.change_share(battery, true).expect("changed");
+    let sent = *w.host.shares.lock().expect("lock").last().expect("sent");
+    assert_eq!((sent.memory_mode, sent.on_battery), (None, Some(OnBattery::Run)));
+    assert_eq!(
+        (changed.memory_mode, changed.on_battery),
+        (Some(MemoryMode::Fixed), Some(OnBattery::Run))
+    );
+}
+
+#[test]
+fn the_one_time_switch_sets_available_memory_and_records_it() {
+    let w = World::new();
+    let s = ready(&w);
+    let before = w.host.calls().len();
+    let share_before = w.saved().share.expect("share");
+    s.switch_to_available_memory().expect("switched");
+    assert_eq!(since_ready(&w, before), ["set_memory_mode available"]);
+    let recorded = w.saved().share.expect("share");
+    assert_eq!(recorded.memory_mode, Some(MemoryMode::Available));
+    // The cap is the figure chosen before.
+    assert_eq!(recorded.memory_mb, share_before.memory_mb);
+}
+
+#[test]
+fn a_one_time_switch_the_agent_refuses_is_not_recorded() {
+    let w = World::new();
+    let s = ready(&w);
+    w.host.script().set_memory_mode = Err(SetupError::new(SetupErrorCode::ShareFailed));
+    assert_eq!(s.switch_to_available_memory(), Err(CommandError::Failed));
+    assert_eq!(w.saved().share.and_then(|r| r.memory_mode), None);
 }
 
 #[test]
@@ -132,13 +203,14 @@ fn nothing_after_first_run_is_available_before_first_run_has_finished() {
     let s = to_phone(&w);
     let before = w.host.calls().len();
     let hub_calls = w.hub.calls().len();
-    assert_eq!(s.change_share(share(90)), Err(CommandError::NotAllowed));
+    assert_eq!(s.change_share(share(90), false), Err(CommandError::NotAllowed));
     assert_eq!(s.web_access(), Err(CommandError::NotAllowed));
     assert_eq!(
         s.change_web_access(OTHER_ORIGIN, &relays(&[OTHER_RELAY])),
         Err(CommandError::NotAllowed)
     );
     assert_eq!(s.rejoin(), Err(CommandError::NotAllowed));
+    assert_eq!(s.switch_to_available_memory(), Err(CommandError::NotAllowed));
     assert!(since_ready(&w, before).is_empty());
     assert_eq!(w.hub.calls().len(), hub_calls);
 }

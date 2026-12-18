@@ -208,6 +208,64 @@ pub fn gib(mb: u64) -> String {
     }
 }
 
+/// What the one-time switch to "Only use memory this PC is not using" should do now (§8.10 "Desktop app": PCs set up
+/// before this version).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeStep {
+    /// Nothing now: done before, or not possible yet (first run not finished, the status not read, an old agent, or
+    /// an attempt of this start already failed).
+    Nothing,
+    /// Nothing to run: the mode was already chosen with this app, or the agent already follows the free memory. Only
+    /// the settings flag is written, so that it never runs.
+    Record,
+    /// `p2pc-agent share set --memory available`, once, keeping `memory_mb` as the cap.
+    Run,
+}
+
+/// What the switch reads, at one moment.
+#[derive(Debug, Clone, Copy)]
+pub struct UpgradeFacts<'a> {
+    /// The settings flag: the switch is done (or was never needed). It never runs again, so a later "off" sticks.
+    pub done: bool,
+    /// First run has finished on this PC.
+    pub finished: bool,
+    /// The mode this app sent with the share it recorded: `Some` when the share was chosen with the switches.
+    pub recorded: Option<MemoryMode>,
+    /// The agent's live capacity from its status. `None`: an agent from before §8.10, or not read yet.
+    pub live: Option<&'a LiveCapacity>,
+}
+
+/// The one-time switch: at most one attempt per start of the app, until one succeeds.
+#[derive(Debug, Default)]
+pub struct MemoryUpgrade {
+    tried: bool,
+}
+
+impl MemoryUpgrade {
+    /// What to do now.
+    pub fn step(&self, facts: UpgradeFacts<'_>) -> UpgradeStep {
+        if facts.done || !facts.finished {
+            return UpgradeStep::Nothing;
+        }
+        // An old agent has no `--memory`: skipped, and tried again once it has one (after an image upgrade).
+        let Some(live) = facts.live else {
+            return UpgradeStep::Nothing;
+        };
+        if facts.recorded.is_some() || live.memory_mode == MemoryMode::Available {
+            return UpgradeStep::Record;
+        }
+        if self.tried {
+            return UpgradeStep::Nothing;
+        }
+        UpgradeStep::Run
+    }
+
+    /// The attempt of this start failed: the next start tries again.
+    pub fn failed(&mut self) {
+        self.tried = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -377,5 +435,80 @@ mod tests {
         );
         assert!(serde_json::from_value::<MemoryMode>(json!("4096")).is_err());
         assert!(serde_json::from_value::<OnBattery>(json!("Pause")).is_err());
+    }
+
+    // --- The one-time switch ---
+
+    fn agent(mode: MemoryMode) -> LiveCapacity {
+        LiveCapacity {
+            memory_mode: mode,
+            ..LiveCapacity::parse(Some(&printed())).expect("parse")
+        }
+    }
+
+    fn facts(live: Option<&LiveCapacity>) -> UpgradeFacts<'_> {
+        UpgradeFacts {
+            done: false,
+            finished: true,
+            recorded: None,
+            live,
+        }
+    }
+
+    #[test]
+    fn a_pc_set_up_before_live_capacity_switches_to_available_memory_once() {
+        let fixed = agent(MemoryMode::Fixed);
+        let upgrade = MemoryUpgrade::default();
+        assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Run);
+        // Done: the flag is written, and it never runs again, even with the agent in `fixed` (a later "off").
+        assert_eq!(
+            upgrade.step(UpgradeFacts {
+                done: true,
+                ..facts(Some(&fixed))
+            }),
+            UpgradeStep::Nothing
+        );
+    }
+
+    #[test]
+    fn the_switch_is_skipped_on_an_old_agent_and_before_first_run_has_finished() {
+        let fixed = agent(MemoryMode::Fixed);
+        let upgrade = MemoryUpgrade::default();
+        assert_eq!(upgrade.step(facts(None)), UpgradeStep::Nothing);
+        assert_eq!(
+            upgrade.step(UpgradeFacts {
+                finished: false,
+                ..facts(Some(&fixed))
+            }),
+            UpgradeStep::Nothing
+        );
+    }
+
+    #[test]
+    fn a_failed_switch_waits_for_the_next_start() {
+        let fixed = agent(MemoryMode::Fixed);
+        let mut upgrade = MemoryUpgrade::default();
+        assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Run);
+        upgrade.failed();
+        assert_eq!(upgrade.step(facts(Some(&fixed))), UpgradeStep::Nothing);
+        // The next start of the app.
+        let next_start = MemoryUpgrade::default();
+        assert_eq!(next_start.step(facts(Some(&fixed))), UpgradeStep::Run);
+    }
+
+    #[test]
+    fn a_mode_already_chosen_or_in_force_is_only_recorded() {
+        let fixed = agent(MemoryMode::Fixed);
+        let available = agent(MemoryMode::Available);
+        let upgrade = MemoryUpgrade::default();
+        // Chosen at first run with this app: "off" stays off.
+        assert_eq!(
+            upgrade.step(UpgradeFacts {
+                recorded: Some(MemoryMode::Fixed),
+                ..facts(Some(&fixed))
+            }),
+            UpgradeStep::Record
+        );
+        assert_eq!(upgrade.step(facts(Some(&available))), UpgradeStep::Record);
     }
 }

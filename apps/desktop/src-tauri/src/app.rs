@@ -50,7 +50,7 @@ use crate::autostart::{self, AutostartError};
 use crate::bridge::Bridge;
 use crate::bridge::glue as bridge;
 use crate::capabilities::MAIN_WINDOW;
-use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, run_reserved};
+use crate::core::{CommandError, ControlError, Core, NodeControl, NodeSeen, StatusView, run_reserved};
 use crate::host_report::{HaltBeforeStop, HostReporter, Reporter, SystemReading, WslSpawn};
 use crate::invite::failure::JoinFailure;
 use crate::invite::listener::Listener;
@@ -59,7 +59,9 @@ use crate::invite::remove::{self as removal, RemoveFailure};
 use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
+use crate::live::{MemoryUpgrade, UpgradeFacts, UpgradeStep};
 use crate::navigation::{self, Navigation};
+use crate::node::agent;
 use crate::node::monitor::{Monitor, POLL_INTERVAL, TIMER_FILE};
 use crate::settings::{Settings, SettingsFile, Startup, startup};
 use crate::setup::flow::{Setup, SetupView, ShareRequest, WebAccessView};
@@ -316,6 +318,7 @@ fn start_host_reporter(app: &AppHandle, node: Arc<AppNode>) -> HostReporter {
 fn spawn_status_poll(app: AppHandle, node: Arc<AppNode>, timer_file: Option<PathBuf>) {
     std::thread::spawn(move || {
         let mut monitor = Monitor::new(timer_file);
+        let mut upgrade = MemoryUpgrade::default();
         loop {
             if let Some(shared) = app.try_state::<Shared>() {
                 // The monitor stops the node itself when the cloud is gone: the host reporter's child goes first.
@@ -326,10 +329,50 @@ fn spawn_status_poll(app: AppHandle, node: Arc<AppNode>, timer_file: Option<Path
                 if monitor.tick(&shared.core, &probe, ThreadPause.now()) {
                     refresh_tray(&app);
                 }
+                upgrade_memory_mode(&app, &shared, &mut upgrade);
             }
             std::thread::sleep(POLL_INTERVAL);
         }
     });
+}
+
+/// The one-time switch of §8.10 "Desktop app": a PC set up before live capacity gets "Only use memory this PC is not
+/// using" once, after a look that read an agent with it ([`MemoryUpgrade`] decides). It holds the app's slot while
+/// `share set` runs. A refused command is tried again at the next start of the app; a state or a busy slot that does
+/// not permit it now waits for a later look.
+fn upgrade_memory_mode(app: &AppHandle, shared: &Shared, upgrade: &mut MemoryUpgrade) {
+    let done = shared.settings.lock().map_or(true, |s| s.memory_available_set);
+    let record = shared.setup.record().ok();
+    let live = shared.core.lock().ok().and_then(|core| core.live().cloned());
+    let facts = UpgradeFacts {
+        done,
+        finished: record.as_ref().is_some_and(|r| r.finished().is_some()),
+        recorded: record
+            .as_ref()
+            .and_then(|r| r.share)
+            .and_then(|share| share.memory_mode),
+        live: live.as_ref(),
+    };
+    match upgrade.step(facts) {
+        UpgradeStep::Nothing => {}
+        UpgradeStep::Record => {
+            let _ = save_setting(app, |s| s.memory_available_set = true);
+        }
+        UpgradeStep::Run => {
+            let setup = Arc::clone(&shared.setup);
+            match run_reserved(&shared.core, node_runs, || (setup.switch_to_available_memory(), None)) {
+                Ok(Ok(())) => {
+                    eprintln!("p2pc: memory: now only the memory this PC is not using is offered");
+                    let _ = save_setting(app, |s| s.memory_available_set = true);
+                }
+                Ok(Err(_)) => {
+                    eprintln!("p2pc: memory: the switch to available memory failed; trying again at the next start");
+                    upgrade.failed();
+                }
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 /// The `HKCU\…\RunOnce` key of this OS (first-run step 2a).
@@ -786,7 +829,22 @@ async fn reserved<T: Send + 'static>(
 /// force from `setup_status`.
 #[tauri::command]
 async fn share_change(app: AppHandle, request: ShareRequest) -> Result<ShareRecord, CommandError> {
-    reserved(&app, node_runs, None, move |s| s.change_share(request)).await
+    // The switches of §8.10 go only to an agent whose status has live capacity now (its image may be older or newer
+    // than first run's).
+    let live_capacity = app.state::<Shared>().core()?.live().is_some();
+    let changed = reserved(&app, node_runs, None, move |s| s.change_share(request, live_capacity)).await?;
+    // The window shows the switches as the agent has them: its status is read again at once, not at the next poll.
+    let app2 = app.clone();
+    let _ = blocking(move || {
+        let shared = app2.state::<Shared>();
+        if let Some(status) = agent::read_status(shared.node.host()) {
+            shared.core()?.set_node_seen(NodeSeen::Read(status.live));
+        }
+        Ok(())
+    })
+    .await;
+    refresh_tray(&app);
+    Ok(changed)
 }
 
 /// Settings on the hub PC: the web app's address that pairing QR codes point to, and the hub's relays (§9.6 item 3).

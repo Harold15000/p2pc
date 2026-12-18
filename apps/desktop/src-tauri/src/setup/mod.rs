@@ -69,6 +69,7 @@ mod tests {
                 default_cpu: 1,
                 default_memory_mb: 1024,
                 networking: super::record::NetworkingMode::Nat,
+                live_capacity: false,
             }),
             share: Some(super::record::ShareRecord {
                 cpu: 1,
@@ -77,6 +78,8 @@ mod tests {
                 share_gib: 1,
                 disk_mb: 512,
                 volumes_mb: 512,
+                memory_mode: None,
+                on_battery: None,
             }),
             phone: Some(PhoneOutcome::Skipped),
             ..r

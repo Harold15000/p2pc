@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 use p2pc_wsl::checks::ChecksReport;
 use p2pc_wsl::image::Progress;
 
+use crate::live::MemoryMode;
+
 use super::errors::SetupError;
 use super::record::{NetworkingMode, ShareRecord};
 use super::web_access::WebAccess;
@@ -45,6 +47,9 @@ pub struct NodeFacts {
     /// What the agent offers by default.
     pub default_cpu: u32,
     pub default_memory_mb: u64,
+    /// The agent's `status --json` has a `live_capacity` object (§8.10): it takes `share set --memory` and
+    /// `--on-battery`.
+    pub live_capacity: bool,
 }
 
 /// What `p2pc-server init --owner-device` printed. Nothing secret: the device proves itself with its own key.
@@ -118,8 +123,13 @@ pub trait SetupHost: Send + Sync {
     /// WSL's networking mode, from `wslinfo --networking-mode` in the distro (§10.5).
     fn networking_mode(&self) -> NetworkingMode;
 
-    /// Step 3: `p2pc-agent share set --cpu … --memory-mb … --gpu … --disk-mb … --volumes-mb …` (§8.4).
+    /// Step 3: `p2pc-agent share set --cpu … --memory-mb … --gpu … --disk-mb … --volumes-mb …` (§8.4), with
+    /// `--memory` and `--on-battery` when the share carries them (§8.10).
     fn apply_share(&self, share: &ShareRecord) -> Result<(), SetupError>;
+
+    /// `p2pc-agent share set --memory <mode>` alone: the rest of the share, `--memory-mb` (the cap) included, stays
+    /// (§8.10, the one-time switch of a PC set up before live capacity).
+    fn set_memory_mode(&self, mode: MemoryMode) -> Result<(), SetupError>;
 
     /// The hub's data dir in the distro is already initialised (`server.toml` exists).
     fn hub_initialised(&self) -> Result<bool, SetupError>;
@@ -187,6 +197,9 @@ impl SetupHost for UnavailableHost {
         NetworkingMode::Unknown
     }
     fn apply_share(&self, _: &ShareRecord) -> Result<(), SetupError> {
+        unavailable()
+    }
+    fn set_memory_mode(&self, _: MemoryMode) -> Result<(), SetupError> {
         unavailable()
     }
     fn hub_initialised(&self) -> Result<bool, SetupError> {

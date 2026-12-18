@@ -27,6 +27,7 @@ use p2pc_wsl::checks::{ChecksReport, WslState};
 use p2pc_wsl::image::Progress;
 
 use crate::core::CommandError;
+use crate::live::{MemoryMode, OnBattery};
 use crate::state::Role;
 use crate::tray::HUB_NOTICE;
 use crate::update::release::Release;
@@ -70,6 +71,20 @@ pub struct ShareRequest {
     pub gpu: bool,
     /// "Disk space for P2PC", `D`, in GiB.
     pub share_gib: u64,
+    /// "Only use memory this PC is not using" (§8.10, `share set --memory`): only when the node's agent has live
+    /// capacity. `None`: not sent, the agent keeps what it has.
+    #[serde(default)]
+    pub memory_mode: Option<MemoryMode>,
+    /// "Share on battery" (§8.10, `share set --on-battery`), as `memory_mode`.
+    #[serde(default)]
+    pub on_battery: Option<OnBattery>,
+}
+
+impl ShareRequest {
+    /// The request carries a switch of §8.10, which an agent without live capacity refuses as an unknown flag.
+    pub fn has_live_switches(&self) -> bool {
+        self.memory_mode.is_some() || self.on_battery.is_some()
+    }
 }
 
 /// The image download.
@@ -155,6 +170,8 @@ pub struct ShareView {
     pub templates_gib: u64,
     /// The share already applied, if any.
     pub chosen: Option<ShareRecord>,
+    /// The node's agent has live capacity (§8.10): only then are the two switches shown and sent.
+    pub live_capacity: bool,
 }
 
 /// A QR code as rows of modules, `'1'` dark and `'0'` light, without the quiet zone.
@@ -505,6 +522,7 @@ impl Setup {
                 disk_default_gib: range.map(|g| g.default_gib),
                 templates_gib: disk::TEMPLATES_SHARE_GIB,
                 chosen: r.share,
+                live_capacity: n.live_capacity,
             }
         });
         let mut warnings = Vec::new();
@@ -719,6 +737,7 @@ impl Setup {
                         default_cpu: facts.default_cpu,
                         default_memory_mb: facts.default_memory_mb,
                         networking,
+                        live_capacity: facts.live_capacity,
                     });
                 })?;
             }
@@ -765,7 +784,8 @@ impl Setup {
             let cpu_ok = (1..=node.cpu_cores).contains(&request.cpu);
             let memory_ok = (MIN_MEMORY_MB..=node.memory_mb).contains(&request.memory_mb);
             let gpu_ok = !request.gpu || node.gpu_offerable;
-            if !(cpu_ok && memory_ok && gpu_ok) {
+            let switches_ok = !request.has_live_switches() || node.live_capacity;
+            if !(cpu_ok && memory_ok && gpu_ok && switches_ok) {
                 return Err(CommandError::InvalidArgument);
             }
             // The range is measured again now: the free space may have changed since the window got it.
@@ -783,6 +803,8 @@ impl Setup {
                 share_gib: request.share_gib,
                 disk_mb: split.disk_mb,
                 volumes_mb: split.volumes_mb,
+                memory_mode: request.memory_mode,
+                on_battery: request.on_battery,
             };
             if let Err(e) = s.host.apply_share(&share) {
                 return s.set_error(e);

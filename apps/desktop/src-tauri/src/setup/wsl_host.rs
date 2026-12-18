@@ -28,6 +28,8 @@ use p2pc_wsl::runner::{CommandRunner, Host, Invocation, Pause, in_distro, powers
 use p2pc_wsl::task::{self, TaskContext};
 
 use crate::autostart::{RUN_VALUE_NAME, RunKey, open_command_line};
+use crate::live::{LiveCapacity, MemoryMode};
+use crate::node::agent::STATUS_COMMAND;
 
 use super::errors::{SetupError, SetupErrorCode, from_image_error, from_import_error};
 use super::host::{HubInit, JoinResult, JoinToken, NodeFacts, SetupHost, WslInstall};
@@ -146,6 +148,7 @@ pub fn parse_inventory(json: &str) -> Option<NodeFacts> {
         gpu_offerable: inv.gpu_status.status == "ok" && !inv.gpus.is_empty() && inv.offered.gpu > 0,
         default_cpu: offered_cpu,
         default_memory_mb: inv.offered.memory_mb.min(inv.memory_mb),
+        live_capacity: false,
     })
 }
 
@@ -231,7 +234,7 @@ pub fn gpu_share_arg(gpu: bool) -> &'static str {
 
 /// `p2pc-agent share set …` (§8.4) for a share.
 pub fn share_set_command(share: &ShareRecord) -> Vec<String> {
-    [
+    let mut command: Vec<String> = [
         AGENT_BIN,
         "--config",
         AGENT_CONFIG,
@@ -249,7 +252,38 @@ pub fn share_set_command(share: &ShareRecord) -> Vec<String> {
         &share.volumes_mb.to_string(),
     ]
     .map(String::from)
-    .to_vec()
+    .to_vec();
+    // §8.10: in the same command, so that the share and its switches change together. An agent without live capacity
+    // refuses them: the share then carries none (`flow`, `after`).
+    if let Some(mode) = share.memory_mode {
+        command.extend(["--memory".to_owned(), mode.as_str().to_owned()]);
+    }
+    if let Some(rule) = share.on_battery {
+        command.extend(["--on-battery".to_owned(), rule.as_str().to_owned()]);
+    }
+    command
+}
+
+/// `p2pc-agent share set --memory <mode>`, nothing else (§8.10).
+pub fn memory_mode_command(mode: MemoryMode) -> [&'static str; 7] {
+    [
+        AGENT_BIN,
+        "--config",
+        AGENT_CONFIG,
+        "share",
+        "set",
+        "--memory",
+        mode.as_str(),
+    ]
+}
+
+/// Whether the agent's `status --json` has live capacity (§8.10): its `live_capacity` object, read as the status poll
+/// reads it. Anything else, unreadable output included, is an agent without it.
+pub fn has_live_capacity(status_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(status_json)
+        .ok()
+        .and_then(|status| LiveCapacity::parse(status.get("live_capacity")))
+        .is_some()
 }
 
 /// The real host.
@@ -474,7 +508,15 @@ impl<R: CommandRunner + Send + Sync, P: Pause + Send + Sync> SetupHost for WslHo
             .run_in_distro(&[AGENT_BIN, "--config", AGENT_CONFIG, "inventory", "--json"], None)
             .filter(|o| o.success())
             .ok_or_else(unreadable)?;
-        parse_inventory(&out.stdout_text()).ok_or_else(unreadable)
+        let mut facts = parse_inventory(&out.stdout_text()).ok_or_else(unreadable)?;
+        // Whether the agent has live capacity (§8.10): an older one, or a status that cannot be read, gets no switch.
+        // `status --json` reads local files only; before enrollment it also creates the node's key, which the join
+        // reads later (§5.4 step 2).
+        facts.live_capacity = self
+            .run_in_distro(&STATUS_COMMAND, None)
+            .filter(|o| o.success())
+            .is_some_and(|o| has_live_capacity(&o.stdout_text()));
+        Ok(facts)
     }
 
     fn networking_mode(&self) -> NetworkingMode {
@@ -494,6 +536,20 @@ impl<R: CommandRunner + Send + Sync, P: Pause + Send + Sync> SetupHost for WslHo
         let command = share_set_command(share);
         let args: Vec<&str> = command.iter().map(String::as_str).collect();
         match self.run_in_distro(&args, None) {
+            Some(out) if out.success() => Ok(()),
+            Some(out) => Err(SetupError::with_detail(
+                SetupErrorCode::ShareFailed,
+                format!("p2pc-agent share set ended with exit code {}", out.code.unwrap_or(-1)),
+            )),
+            None => Err(SetupError::with_detail(
+                SetupErrorCode::ShareFailed,
+                "p2pc-agent could not run",
+            )),
+        }
+    }
+
+    fn set_memory_mode(&self, mode: MemoryMode) -> Result<(), SetupError> {
+        match self.run_in_distro(&memory_mode_command(mode), None) {
             Some(out) if out.success() => Ok(()),
             Some(out) => Err(SetupError::with_detail(
                 SetupErrorCode::ShareFailed,
