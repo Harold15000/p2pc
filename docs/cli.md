@@ -289,7 +289,8 @@ asked for devices has a `devices` line. `cancel` is idempotent on the server.
 
 ### `p2pc machines`
 
-Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`), approval, platform, CPU, RAM and GPU
+Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`, and `(paused)` while the machine's owner
+has paused sharing with `p2pc-agent share set --paused true`), approval, platform, CPU, RAM and GPU
 **free/offered**, the job devices the machine offers now (`DEVICES`: `kvm`, or `-` for none) and when the machine was
 last seen. `p2pc machines show` has the same in its `devices` line. A machine offers a device only while its owner has
 it turned on (`p2pc-agent share set --devices kvm`) and the machine's own check of the device passes; see

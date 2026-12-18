@@ -933,6 +933,51 @@ fn machines_lists_name_state_platform_and_capacity() {
     assert_eq!(serde_json::from_str::<Vec<Value>>(&json_out.stdout).unwrap().len(), 2);
 }
 
+/// Pilot of 0.2.0-beta.1 (FL-04): a machine whose owner paused sharing (`inventory.owner_paused`) says so in the
+/// state column, in the list and in `show`, instead of a bare `online` next to its free capacity. `false` and an
+/// agent that never sends the field read as before.
+#[test]
+fn machines_show_a_machine_paused_by_its_owner() {
+    let (a, b, c, d) = (
+        NodeId::generate(),
+        NodeId::generate(),
+        NodeId::generate(),
+        NodeId::generate(),
+    );
+    let mut paused = fixtures::node(a, "paused-box");
+    paused.inventory.owner_paused = Some(true);
+    let mut both = fixtures::node(b, "both-box");
+    both.inventory.owner_paused = Some(true);
+    both.draining = true;
+    let mut sharing = fixtures::node(c, "sharing-box");
+    sharing.inventory.owner_paused = Some(false);
+    let old = fixtures::node(d, "old-box");
+    let server = machines_server(vec![paused, both, sharing, old]);
+    let cli = Cli::new().with_server(&server);
+    let out = cli.run(&["machines"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let line = |name: &str| {
+        out.stdout
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} in {}", out.stdout))
+            .to_string()
+    };
+    assert!(line("paused-box").contains("online (paused)"), "{}", line("paused-box"));
+    assert!(
+        line("both-box").contains("online (draining, paused)"),
+        "{}",
+        line("both-box")
+    );
+    for name in ["sharing-box", "old-box"] {
+        assert!(!line(name).contains("paused"), "{}", line(name));
+        assert!(line(name).contains("online"), "{}", line(name));
+    }
+    let show = cli.run(&["machines", "show", "paused-box"]);
+    assert_eq!(show.code, 0, "{show:?}");
+    assert!(show.stdout.contains("online (paused)"), "{}", show.stdout);
+}
+
 #[test]
 fn machines_resolve_names_by_listing_and_ids_directly() {
     let (a, b) = (NodeId::generate(), NodeId::generate());
