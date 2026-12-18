@@ -559,7 +559,7 @@ async fn run_says_hello_heartbeats_and_routes_over_iroh() {
     let hello = recv(&mut r).await.unwrap();
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["agent_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(hello["features"], json!([]));
+    assert_eq!(hello["features"], json!(["job_devices"]));
     assert_eq!(hello["running"], json!([]));
     assert_eq!(hello["inventory"]["hostname"], "node-1");
     send(&mut w, welcome(NodeId::generate(), owner)).await;
@@ -664,7 +664,7 @@ async fn the_server_opens_port_streams_on_the_agents_connection_over_iroh() {
 
     let (conn, mut w, mut r) = accept(&server).await;
     let hello = recv(&mut r).await.unwrap();
-    assert_eq!(hello["features"], json!(["service_jobs"]));
+    assert_eq!(hello["features"], json!(["service_jobs", "job_devices"]));
     send(&mut w, welcome(NodeId::generate(), owner)).await;
     let lease_id = p2pc_proto::ids::LeaseId::generate();
     let port_open =

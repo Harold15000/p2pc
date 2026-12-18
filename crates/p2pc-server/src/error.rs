@@ -92,6 +92,21 @@ impl ApiError {
         )
     }
 
+    /// `403 job_device_not_allowed` (H2 §11.6 "Who may ask"): the caller may not ask for the job device `device`.
+    /// `device` is a name of the closed list (the body was validated), never free input.
+    #[must_use]
+    pub fn job_device_not_allowed(device: &str) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            p2pc_proto::api::H2ErrorCode::JobDeviceNotAllowed.as_str(),
+            "Forbidden",
+            format!(
+                "This caller may not ask for the device `{device}`: only a key with the `admin` scope, or a key \
+                 whose `allowed_devices` names it, may. A paired device never may."
+            ),
+        )
+    }
+
     /// `402 cap_exceeded`: the job's estimate does not fit under the key's daily cap (§11). The figures are the
     /// key's own, in units with three decimals.
     #[must_use]

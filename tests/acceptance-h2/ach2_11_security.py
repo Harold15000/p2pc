@@ -5,7 +5,7 @@ pentest finds no critical issue.
 The harness runs the three suites once (``h2si.run_suites``: the root workspace's ``cargo test``, the desktop app's,
 and the web app's vitest and sink lint when ``apps/web/node_modules`` exists) and gives one check per invariant:
 
-* SI-H2-1 to SI-H2-22, from spec H2 §15.1: the tests that cite the row (``SI-H2-<n>`` in a Rust test's name, doc
+* SI-H2-1 to SI-H2-23, from spec H2 §15.1: the tests that cite the row (``SI-H2-<n>`` in a Rust test's name, doc
   comment or body, or in a web test's title) must exist and pass. An ``#[ignore]``d test (real Podman) makes the row a
   skip with the command that runs it on a test node (``--include-ignored``), never a pass.
 * SI-1 to SI-13, from spec H1 §8.1: the tests the H1 suite's AC-11 expects (its patterns, imported from
@@ -37,7 +37,7 @@ HOW = "**Scripted** + manual pentest."
 AUTOMATED = (
     "the root workspace's, the desktop app's and the web app's test suites run once (cargo test, vitest and the sink "
     "lint)",
-    "each of SI-H2-1 to SI-H2-22: the tests that cite it exist and pass",
+    "each of SI-H2-1 to SI-H2-23: the tests that cite it exist and pass",
     "each of H1's SI-1 to SI-13: the tests the H1 suite's AC-11 expects exist and pass",
     "with --web-url: check-headers.sh finds every header of §9.5 on the deployed web app, with a CSP that allows at "
     "least one relay and every --relay (n0: n0's public relays)",

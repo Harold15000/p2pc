@@ -27,12 +27,13 @@ use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 use p2pc_proto::api::{
-    Capacity, CpuInfo, GpuInfo, GpuStatus, GpuStatusKind, Inventory, Platform, SandboxCapability, Wsl2Health,
+    Capacity, CpuInfo, GpuInfo, GpuStatus, GpuStatusKind, Inventory, JobDevice, Platform, SandboxCapability, Wsl2Health,
 };
 use p2pc_proto::protocol::{MAX_TEXT_LEN, ProtocolViolation, validate_inventory};
 use serde::Serialize;
 
 use crate::config::{Config, ConfigError, Hardware, MissingGpu, ResolvedShare, Runtime};
+use crate::devices::{self, ConfDevices, DeviceReport, DeviceState, KvmFacts};
 use crate::host::Host;
 use crate::parse;
 use crate::platform::{self, PodmanFacts, Problem, SandboxFacts, Tool};
@@ -173,6 +174,8 @@ pub struct Probe {
     pub notes: Vec<String>,
     /// WSL2 with `/dev/dxg` only: the distro's boot status ([`boot`]).
     pub boot: Option<BootStatus>,
+    /// What the `kvm` check looks at (H2 §11.6), whether or not the owner turned the device on.
+    pub kvm: KvmFacts,
 }
 
 /// Agent-side facts that are not part of the wire inventory, for `p2pc-agent inventory --json` and `doctor`.
@@ -201,6 +204,10 @@ pub struct LocalDetails {
     /// WSL2 with `/dev/dxg` only: the distro's boot status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootStatus>,
+    /// The job devices the owner turned on (`share.devices`, H2 §11.6), each with the verdict of its check. Only the
+    /// offered ones are in the wire inventory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceReport>,
 }
 
 /// An inventory, ready to send, and the local details behind it.
@@ -215,17 +222,31 @@ pub struct Report {
 /// Probes the machine and builds a validated inventory. Never cached. A GPU UUID in `share.gpus` that is not on the
 /// machine is an error: use this at start and in `doctor`, where it is most likely a typo.
 pub async fn detect(host: &Host, runner: &impl CommandRunner, config: &Config) -> Result<Report, DetectError> {
-    probe(host, runner, config.runtime, &config.data_dir, config.detect_timeout())
-        .await
-        .report(config)
+    probe(
+        host,
+        runner,
+        config.runtime,
+        &config.data_dir,
+        &config.share.devices,
+        config.detect_timeout(),
+    )
+    .await
+    .report(config)
 }
 
 /// [`detect`] for the periodic re-detection (every 10 minutes, and on every `Hello`): a listed GPU that is not
 /// there any more (an unplugged eGPU) is skipped with a warning, so it never stops the whole detection.
 pub async fn detect_periodic(host: &Host, runner: &impl CommandRunner, config: &Config) -> Result<Report, DetectError> {
-    probe(host, runner, config.runtime, &config.data_dir, config.detect_timeout())
-        .await
-        .report_with(config, MissingGpu::Skip)
+    probe(
+        host,
+        runner,
+        config.runtime,
+        &config.data_dir,
+        &config.share.devices,
+        config.detect_timeout(),
+    )
+    .await
+    .report_with(config, MissingGpu::Skip)
 }
 
 /// What the plain file reads of one detection found (`/proc`, `/etc`, `/dev`).
@@ -249,6 +270,12 @@ struct HostFacts {
     wsl_conf: Option<String>,
     windows_path: Vec<String>,
     binfmt_interop: bool,
+    /// The `kvm` check's inputs (H2 §11.6).
+    kvm: KvmFacts,
+    /// The `containers.conf` files with a `devices` default (H2 §11.6).
+    containers_conf: Vec<ConfDevices>,
+    /// Why this process is not the agent's user, so `containers_conf` is about another user's files (FL-04).
+    not_the_agent: Option<String>,
 }
 
 impl HostFacts {
@@ -272,14 +299,46 @@ impl HostFacts {
             wsl_conf: None,
             windows_path: Vec::new(),
             binfmt_interop: false,
+            kvm: KvmFacts::unknown(UNREAD),
+            // Fail closed (H2 §11.6): unread files cannot show that no `devices` default is set.
+            containers_conf: vec![ConfDevices {
+                file: "containers.conf".into(),
+                devices: Vec::new(),
+                unreadable: Some(UNREAD.into()),
+            }],
+            not_the_agent: None,
         }
     }
 }
 
-/// Blocking: reads the machine's files. Run it only from `spawn_blocking`.
-fn read_host_facts(host: &Host) -> HostFacts {
+/// Why a fact is unknown when the detection's file reads did not finish.
+const UNREAD: &str = "the machine's files could not be read in time";
+
+/// Why the `kvm` facts are unknown on a node whose owner did not turn the device on: nothing looked at it.
+const NOT_TURNED_ON: &str = "the device is not turned on, so it was not looked at";
+
+/// Why a check that must run as the agent's user would not: the data dir belongs to someone else, so this process
+/// (`sudo p2pc-agent doctor`) is not the agent's user. The same test as doctor's egress socket check.
+fn not_the_agent(data_dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let euid = rustix::process::geteuid().as_raw();
+    match std::fs::metadata(data_dir) {
+        Ok(meta) if meta.is_dir() && meta.uid() != euid => Some(format!(
+            "the data dir belongs to uid {}, and this runs as uid {euid}; run it as the agent's user: sudo -u p2pc \
+             p2pc-agent doctor",
+            meta.uid()
+        )),
+        _ => None,
+    }
+}
+
+/// Blocking: reads the machine's files. Run it only from `spawn_blocking`. `data_dir` is the real path of the agent's
+/// data dir: its owner says whether this process is the agent's user. `kvm_on`: whether the owner turned `kvm` on; only
+/// then is `/dev/kvm` looked at.
+fn read_host_facts(host: &Host, data_dir: &Path, kvm_on: bool) -> HostFacts {
     let cpu = host.read("/proc/cpuinfo").map(|t| parse::cpuinfo(&t)).ok();
     let platform = platform::detect(host);
+    let not_the_agent = not_the_agent(data_dir);
     HostFacts {
         platform,
         hostname: hostname(host),
@@ -310,6 +369,13 @@ fn read_host_facts(host: &Host) -> HostFacts {
         wsl_conf: host.read("/etc/wsl.conf").ok(),
         windows_path: host.path_var().map(parse::windows_path_entries).unwrap_or_default(),
         binfmt_interop: platform::binfmt_interop_visible(host),
+        kvm: if kvm_on {
+            devices::kvm_facts(host, not_the_agent.as_deref())
+        } else {
+            KvmFacts::unknown(NOT_TURNED_ON)
+        },
+        containers_conf: devices::containers_conf_devices(host, host.containers_conf_env()),
+        not_the_agent,
     }
 }
 
@@ -371,11 +437,15 @@ async fn blocking_until<T: Send + 'static>(
 /// Reads and runs everything the inventory needs, within one overall `timeout`. Never fails; missing things are
 /// reported in the result. A part that has not answered by the deadline is reported as unknown, with a note in
 /// [`Probe::notes`]; the rest of the inventory is still reported. The file reads run on the blocking pool.
+///
+/// `devices` is the owner's `[share] devices` (H2 §11.6): a device is looked at, and opened, only when its owner turned
+/// it on. On a node that did not, the agent never touches `/dev/kvm`.
 pub async fn probe(
     host: &Host,
     runner: &impl CommandRunner,
     runtime: Runtime,
     data_dir: &Path,
+    devices: &[JobDevice],
     timeout: Duration,
 ) -> Probe {
     let start = Instant::now();
@@ -394,11 +464,21 @@ pub async fn probe(
     };
     let mut facts = {
         let h = host.clone();
-        blocking_until(host, FLIGHT_HOST_FILES, deadline, move || read_host_facts(&h))
-            .await
-            .or_note("reading /proc and /etc", timeout, &mut notes)
-            .unwrap_or_else(HostFacts::unknown)
+        let data_path = host.path(data_dir);
+        let kvm_on = devices.contains(&JobDevice::Kvm);
+        blocking_until(host, FLIGHT_HOST_FILES, deadline, move || {
+            read_host_facts(&h, &data_path, kvm_on)
+        })
+        .await
+        .or_note("reading /proc and /etc", timeout, &mut notes)
+        .unwrap_or_else(HostFacts::unknown)
     };
+    // `sudo p2pc-agent doctor`: the `containers.conf` files read were this user's, not the agent user's (FL-04).
+    if let Some(why) = &facts.not_the_agent {
+        notes.push(format!(
+            "the agent user's `containers.conf` was not checked: run doctor as the agent's user ({why})"
+        ));
+    }
     let platform = facts.platform;
     let wsl = platform == Platform::Wsl2;
     let disk_path = host.path(data_dir);
@@ -512,6 +592,7 @@ pub async fn probe(
         binfmt_interop: facts.binfmt_interop,
         runtime,
         runtime_tool,
+        containers_conf: facts.containers_conf,
     };
     let mut problems = platform::check(platform, &sandbox);
     if memory_mb.is_none() {
@@ -542,6 +623,7 @@ pub async fn probe(
         problems,
         notes,
         boot,
+        kvm: facts.kvm,
     }
 }
 
@@ -713,6 +795,22 @@ impl Probe {
             share.warnings.push(format!("GPUs are not offered: {why}"));
             share.gpus.clear();
         }
+        // H2 §11.6: each device the owner turned on, checked now. One that fails is not offered, and the owner is told
+        // why here (`share set`, `inventory`) and in `doctor`, with the fix.
+        let device_reports = devices::report(&config.share.devices, config.runtime, self.platform, &self.kvm);
+        for device in &device_reports {
+            match &device.state {
+                DeviceState::Offered => {}
+                DeviceState::OpenNotChecked { why } => share.warnings.push(format!(
+                    "device `{}` is not offered by this run: its open check was not done ({why})",
+                    device.name
+                )),
+                DeviceState::Failed(problem) => share.warnings.push(format!(
+                    "device `{}` is not offered: {}: {}; fix: {}",
+                    device.name, problem.code, problem.detail, problem.hint
+                )),
+            }
+        }
         let wsl2 = (self.platform == Platform::Wsl2).then(|| Wsl2Health {
             // Unknown is `null` on the wire, never an empty string.
             distro_version: self.distro_version.as_deref().map(clean).filter(|v| !v.is_empty()),
@@ -775,6 +873,8 @@ impl Probe {
             // `share_update` (H2 §6.1): the session adds them when it declares the capability.
             volumes_mb: None,
             owner_paused: None,
+            // H2 §11.6: the devices the owner turned on whose check passed in this detection.
+            devices: devices::offered(&device_reports),
             memory_cap_mb: None,
             memory_limited_by: None,
             battery_paused: None,
@@ -793,6 +893,7 @@ impl Probe {
                 problems: self.problems,
                 notes: self.notes,
                 boot: self.boot,
+                devices: device_reports,
             },
         })
     }

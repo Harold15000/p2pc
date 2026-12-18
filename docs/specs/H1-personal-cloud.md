@@ -106,6 +106,10 @@ headless.
     `key`, which holds the full `p2pc_sk_…` string.
   - Each key has scopes (`admin`, `jobs:write`, `jobs:read`, `nodes:read`, `nodes:write`).
   - Optional per key: `daily_unit_cap` and `allowed_images` (glob patterns on the normalized image reference).
+  - `allowed_devices` (added 2026-12-17, H2 §11.6): a key may ask for a job device only if it has the `admin` scope,
+    which implies every device, or if this list names the device. A non-`admin` key has none by default (`p2pc keys
+    create --device NAME`, repeatable); an `admin` key carries no list (`422` if one is given), so the last-admin-key
+    rule below is unchanged.
   - **Lifecycle** (from E8, Headscale):
     - optional `label` and `expires_at`;
     - the server keeps `last_used_at`, written at most once a minute, and `revoked_at`. Revoking a key sets
@@ -117,9 +121,10 @@ headless.
       list, compared exactly;
     - if the creator has `expires_at`, the new key must have one too, at or before the creator's (a longer life is
       more power);
+    - the new key's `allowed_devices` may name only devices the creator may ask for itself;
     - a violation gets `403 escalation_denied`.
   - **Revoking** follows the same rule. A key can revoke itself, or any key that it could have created
-    (`check_no_escalation` applied to the target's scopes, cap, images and expiry). Anything else gets
+    (`check_no_escalation` applied to the target's scopes, cap, images, devices and expiry). Anything else gets
     `403 escalation_denied`.
   - **Last admin key.** The server refuses to revoke the account's last live **unrestricted** admin key, meaning one
     with no `expires_at`, no `daily_unit_cap` and no `allowed_images`. The answer is `409 last_admin_key`.
@@ -394,7 +399,7 @@ stays small.
 
 | Method and path | Scope | Notes |
 |---|---|---|
-| `POST /v1/jobs` | jobs:write | 201 with `Job`. Checks the key's `allowed_images` and `daily_unit_cap`, using the estimate (resources × timeout). |
+| `POST /v1/jobs` | jobs:write | 201 with `Job`. Checks the key's `allowed_images`, `allowed_devices` (`403 job_device_not_allowed`, H2 §11.6) and `daily_unit_cap`, using the estimate (resources × timeout). |
 | `GET /v1/jobs`, `GET /v1/jobs/{id}` | jobs:read | Filter by `status` and `node_id`. |
 | `GET /v1/jobs/{id}/logs` | jobs:read | `?follow=true&since_seq=N&attempt=K` (`attempt` defaults to the latest). NDJSON stream of `{seq, stream, ts, data}`. `since_seq` is **inclusive**: the stream starts at the first chunk with `seq >= N`, so a client resumes with `last_seq + 1` (T12's `next_seq`). Capped at 64 MiB per attempt; after that, a single truncation marker. **How a follow ends** (amended 2026-11-06, T10d and T13f): the body ends cleanly only when the attempt is over and every line was sent. The idle limit (60 s with no line) and internal errors **break** the body, because a client would read a clean end as "complete". Clients (CLI, SDK, MCP) reopen from `next_seq` after any end that comes before the job is final. **Outages are tracked per route** (the log stream, and the job check), and each one ends only with a success on its own route. A stream that delivered a line, or stayed open for 10 s, is a success of the log route even if it then breaks: the client checks the job and reopens. A stream that fails to open (connection error, 429, 5xx) or breaks at once is a failure. Waits go from 1 s to 30 s. **An outage of a route** is a run of failures of that route, from the start of its first failed request, with no success on that route and no gap longer than 30 s (the longest wait) between two of its requests. A longer gap, because the client was busy with healthy work on the other route, starts a new outage. One outage lasts at most 5 minutes. So a job route that keeps failing gives up 5 minutes after the logs end, a long, healthy stream never leaves a stale outage behind, and one failed check before and one after a 6-minute stream are two short outages (amended 2026-11-06, T13g review). |
 | `POST /v1/jobs/{id}/cancel` | jobs:write | Idempotent. |
@@ -407,7 +412,7 @@ stays small.
 | `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | admin | `POST` returns the key once. `DELETE` revokes: it sets `revoked_at` (§5). |
 | `GET /v1/audit` | admin | Append-only audit events (§5), with cursor pagination. |
 | `GET /v1/usage` | jobs:read | `?from&to&group_by=job\|node\|key`. |
-| `GET /v1/whoami` | any valid key | `{account_id, project_id, key_id, scopes, label, daily_unit_cap, allowed_images, expires_at}`: the caller's own key, never its secret. `p2pc login` uses it to check a key, and `p2pc mcp` to check that its key is capped. |
+| `GET /v1/whoami` | any valid key | `{account_id, project_id, key_id, scopes, label, daily_unit_cap, allowed_images, allowed_devices, expires_at}`: the caller's own key, never its secret. `p2pc login` uses it to check a key, and `p2pc mcp` to check that its key is capped. |
 | `GET /v1/server` | any valid key | `{node_id, relays, address, version}`. `address` is the server address of §10; `p2pc login` stores it for the tunnel. |
 | `GET /healthz` | none | Liveness only, with no data. |
 
@@ -508,6 +513,8 @@ stays small.
   - pool `mine`;
   - labels match;
   - when `gpu = 1`, a free GPU;
+  - every device in `resources.devices` offered by the node; devices are shared, never counted or reserved (H2
+    §11.6, added 2026-12-17, from a real pilot);
   - a sandbox driver available;
   - free capacity that covers the request: CPU, memory, GPUs **and disk** (`resources.disk_mb`).
 
@@ -672,6 +679,8 @@ The job cannot change any of these. They are built as an argv, never a shell str
 - `--name p2pc-<lease_id>`
 - with a GPU: `--device nvidia.com/gpu=<uuid>` on Linux. On WSL2, where the CDI spec only offers `all`, it is
   `--device nvidia.com/gpu=all`, used only when the node has exactly one offerable GPU (from E1 and E8)
+- with `resources.devices`: `--device=/dev/kvm:/dev/kvm:rw` for `kvm`, and no device for a job that did not ask (H2
+  §11.6, added 2026-12-17, from a real pilot)
 - then the image, `--`, and the command
 
 **Never:** `--privileged`, host network or namespaces, the Podman socket, or host paths beyond the three per-job
@@ -679,7 +688,7 @@ directories. The one exception is H2's persistent volumes (ADR-015): agent-creat
 hash, never a path from the JobSpec, mounted with `:U` (or `:idmap` only if a later H2 E11 run shows it works) only
 into service and template jobs of their account, size-limited, checked without following links before every mount
 and deleted without following links (H2 §11.1, §11.3, SI-H2-9), and nothing else (amended by O-16, H2 §4.3,
-2026-11-11).
+2026-11-11). Nor any device but the job's GPU and its own `resources.devices` (H2 §11.6, added 2026-12-17).
 
 ### Shim (`p2pc-shim`, static musl)
 

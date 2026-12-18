@@ -37,6 +37,7 @@ fn spec() -> JobSpec {
             memory_mb: 512,
             gpu: 0,
             disk_mb: 10_240,
+            devices: Vec::new(),
         },
         timeout_s: 60,
         egress: Default::default(),
@@ -236,6 +237,7 @@ async fn other_posts_and_deletes_are_not_retried() {
                 expires_at: None,
                 daily_unit_cap: None,
                 allowed_images: None,
+                allowed_devices: Vec::new(),
             })
             .await
             .is_err()
@@ -411,6 +413,7 @@ async fn a_decoding_error_on_a_secret_response_does_not_quote_it() {
             expires_at: None,
             daily_unit_cap: None,
             allowed_images: None,
+            allowed_devices: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -462,6 +465,7 @@ async fn timestamps_are_sent_in_whole_seconds_utc() {
         expires_at: Some(at),
         daily_unit_cap: None,
         allowed_images: None,
+        allowed_devices: Vec::new(),
     };
     let err = client_for(&server, &ApiKey::generate())
         .create_key(&request)

@@ -229,6 +229,7 @@ mod tests {
             scopes: vec![Scope::Admin],
             daily_unit_cap: None,
             allowed_images: None,
+            allowed_devices: Vec::new(),
             label: None,
             expires_at: None,
         };

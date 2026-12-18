@@ -26,6 +26,7 @@ from p2pc.h2 import Blob
 from p2pc.models import (
     AUDIT_KINDS,
     GPU_STATUS_KINDS,
+    JOB_DEVICES,
     LOG_STREAMS,
     NODE_STATES,
     PLATFORMS,
@@ -85,6 +86,7 @@ __all__ = [
     "AUDIT_KINDS",
     "FIELD_ERROR_CODES",
     "GPU_STATUS_KINDS",
+    "JOB_DEVICES",
     "LOG_STREAMS",
     "NODE_STATES",
     "PLATFORMS",

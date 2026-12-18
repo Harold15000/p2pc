@@ -17,13 +17,24 @@
 //!   `docker.io/library/alpine:3.20.3`);
 //! - `P2PC_TEST_GPU_IMAGE`, `P2PC_TEST_GPU_UUID` and optionally `P2PC_TEST_GPU_COMMAND` (default
 //!   `/cuda-samples/vectorAdd`): the GPU test, for example with `nvcr.io/nvidia/k8s/cuda-sample:vectoradd-cuda12.5.0`
-//!   and the UUID from `nvidia-smi -L`. Without them the GPU test fails with a message saying what to set.
+//!   and the UUID from `nvidia-smi -L`. Without them the GPU test fails with a message saying what to set;
+//! - `P2PC_TEST_KVM_IMAGE`: the image of the job-device tests (default `docker.io/library/python:3.12-slim`; it needs
+//!   `python3`). Those tests (H2 §11.6, AC-H2-15) need a node with hardware virtualization whose `/dev/kvm` passes
+//!   the agent's check: the character device 10:232, mode `crw-rw-rw-`, which the test's user can open. On a node
+//!   with no `/dev/kvm` at all they print `SKIPPED` and its reason, and return; when `/dev/kvm` exists but fails
+//!   the check, they fail with the failed check and its fix. Run only them with:
+//!
+//!   ```text
+//!   cargo test -p p2pc-agent --test podman_real -- --ignored --test-threads=1 si_h2_23
+//!   ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use p2pc_agent::config::{Runtime, Share};
+use p2pc_agent::devices::{DeviceGate, DeviceState, check_device};
 use p2pc_agent::executor::SystemClock;
 use p2pc_agent::host::Host;
 use p2pc_agent::platform;
@@ -35,7 +46,9 @@ use p2pc_agent::sandbox::{
     SandboxEvent, error_code, run_lease,
 };
 use p2pc_agent::volumes::{StoreConfig, VolumeStore, dir_name};
-use p2pc_proto::api::{Egress, InputFile, JobSpec, LogStream, Outputs, Placement, Platform, Resources, Retry};
+use p2pc_proto::api::{
+    Egress, InputFile, JobDevice, JobSpec, LogStream, Outputs, Placement, Platform, Resources, Retry,
+};
 use p2pc_proto::ids::{AccountId, LeaseId};
 use p2pc_proto::protocol::Outcome;
 use tokio::sync::mpsc;
@@ -102,6 +115,7 @@ fn job(command: &[&str]) -> JobSpec {
             memory_mb: 256,
             gpu: 0,
             disk_mb: 1024,
+            devices: Vec::new(),
         },
         timeout_s: 300,
         egress: Egress::default(),
@@ -728,4 +742,96 @@ async fn si_h2_9_a_volume_has_one_holder_at_a_time() {
     let (tx, _rx3) = mpsc::channel(256);
     let third = run_lease(&d, &owner, volume_lease(&["true"]), tx, CancelHandle::new()).await;
     assert!(matches!(third, LeaseReport::Finished { .. }), "{third:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Job devices (H2 §11.6, AC-H2-15)
+
+/// The job of AC-H2-15: open `/dev/kvm` read-write and print what `KVM_GET_API_VERSION` (ioctl `0xAE00`) answers.
+fn kvm_job() -> JobSpec {
+    let mut spec = job(&[
+        "python3",
+        "-c",
+        "import fcntl,os; print(fcntl.ioctl(os.open('/dev/kvm', os.O_RDWR), 0xAE00))",
+    ]);
+    spec.image = env_or("P2PC_TEST_KVM_IMAGE", "docker.io/library/python:3.12-slim");
+    spec
+}
+
+/// A driver whose owner turned `kvm` on, or `None` (the test prints why and returns) on a test node with no
+/// `/dev/kvm` at all: KVM is simply not there, as on a machine without virtualization, and the test cannot run.
+///
+/// Only that case skips (FL-04). When `/dev/kvm` exists but the agent's check fails (the wrong mode, a node that is
+/// not the KVM device, an open refused), the test fails, naming the check: that is a misconfigured test node, and a
+/// silent pass would hide it. Rust's harness has no runtime skip, so a skipped test is reported as passed; read its
+/// printed line (`--nocapture`).
+fn kvm_driver(data: &Path) -> Option<RealDriver> {
+    let host = Host::system();
+    let platform = platform::detect(&host);
+    let state = check_device(&host, Runtime::Crun, platform, JobDevice::Kvm);
+    if state.problem().is_some_and(|p| p.code == "kvm_missing") {
+        eprintln!("SKIPPED: this test node has no /dev/kvm, so no job device can be tested here");
+        return None;
+    }
+    assert_eq!(
+        state,
+        DeviceState::Offered,
+        "this node's /dev/kvm does not pass the check of H2 §11.6"
+    );
+    let share = Share {
+        devices: vec![JobDevice::Kvm],
+        ..Share::default()
+    };
+    let (_keep, share) = tokio::sync::watch::channel(share);
+    Some(driver_with(data, Vec::new(), |cfg| {
+        cfg.devices = Some(DeviceGate::new(share, host, cfg.runtime, platform));
+    }))
+}
+
+/// SI-H2-23, AC-H2-15 (H2 §11.6 "What a job gets"): on a node that offers `kvm`, the job that asked for it opens
+/// `/dev/kvm` read-write inside its container and KVM answers API version 12, with every other restriction of the
+/// sandbox in place (the argument is `--device=/dev/kvm:/dev/kvm:rw`: no `m`, so the job cannot `mknod` it).
+#[tokio::test]
+#[ignore = "needs real Podman and a usable /dev/kvm on a test node; see the module docs"]
+async fn si_h2_23_a_job_that_asks_for_kvm_opens_it_and_reads_api_version_12() {
+    let data = tempfile::tempdir().unwrap();
+    let Some(d) = kvm_driver(data.path()) else {
+        return;
+    };
+    let mut spec = kvm_job();
+    spec.resources.devices = vec!["kvm".into()];
+    let ran = run(&d, spec, None).await;
+    assert_eq!(
+        (ran.finished.outcome, ran.finished.exit_code),
+        (Outcome::Exited, Some(0)),
+        "{:?}\n{}",
+        ran.finished,
+        ran.stderr
+    );
+    assert_eq!(ran.stdout.trim(), "12", "KVM_GET_API_VERSION: {}", ran.stdout);
+}
+
+/// SI-H2-23, AC-H2-15 (H2 §11.6 hard rule: a job that did not ask never gets a device): the same job without
+/// `devices`, on the same node with `kvm` turned on, finds no `/dev/kvm` at all.
+#[tokio::test]
+#[ignore = "needs real Podman and a usable /dev/kvm on a test node; see the module docs"]
+async fn si_h2_23_a_job_that_does_not_ask_finds_no_kvm() {
+    let data = tempfile::tempdir().unwrap();
+    let Some(d) = kvm_driver(data.path()) else {
+        return;
+    };
+    let ran = run(&d, kvm_job(), None).await;
+    assert_eq!(ran.finished.outcome, Outcome::Exited, "{:?}", ran.finished);
+    assert_ne!(
+        ran.finished.exit_code,
+        Some(0),
+        "the job opened /dev/kvm: {}",
+        ran.stdout
+    );
+    assert!(
+        ran.stderr.contains("/dev/kvm") && ran.stderr.contains("No such file or directory"),
+        "it failed for another reason than a missing /dev/kvm: {}",
+        ran.stderr
+    );
+    assert!(!ran.stdout.contains("12"), "{}", ran.stdout);
 }

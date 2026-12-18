@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post};
 use axum::{Json, Router};
 use p2pc_proto::api::{
-    ApiKeyInfo, AuditEvent, AuditKind, CreateApiKey, Health, MAX_PAGE_LIMIT, NewApiKey, Page, Problem, WhoAmI,
+    ApiKeyInfo, AuditEvent, AuditKind, CreateApiKey, Health, MAX_PAGE_LIMIT, NewApiKey, Page, Problem, Scope, WhoAmI,
 };
 use p2pc_proto::auth::{ApiKey, Secret, SecretHash, hash_secret};
 use p2pc_proto::ids::{AccountId, KeyId};
@@ -405,7 +405,7 @@ pub async fn openapi_json() -> Response {
     path = "/v1/whoami",
     tag = "auth",
     responses(
-        (status = 200, description = "The caller's account, project, ID, scopes and limits (`label`, `daily_unit_cap`, `allowed_images`, `expires_at`; `null` means no limit), and `principal` (`{kind, id}`, H2 §5.5). `key_id` is `null` for a device. Never the secret.", body = WhoAmI),
+        (status = 200, description = "The caller's account, project, ID, scopes and limits (`label`, `daily_unit_cap`, `allowed_images`, `expires_at`; `null` means no limit), its `allowed_devices` (the job devices it may ask for, H2 §11.6; left out when it lists none, and always for a device), and `principal` (`{kind, id}`, H2 §5.5). `key_id` is `null` for a device. Never the secret.", body = WhoAmI),
         (status = 401, description = "Missing or invalid key.", content_type = "application/problem+json", body = Problem),
     )
 )]
@@ -418,6 +418,7 @@ pub async fn whoami(Authorized { principal: p, .. }: AnyKey) -> Json<WhoAmI> {
         label: p.label,
         daily_unit_cap: p.daily_unit_cap,
         allowed_images: p.allowed_images,
+        allowed_devices: p.allowed_devices,
         expires_at: p.expires_at,
         principal: Some(p.id),
     })
@@ -496,7 +497,9 @@ fn detail(value: Value) -> Map<String, Value> {
 /// Creates an API key in the caller's project. The full key is in the response, once.
 ///
 /// A key can never create a more powerful key (§5 "No escalation"): the scopes, `daily_unit_cap`,
-/// `allowed_images` and `expires_at` of the new key are bounded by the caller's.
+/// `allowed_images`, `allowed_devices` and `expires_at` of the new key are bounded by the caller's. `allowed_devices`
+/// (H2 §11.6) may name only job devices the caller may ask for itself: any for an `admin` key, its own list for
+/// another key, none for a device. A key with the `admin` scope may ask for every device and takes no list (`422`).
 #[utoipa::path(
     post,
     path = "/v1/keys",
@@ -505,8 +508,8 @@ fn detail(value: Value) -> Map<String, Value> {
     responses(
         (status = 201, description = "The key, shown only this once, and its metadata (flat).", body = NewApiKey),
         (status = 401, description = "Missing or invalid key.", content_type = "application/problem+json", body = Problem),
-        (status = 403, description = "`forbidden`: the key lacks the admin scope. `escalation_denied`: the request asks for more than the calling key has (scopes, `daily_unit_cap`, `allowed_images` or `expires_at`); `errors` lists the fields.", content_type = "application/problem+json", body = Problem),
-        (status = 422, description = "Invalid body. `expires_at` must be in the future and in whole seconds (no fractional part).", content_type = "application/problem+json", body = Problem),
+        (status = 403, description = "`forbidden`: the key lacks the admin scope. `escalation_denied`: the request asks for more than the calling key has (scopes, `daily_unit_cap`, `allowed_images`, `allowed_devices` or `expires_at`); `errors` lists the fields.", content_type = "application/problem+json", body = Problem),
+        (status = 422, description = "Invalid body. `expires_at` must be in the future and in whole seconds (no fractional part). `allowed_devices` holds at most 4 distinct names of the closed list (`unsupported_device` for any other), and none on a key with the `admin` scope.", content_type = "application/problem+json", body = Problem),
     )
 )]
 pub async fn create_key(
@@ -534,6 +537,7 @@ pub async fn create_key(
         scopes: body.scopes.clone(),
         daily_unit_cap: body.daily_unit_cap,
         allowed_images: body.allowed_images.clone(),
+        allowed_devices: body.allowed_devices.clone(),
         label: body.label.clone(),
         expires_at: body.expires_at,
     };
@@ -609,6 +613,7 @@ fn as_request(target: &store::keys::KeyRow) -> CreateApiKey {
         expires_at: target.expires_at,
         daily_unit_cap: target.daily_unit_cap,
         allowed_images: target.allowed_images.clone(),
+        allowed_devices: target.allowed_devices.clone(),
     }
 }
 
@@ -646,7 +651,15 @@ pub async fn revoke_key(
         .await?
         .ok_or_else(ApiError::not_found)?;
     if p.key_id() != Some(target.key_id) {
-        ensure_limits_no_escalation(&caller.limits(), &PrincipalLimits::from(&as_request(&target)))?;
+        let caller = caller.limits();
+        let mut target = PrincipalLimits::from(&as_request(&target));
+        // FL-04: revoking only removes power, and an `admin` caller (a paired device included) could create an `admin`
+        // key, which may ask for every device. So an `admin` caller passes the devices part of the check here; the
+        // scopes, cap, images and expiry still apply. Creation keeps the whole rule.
+        if caller.scopes.contains(&Scope::Admin) {
+            target.allowed_devices.clear();
+        }
+        ensure_limits_no_escalation(&caller, &target)?;
     }
     match store::keys::revoke(&mut tx, p.account_id, key_id, now).await? {
         Revoke::Revoked => {

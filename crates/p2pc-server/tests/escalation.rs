@@ -183,6 +183,7 @@ fn the_scopes_rule_maps_to_escalation_denied() {
         scopes: vec![Scope::JobsRead, Scope::JobsWrite],
         daily_unit_cap: Some(Units::from_milli(100)),
         allowed_images: None,
+        allowed_devices: Vec::new(),
         created_at: T0,
         expires_at: None,
         last_used_at: None,
@@ -194,6 +195,7 @@ fn the_scopes_rule_maps_to_escalation_denied() {
         expires_at: None,
         daily_unit_cap: Some(Units::from_milli(100)),
         allowed_images: None,
+        allowed_devices: Vec::new(),
     };
     assert!(p2pc_server::app::ensure_no_escalation(&creator, &request(vec![Scope::JobsRead])).is_ok());
     assert!(

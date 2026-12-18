@@ -30,6 +30,10 @@ pub struct Host {
     flights: Arc<SingleFlight>,
     /// What is left of the process's wait for a fresh WSL2 boot status ([`crate::inventory::boot`]).
     boot_wait: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// The syscalls of the job-device check (H2 §11.6): the real ones, unless a test scripts them.
+    devices: Arc<dyn crate::devices::DeviceAccess>,
+    /// Where Podman looks for `containers.conf`: from the agent's own environment, which Podman inherits.
+    containers_conf_env: crate::devices::ContainersConfEnv,
 }
 
 /// One guard per kind of blocking work (T07b review, carry-over 2).
@@ -111,6 +115,8 @@ impl Host {
             path_env: std::env::var("PATH").ok(),
             flights: Arc::default(),
             boot_wait: Arc::default(),
+            devices: Arc::new(crate::devices::SystemDevices),
+            containers_conf_env: crate::devices::ContainersConfEnv::system(),
         }
     }
 
@@ -124,7 +130,36 @@ impl Host {
             path_env: None,
             flights: Arc::default(),
             boot_wait: Arc::default(),
+            // The real syscalls, on paths under `root`; and no `containers.conf` location from an environment.
+            devices: Arc::new(crate::devices::SystemDevices),
+            containers_conf_env: crate::devices::ContainersConfEnv::default(),
         }
+    }
+
+    /// The syscalls of the job-device check.
+    #[must_use]
+    pub fn devices(&self) -> &Arc<dyn crate::devices::DeviceAccess> {
+        &self.devices
+    }
+
+    /// Scripts the syscalls of the job-device check (tests: a test cannot make a character device).
+    #[must_use]
+    pub fn with_devices(mut self, devices: Arc<dyn crate::devices::DeviceAccess>) -> Self {
+        self.devices = devices;
+        self
+    }
+
+    /// Where Podman looks for `containers.conf`.
+    #[must_use]
+    pub fn containers_conf_env(&self) -> &crate::devices::ContainersConfEnv {
+        &self.containers_conf_env
+    }
+
+    /// Sets the environment Podman would read its `containers.conf` location from (tests).
+    #[must_use]
+    pub fn with_containers_conf_env(mut self, env: crate::devices::ContainersConfEnv) -> Self {
+        self.containers_conf_env = env;
+        self
     }
 
     /// The single-flight guards of this host's blocking work.
@@ -219,6 +254,31 @@ impl Host {
             .collect();
         names.sort();
         names
+    }
+
+    /// Names of the entries of a directory, sorted, for a check that must see every one of them (fail closed): a
+    /// missing directory is empty, and anything less than the complete list is an error saying why: the directory
+    /// cannot be listed, an entry cannot be read, a name is not UTF-8, or there are more than `limit` entries.
+    pub fn list_dir_complete(&self, abs: impl AsRef<Path>, limit: usize) -> Result<Vec<String>, String> {
+        let entries = match fs::read_dir(self.path(abs)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("the directory cannot be listed: {e}")),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            if names.len() == limit {
+                return Err(format!("it has more than {limit} entries"));
+            }
+            let entry = entry.map_err(|e| format!("an entry cannot be read: {e}"))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "an entry's name is not UTF-8".to_string())?;
+            names.push(name);
+        }
+        names.sort();
+        Ok(names)
     }
 
     /// The process's effective UID, from `/proc/self/status`.

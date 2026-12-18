@@ -212,6 +212,56 @@ impl<'de> Deserialize<'de> for BlobRef {
     }
 }
 
+/// A host device a job may ask for by name in `resources.devices` (H2 §11.6). The list is **closed**: a name outside
+/// it is refused (`422 unsupported_device` on the hub, `invalid_job` on the agent), and the host path of each name is
+/// fixed here, in code. No string from a JobSpec ever becomes a path (CONTRIBUTING hard rule 3, SI-H2-23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum JobDevice {
+    /// The host's `/dev/kvm`: the kernel's KVM interface, for jobs that run a virtual machine or an emulator.
+    Kvm,
+}
+
+impl JobDevice {
+    /// Every device of the closed list.
+    pub const ALL: [JobDevice; 1] = [JobDevice::Kvm];
+
+    /// The name a job, a key and a node's share use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            JobDevice::Kvm => "kvm",
+        }
+    }
+
+    /// The device node on the host, which is also its path inside the job. Fixed: never taken from input.
+    #[must_use]
+    pub const fn host_path(self) -> &'static str {
+        match self {
+            JobDevice::Kvm => "/dev/kvm",
+        }
+    }
+
+    /// The device with exactly this name, if the list has it. Case-sensitive, and a path is not a name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.as_str() == name)
+    }
+
+    /// Every name as a device, in order, or `None` if one is not in the list.
+    #[must_use]
+    pub fn parse_all(names: &[String]) -> Option<Vec<Self>> {
+        names.iter().map(|n| Self::from_name(n)).collect()
+    }
+}
+
+impl fmt::Display for JobDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Defines the job spec types once, so the strict request types and the lenient response types cannot drift.
 ///
 /// `$strictness` is applied to every struct: `serde(deny_unknown_fields)` for the request types, nothing for the
@@ -393,6 +443,11 @@ macro_rules! job_spec_types {
             /// Disk in MiB for outputs and the writable layer. Default 2 048.
             #[serde(default = "default_disk_mb")]
             pub disk_mb: u64,
+            /// Host devices the job asks for, 0-4 names from a closed list ([`JobDevice`]: only `kvm`), H2 §7.1 and
+            /// §11.6. A job gets a device only if it names it here. Left out while empty, so a spec without devices
+            /// keeps its bytes and its idempotency hash.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub devices: Vec<String>,
         }
 
         #[doc = "Network egress policy."]
@@ -717,7 +772,7 @@ macro_rules! convert_twins {
 }
 
 convert_twins! {
-    Resources => ResourcesView { cpu, memory_mb, gpu, disk_mb }
+    Resources => ResourcesView { cpu, memory_mb, gpu, disk_mb, devices }
     Egress => EgressView { allow }
     Outputs => OutputsView { max_mb }
     Placement => PlacementView { pools, node_id, labels }
@@ -932,10 +987,10 @@ pub struct Job {
     #[serde(default)]
     pub reason: Option<String>,
     /// Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of
-    /// `no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,
-    /// `no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`, `node_busy`,
-    /// `node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub has looked
-    /// at it. A newer hub may add codes: a client shows one it does not know as "waiting".
+    /// `no_matching_node`, `pending_approval`, `missing_capability`, `device_not_offered`, `no_volume_space`,
+    /// `waiting_for_volume_node`, `no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`,
+    /// `node_busy`, `node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub
+    /// has looked at it. A newer hub may add codes: a client shows one it does not know as "waiting".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     /// When a cancel was requested for a job that was already `assigned` or `running` (the scheduler delivers it to
@@ -1021,6 +1076,9 @@ pub mod reason_code {
     pub const PENDING_APPROVAL: &str = "pending_approval";
     /// Only nodes whose agent lacks a capability the job needs could run it (H2 §6.1): the agent needs an update.
     pub const MISSING_CAPABILITY: &str = "missing_capability";
+    /// Only nodes that do not offer a device the job asks for could run it (H2 §11.6): the owner of a node turns it
+    /// on with `p2pc-agent share set --devices <name>`.
+    pub const DEVICE_NOT_OFFERED: &str = "device_not_offered";
     /// Only nodes whose volume share is too small for the job's volumes could run it (H2 §11.3).
     pub const NO_VOLUME_SPACE: &str = "no_volume_space";
     /// A requeued service waits for the node that holds its volume (H2 §7.2 "Waiting for the same node").
@@ -1046,10 +1104,11 @@ pub mod reason_code {
     pub const NOT_ACCEPTED: &str = "not_accepted";
 
     /// Every code.
-    pub const ALL: [&str; 14] = [
+    pub const ALL: [&str; 15] = [
         NO_MATCHING_NODE,
         PENDING_APPROVAL,
         MISSING_CAPABILITY,
+        DEVICE_NOT_OFFERED,
         NO_VOLUME_SPACE,
         WAITING_FOR_VOLUME_NODE,
         NO_GPU_NODE_ONLINE,
@@ -1664,6 +1723,11 @@ pub struct Inventory {
     /// `share_update`; absent otherwise, which is not paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_paused: Option<bool>,
+    /// The job devices the node offers now (H2 §11.6): the names its owner turned on whose check passes. At most 8;
+    /// absent or empty means none. Sent only by an agent that declared `job_devices`, and read by the hub only from
+    /// such an agent. A name the reader does not know is ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
     /// The owner's memory cap in MiB (H2 §8.10): what `offered.memory_mb` can reach when the machine's memory is
     /// free. At most `memory_mb`, and `offered.memory_mb` is at most it (validated). Sent only by an agent in the
     /// `available` memory mode that declared `live_capacity`; absent otherwise, and then `offered.memory_mb` is the
@@ -1686,6 +1750,13 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Whether the inventory lists `device`. The hub also needs the agent's `job_devices` capability before it
+    /// believes the list (H2 §11.6 "Protocol").
+    #[must_use]
+    pub fn offers_device(&self, device: JobDevice) -> bool {
+        self.devices.iter().any(|d| d == device.as_str())
+    }
+
     /// Whether the owner paused sharing (`owner_paused` is `true`). An agent without `share_update` is never paused.
     #[must_use]
     pub fn is_owner_paused(&self) -> bool {
@@ -2002,6 +2073,10 @@ pub struct CreateApiKey {
     /// Glob patterns on the normalized image reference. `None` allows every image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_images: Option<Vec<String>>,
+    /// The job devices the key may ask for ([`JobDevice`] names, H1 §5 and H2 §11.6). Absent or empty: none. Only
+    /// devices the creator may ask for itself; an `admin` key may ask for every device and carries no list (`422`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_devices: Vec<String>,
 }
 
 /// An API key as listed by `GET /v1/keys`. Never contains the secret.
@@ -2023,6 +2098,10 @@ pub struct ApiKeyInfo {
     /// Image allowlist. `None` allows every image.
     #[serde(default)]
     pub allowed_images: Option<Vec<String>>,
+    /// The job devices the key may ask for (H1 §5, H2 §11.6). Left out when empty: none, unless the key has the
+    /// `admin` scope, which implies every device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_devices: Vec<String>,
     /// Creation time.
     #[serde(with = "crate::timestamp")]
     #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
@@ -2196,6 +2275,10 @@ pub struct WhoAmI {
     /// The key's image allowlist (globs on the normalized image). `null` allows every image.
     #[serde(default)]
     pub allowed_images: Option<Vec<String>>,
+    /// The job devices the key may ask for (H1 §5, H2 §11.6). Left out when empty: none, unless the key has the
+    /// `admin` scope. Always empty for a device, which never asks for a job device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_devices: Vec<String>,
     /// When the key expires, if it does.
     #[serde(default, with = "crate::timestamp::option")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
@@ -3379,11 +3462,15 @@ pub enum H2ErrorCode {
     JoinRequestClosed,
     /// `422`: a join request with a bad expiry, NodeId or commitment.
     InvalidJoinRequest,
+    /// `422`: `resources.devices` names a device outside the closed list (H2 §11.6).
+    UnsupportedDevice,
+    /// `403`: the principal may not ask for a device the job names (H2 §11.6 "Who may ask").
+    JobDeviceNotAllowed,
 }
 
 impl H2ErrorCode {
     /// Every code, in the order of H2 §7.7.
-    pub const ALL: [H2ErrorCode; 26] = [
+    pub const ALL: [H2ErrorCode; 28] = [
         H2ErrorCode::InvalidTicket,
         H2ErrorCode::NotPaired,
         H2ErrorCode::UnexpectedAuthorization,
@@ -3410,6 +3497,8 @@ impl H2ErrorCode {
         H2ErrorCode::SingletonRunning,
         H2ErrorCode::JoinRequestClosed,
         H2ErrorCode::InvalidJoinRequest,
+        H2ErrorCode::UnsupportedDevice,
+        H2ErrorCode::JobDeviceNotAllowed,
     ];
 
     /// The snake_case `code` of the problem.
@@ -3443,6 +3532,8 @@ impl H2ErrorCode {
             SingletonRunning => "singleton_running",
             JoinRequestClosed => "join_request_closed",
             InvalidJoinRequest => "invalid_join_request",
+            UnsupportedDevice => "unsupported_device",
+            JobDeviceNotAllowed => "job_device_not_allowed",
         }
     }
 
@@ -3453,12 +3544,12 @@ impl H2ErrorCode {
         Some(match self {
             InvalidTicket | NotPaired => return None,
             UnexpectedAuthorization => 400,
-            RouteNotAllowed => 403,
+            RouteNotAllowed | JobDeviceNotAllowed => 403,
             UnknownTemplate => 404,
             LastAdminDevice | ServiceNotRunning | ServiceNotReady | BlobInUse | VolumeInUse | SingletonRunning
             | JoinRequestClosed => 409,
             PortNotExposed | UnknownBlob | InputsExceedDisk | DigestMismatch | VolumesNotAllowed | ReadOnlyField
-            | InvalidParams | InvalidJoinRequest => 422,
+            | InvalidParams | InvalidJoinRequest | UnsupportedDevice => 422,
             TooManyConnections => 429,
             HeadersTooLarge => 431,
             NodeUnreachable => 502,
@@ -3541,8 +3632,8 @@ impl Problem {
     ///
     /// The code is, in this order of precedence:
     /// - `too_large` when the job does not fit its `Lease` frame (field `job`);
-    /// - the H2 §7.1 codes `read_only_field`, `volumes_not_allowed`, `inputs_exceed_disk` and `unknown_blob`, when a
-    ///   field error has that code (an H1 request never produces them);
+    /// - the H2 §7.1 codes `read_only_field`, `volumes_not_allowed`, `inputs_exceed_disk`, `unknown_blob` and
+    ///   `unsupported_device`, when a field error has that code (an H1 request never produces them);
     /// - `unsupported_pool` when the pool is the problem (§7 names it and `too_large`);
     /// - `validation_failed` otherwise.
     ///
@@ -3558,6 +3649,7 @@ impl Problem {
             ErrorCode::VolumesNotAllowed,
             ErrorCode::InputsExceedDisk,
             ErrorCode::UnknownBlob,
+            ErrorCode::UnsupportedDevice,
         ];
         let code = if errors.iter().any(|e| e.field == "job" && e.code == ErrorCode::TooLarge) {
             "too_large"
@@ -3866,6 +3958,7 @@ mod tests {
             scopes: vec![Scope::JobsWrite],
             daily_unit_cap: Some(Units::from_units(5)),
             allowed_images: None,
+            allowed_devices: Vec::new(),
             created_at: time::macros::datetime!(2026-11-05 10:00:00 UTC),
             expires_at: Some(time::macros::datetime!(2027-01-01 00:00:00 UTC)),
             last_used_at: None,
@@ -3923,6 +4016,7 @@ mod tests {
             label: Some("agent".to_string()),
             daily_unit_cap: Some(Units::from_units(5)),
             allowed_images: Some(vec!["docker.io/library/*".to_string()]),
+            allowed_devices: Vec::new(),
             expires_at: Some(time::macros::datetime!(2027-01-01 00:00:00 UTC)),
             principal: None,
         };

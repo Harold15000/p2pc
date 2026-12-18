@@ -108,6 +108,7 @@ impl Fake {
                     memory_mb: 4096,
                     gpu: 0,
                     disk_mb: 10_240,
+                    devices: Vec::new(),
                 },
                 timeout_s: 60,
                 egress: Egress::default(),
@@ -246,6 +247,7 @@ async fn a_cpu_job_through_the_podman_cli() {
         image: &job.image,
         command: &job.command,
         volumes: &[],
+        devices: &[],
     })
     .unwrap();
     assert_eq!(calls[4], expected);

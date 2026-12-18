@@ -98,6 +98,10 @@ pub const AGENT_LEASE_TTL_MARGIN_S: u32 = 10;
 const _: () = assert!(DEFAULT_AGENT_LEASE_TTL_S + AGENT_LEASE_TTL_MARGIN_S <= DEFAULT_LEASE_TTL_S);
 /// Time the agent has to answer a `Lease` (§6).
 pub const LEASE_ACCEPT_TIMEOUT_S: u32 = 10;
+/// Most names in `Inventory.devices` (H2 §11.6 "Protocol").
+pub const MAX_INVENTORY_DEVICES: usize = 8;
+/// Longest name in `Inventory.devices`, in bytes.
+pub const MAX_DEVICE_NAME_LEN: usize = 64;
 /// Most entries in `Hello.features`.
 pub const MAX_FEATURES: usize = 64;
 /// Longest entry in `Hello.features`.
@@ -141,8 +145,11 @@ pub mod capability {
     /// The agent follows the machine's free memory and power (H2 §8.10), and sends `Inventory.memory_cap_mb`,
     /// `memory_limited_by` and `battery_paused` (informative; no lease needs it).
     pub const LIVE_CAPACITY: &str = "live_capacity";
+    /// Needed by any job with `resources.devices` (H2 §11.6). The agent declares it whether or not its owner opted
+    /// in, and sends `Inventory.devices` with it: the hub reads that list only from an agent that declared this.
+    pub const JOB_DEVICES: &str = "job_devices";
     /// Every H2 capability, in the order of the spec's table.
-    pub const ALL: [&str; 7] = [
+    pub const ALL: [&str; 8] = [
         SERVICE_JOBS,
         VOLUMES,
         BLOB_INPUTS,
@@ -150,6 +157,7 @@ pub mod capability {
         SHARE_UPDATE,
         LIVE_CAPACITY,
         APPROVAL,
+        JOB_DEVICES,
     ];
 }
 
@@ -264,6 +272,10 @@ pub enum LeaseRejectReason {
     AgentNotReady,
     /// The lease's `deadline` has already passed when it arrives.
     DeadlinePassed,
+    /// A device the job asks for is not offered by the node now: its owner turned it off, or its check fails (H2
+    /// §11.6 "Lease acceptance"). The agent sends an `InventoryUpdate` right after. Only a hub that sends device
+    /// leases gets this reason.
+    DeviceUnavailable,
     /// The node's free memory fell below the job's since the offer it last sent (H2 §8.10 "Lease acceptance"): only
     /// memory fails, against a fresh sample.
     MemoryUnavailable,
@@ -1065,6 +1077,21 @@ pub fn validate_inventory(inv: &Inventory) -> Result<(), ProtocolViolation> {
             check_text("inventory.wsl2.smoke.detail", detail)?;
         }
     }
+    // H2 §11.6: a short list of plain names. A name this hub does not know is fine (it is ignored); a path, an
+    // uppercase or a long one is not a name at all.
+    if inv.devices.len() > MAX_INVENTORY_DEVICES {
+        return Err(violation("inventory.devices", "too many devices"));
+    }
+    let device_ok = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_');
+    for name in &inv.devices {
+        let n = name.as_bytes();
+        if n.is_empty() || n.len() > MAX_DEVICE_NAME_LEN || !n.iter().all(device_ok) {
+            return Err(violation(
+                "inventory.devices",
+                "must be 1-64 characters of a-z, 0-9, '-', '_'",
+            ));
+        }
+    }
     if inv.sandbox.len() > MAX_SANDBOXES {
         return Err(violation("inventory.sandbox", "too many sandbox drivers"));
     }
@@ -1680,7 +1707,7 @@ impl LeaseRejectReason {
     /// Wire value of [`LeaseRejectReason::DeadlinePassed`].
     pub const DEADLINE_PASSED: &'static str = "deadline_passed";
     /// Every reason this version sends, as on the wire: exactly the list of spec §6.
-    pub const ALL: [LeaseRejectReason; 9] = [
+    pub const ALL: [LeaseRejectReason; 10] = [
         LeaseRejectReason::NotOwner,
         LeaseRejectReason::UnsupportedSandbox,
         LeaseRejectReason::InsufficientCapacity,
@@ -1689,6 +1716,7 @@ impl LeaseRejectReason {
         LeaseRejectReason::GpuSelectionUnsupported,
         LeaseRejectReason::AgentNotReady,
         LeaseRejectReason::DeadlinePassed,
+        LeaseRejectReason::DeviceUnavailable,
         LeaseRejectReason::MemoryUnavailable,
     ];
 }
@@ -1704,6 +1732,7 @@ impl fmt::Display for LeaseRejectReason {
             LeaseRejectReason::GpuSelectionUnsupported => "gpu_selection_unsupported",
             LeaseRejectReason::AgentNotReady => "agent_not_ready",
             LeaseRejectReason::DeadlinePassed => "deadline_passed",
+            LeaseRejectReason::DeviceUnavailable => "device_unavailable",
             LeaseRejectReason::MemoryUnavailable => "memory_unavailable",
             LeaseRejectReason::Unknown => "unknown",
         };
@@ -1766,6 +1795,7 @@ pub(crate) mod tests {
             agent_version: "0.1.0".into(),
             volumes_mb: None,
             owner_paused: None,
+            devices: Vec::new(),
             memory_cap_mb: None,
             memory_limited_by: None,
             battery_paused: None,
@@ -1819,6 +1849,9 @@ pub(crate) mod tests {
             "deadline_passed",
             "unsupported_sandbox",
             "gpu_selection_unsupported",
+            // H2 §11.6 (added 2026-12-17).
+            "device_unavailable",
+            // H2 §8.10 (added 2026-12-18).
             "memory_unavailable",
         ]
         .iter()
@@ -3530,7 +3563,8 @@ mod h2_tests {
                 "leave",
                 "share_update",
                 "live_capacity",
-                "approval"
+                "approval",
+                "job_devices"
             ]
         );
         let hello = AgentMsg::Hello {

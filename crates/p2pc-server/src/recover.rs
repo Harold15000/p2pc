@@ -66,6 +66,7 @@ async fn recover_in(db: &store::Db, clock: &dyn Clock) -> Result<RecoverOutcome,
         scopes: vec![Scope::Admin],
         daily_unit_cap: None,
         allowed_images: None,
+        allowed_devices: Vec::new(),
         label: Some("admin (recovered)".to_string()),
         expires_at: None,
     };

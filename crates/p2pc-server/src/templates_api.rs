@@ -270,6 +270,11 @@ pub async fn launch_template(
     {
         return Err(ApiError::image_not_allowed(&spec.image));
     }
+    // H2 §11.6 "Who may ask": no shipped template asks for a job device, but if a bundle's spec ever does, the launch
+    // is a job with `resources.devices` like any other, and the same rule decides who gets it.
+    if let Some(device) = caller.first_device_not_allowed(&spec.resources.devices) {
+        return Err(ApiError::job_device_not_allowed(device));
+    }
     // A replay is answered before anything else: the job exists and is already counted.
     if let Some(key) = &spec.idempotency_key
         && let Some(existing) = jobs::find_by_idempotency_key(&mut tx, p.account_id, p.project_id, p.id, key).await?

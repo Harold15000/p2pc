@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use p2pc_proto::api::{JobStatus, Scope};
+use p2pc_proto::api::{JobDevice, JobStatus, Scope};
 use p2pc_proto::ids::{JobId, JoinTokenId, KeyId, NodeId};
 use p2pc_proto::units::Units;
 
@@ -508,6 +508,12 @@ pub struct JobArgs {
     /// Disk for outputs and the writable layer, like --mem (default 2G).
     #[arg(long, value_parser = parse::parse_size_mib, value_name = "SIZE")]
     pub disk: Option<u64>,
+    /// A host device the job asks for, by name: `kvm` (hardware virtualization, `/dev/kvm`). Repeatable. The job runs
+    /// only on a machine whose owner turned the device on (`p2pc-agent share set --devices kvm`), and only a key with
+    /// the admin scope or one created with `p2pc keys create --device kvm` may ask. Without it the job gets no
+    /// device.
+    #[arg(long = "device", value_parser = crate::job_devices::parse_device, value_name = "NAME")]
+    pub devices: Vec<JobDevice>,
     /// An environment variable: `KEY=VALUE`, or `KEY` to take the value from your environment. Repeatable.
     #[arg(long = "env", value_name = "KEY[=VALUE]")]
     pub env: Vec<String>,
@@ -696,6 +702,11 @@ pub enum KeysCommand {
         /// Repeatable. Without any, every image is allowed.
         #[arg(long = "image", value_name = "PATTERN")]
         images: Vec<String>,
+        /// A job device the key's jobs may ask for, by name: `kvm`. Repeatable. Without any, the key may ask for
+        /// none. You can only give a device you may ask for yourself; a key with the admin scope may ask for every
+        /// device and takes no list.
+        #[arg(long = "device", value_parser = crate::job_devices::parse_device, value_name = "NAME")]
+        devices: Vec<JobDevice>,
         /// When the key expires: `30d`, `12h`.
         #[arg(long, value_parser = parse::parse_duration, value_name = "DURATION")]
         expires: Option<Duration>,

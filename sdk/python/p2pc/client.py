@@ -31,6 +31,7 @@ from p2pc.models import (
     Estimate,
     InputFile,
     Job,
+    JobDevice,
     JobStatus,
     JoinToken,
     JoinTokenInfo,
@@ -243,6 +244,7 @@ class Client:
         memory_mb: int = 1024,
         gpu: int = 0,
         disk_mb: int | None = None,
+        devices: Sequence[JobDevice] | None = None,
         timeout_s: int | None = None,
         egress: Egress | Sequence[str] | None = None,
         outputs_max_mb: int | None = None,
@@ -251,7 +253,11 @@ class Client:
         name: str | None = None,
         inputs: Mapping[str, Blob | str] | Sequence[BlobInput] | None = None,
     ) -> Estimate:
-        """``POST /v1/estimate``: would this job fit, and what would it cost in units?"""
+        """``POST /v1/estimate``: would this job fit, and what would it cost in units?
+
+        ``devices`` as in :meth:`JobsResource.create`: with a device no node offers, the answer
+        is not ``feasible`` and its ``reason`` says how a node's owner turns the device on.
+        """
         spec = c.build_spec(
             image,
             command,
@@ -261,6 +267,7 @@ class Client:
             memory_mb=memory_mb,
             gpu=gpu,
             disk_mb=disk_mb,
+            devices=devices,
             timeout_s=timeout_s,
             egress=egress,
             outputs_max_mb=outputs_max_mb,
@@ -308,6 +315,7 @@ class JobsResource:
         memory_mb: int = 1024,
         gpu: int = 0,
         disk_mb: int | None = None,
+        devices: Sequence[JobDevice] | None = None,
         timeout_s: int | None = None,
         egress: Egress | Sequence[str] | None = None,
         outputs_max_mb: int | None = None,
@@ -321,6 +329,12 @@ class JobsResource:
 
         ``inputs`` maps a path under ``/inputs`` to a blob, read-only in the job: a
         :class:`~p2pc.Blob` from ``client.blobs.put`` or a ``"sha256:<hex>"`` string.
+
+        ``devices`` names the host devices the job asks for (H2 spec §11.6). The list is closed:
+        only ``"kvm"``, which gives the job ``/dev/kvm``. The job then runs only on a node whose
+        owner turned the device on, and only an ``admin`` key or a key created with
+        ``allowed_devices=["kvm"]`` may ask (``403 job_device_not_allowed`` otherwise). A job
+        that does not ask never sees the device.
         """
         spec = c.build_spec(
             image,
@@ -331,6 +345,7 @@ class JobsResource:
             memory_mb=memory_mb,
             gpu=gpu,
             disk_mb=disk_mb,
+            devices=devices,
             timeout_s=timeout_s,
             egress=egress,
             outputs_max_mb=outputs_max_mb,
@@ -699,13 +714,20 @@ class KeysResource:
         *,
         label: str | None = None,
         expires_at: datetime | str | None = None,
+        allowed_devices: Sequence[JobDevice] | None = None,
     ) -> NewApiKey:
         """``POST /v1/keys`` (admin). ``key`` is returned once: store it now.
 
         ``daily_unit_cap`` is in milli-units (1 unit = 1,000). A key cannot be given more power
         than the key that creates it (``403 escalation_denied``).
+
+        ``allowed_devices`` names the job devices the new key may ask for (H2 spec §11.6; only
+        ``"kvm"`` exists). Without it the key may ask for none. Only a caller that may ask for
+        a device itself can grant it, and an ``admin`` key takes no list: it may ask for all.
         """
-        body = c.key_body(scopes, daily_unit_cap, allowed_images, label, expires_at)
+        body = c.key_body(
+            scopes, daily_unit_cap, allowed_images, label, expires_at, allowed_devices
+        )
         return c.parse_model(NewApiKey, self._c._request("POST", "/v1/keys", json=body))
 
     def list(self) -> builtins.list[ApiKey]:
@@ -778,6 +800,7 @@ class ServicesResource:
         memory_mb: int = 1024,
         gpu: int = 0,
         disk_mb: int | None = None,
+        devices: Sequence[JobDevice] | None = None,
         timeout_s: int | None = None,
         egress: Egress | Sequence[str] | None = None,
         placement: Placement | Mapping[str, Any] | None = None,
@@ -792,7 +815,8 @@ class ServicesResource:
         port. ``idle_timeout_s`` is 300-604800 seconds, ``None`` for never (leave it out for the
         server's default, 3600). ``restart`` is ``"never"`` or ``"on_node_loss"`` (the default).
         ``timeout_s`` is 60-2592000 and defaults to the 30-day maximum. Reach it with
-        :meth:`connect`; stop it with ``jobs.cancel(job.id)``.
+        :meth:`connect`; stop it with ``jobs.cancel(job.id)``. ``devices`` as in
+        :meth:`JobsResource.create`.
         """
         spec = c.build_spec(
             image,
@@ -803,6 +827,7 @@ class ServicesResource:
             memory_mb=memory_mb,
             gpu=gpu,
             disk_mb=disk_mb,
+            devices=devices,
             timeout_s=timeout_s,
             egress=egress,
             placement=placement,

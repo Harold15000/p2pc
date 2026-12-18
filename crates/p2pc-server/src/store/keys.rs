@@ -30,6 +30,8 @@ pub struct KeyRow {
     pub daily_unit_cap: Option<Units>,
     /// Image globs; `None` allows every image.
     pub allowed_images: Option<Vec<String>>,
+    /// The job devices the key may ask for (H1 §5, H2 §11.6). Empty: none, unless the key has `admin`.
+    pub allowed_devices: Vec<String>,
     /// Optional label.
     pub label: Option<String>,
     /// Optional expiry.
@@ -59,6 +61,7 @@ impl KeyRow {
             scopes: self.scopes.clone(),
             daily_unit_cap: self.daily_unit_cap,
             allowed_images: self.allowed_images.clone(),
+            allowed_devices: self.allowed_devices.clone(),
             created_at: self.created_at,
             expires_at: self.expires_at,
             last_used_at: self.last_used_at,
@@ -82,6 +85,8 @@ pub struct NewKey {
     pub daily_unit_cap: Option<Units>,
     /// Image globs.
     pub allowed_images: Option<Vec<String>>,
+    /// The job devices the key may ask for (H2 §11.6). Empty for most keys, and always for an `admin` key.
+    pub allowed_devices: Vec<String>,
     /// Optional label.
     pub label: Option<String>,
     /// Optional expiry.
@@ -140,20 +145,22 @@ type Row = (
     i64,
     Option<i64>,
     Option<i64>,
+    String,
 );
 
 macro_rules! select_keys {
     ($tail:literal) => {
         concat!(
             "SELECT key_id, account_id, project_id, secret_digest, scopes, daily_unit_cap, allowed_images, label, \
-             expires_at, created_at, last_used_at, revoked_at FROM api_keys ",
+             expires_at, created_at, last_used_at, revoked_at, allowed_devices FROM api_keys ",
             $tail
         )
     };
 }
 
 fn decode(row: Row) -> Result<KeyRow, StoreError> {
-    let (key_id, account_id, project_id, digest, scopes, cap, images, label, expires, created, used, revoked) = row;
+    let (key_id, account_id, project_id, digest, scopes, cap, images, label, expires, created, used, revoked, devices) =
+        row;
     Ok(KeyRow {
         key_id: parse_col(&key_id, "api_keys.key_id")?,
         account_id: parse_col(&account_id, "api_keys.account_id")?,
@@ -168,6 +175,7 @@ fn decode(row: Row) -> Result<KeyRow, StoreError> {
             .map(|t| serde_json::from_str(&t))
             .transpose()
             .map_err(|_| StoreError::Corrupt("api_keys.allowed_images"))?,
+        allowed_devices: serde_json::from_str(&devices).map_err(|_| StoreError::Corrupt("api_keys.allowed_devices"))?,
         label,
         expires_at: from_ts_opt(expires, "api_keys.expires_at")?,
         created_at: from_ts(created, "api_keys.created_at")?,
@@ -198,7 +206,7 @@ pub async fn insert(
     let images = key.allowed_images.as_ref().map(json).transpose()?;
     sqlx::query(
         "INSERT INTO api_keys (key_id, account_id, project_id, secret_digest, scopes, daily_unit_cap, \
-         allowed_images, label, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         allowed_images, label, expires_at, created_at, allowed_devices) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(key.key_id.to_string())
     .bind(account_id.to_string())
@@ -210,6 +218,7 @@ pub async fn insert(
     .bind(key.label.clone())
     .bind(key.expires_at.map(ts))
     .bind(ts(now))
+    .bind(json(&key.allowed_devices)?)
     .execute(&mut *conn)
     .await?;
     get(conn, account_id, key.key_id)

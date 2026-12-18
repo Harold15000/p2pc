@@ -765,8 +765,8 @@ class Registry(unittest.TestCase):
         cls.rows = h2criteria.spec_rows(cls.spec)
         cls.mods = h2criteria.load_all()
 
-    def test_the_spec_has_fourteen_criteria(self):
-        self.assertEqual([r.id for r in self.rows], [f"AC-H2-{n}" for n in range(1, 15)])
+    def test_the_spec_has_fifteen_criteria(self):
+        self.assertEqual([r.id for r in self.rows], [f"AC-H2-{n}" for n in range(1, 16)])
 
     def test_there_is_one_module_per_spec_row_and_one_for_e11_part_2b(self):
         self.assertEqual([m.ID for m in self.mods], [r.id for r in self.rows] + ["E11-2b"])
@@ -802,7 +802,7 @@ class Registry(unittest.TestCase):
         ids = [m.ID for m in self.mods]
         self.assertEqual(h2criteria.parse_only("AC-H2-7, ach2-11,ac-h2-07", ids), ["AC-H2-7", "AC-H2-11"])
         self.assertEqual(h2criteria.parse_only("e11-2b,AC-H2-1", ids), ["AC-H2-1", "E11-2b"])
-        for bad in ("AC-H2-15", "AC-7", "", "AC-H2-7,,AC-H2-8", "x"):
+        for bad in ("AC-H2-16", "AC-7", "", "AC-H2-7,,AC-H2-8", "x"):
             with self.assertRaises(ValueError, msg=bad):
                 h2criteria.parse_only(bad, ids)
 
@@ -1003,6 +1003,35 @@ class Runner(unittest.TestCase):
         rep = self._report()
         self.assertEqual(rep["run"]["options"]["sheet"]["name"], "results.json")
         self.assertNotIn(str(self.dir), json.dumps(rep))
+
+    def test_kvm_agent_is_split_into_a_command_and_an_empty_one_is_a_usage_error(self):
+        seen = {}
+
+        def run(ctx):
+            seen["kvm_agent"] = ctx.options.kvm_agent
+            return _passing(ctx)
+
+        for bad in ("", "   ", "p2pc-agent 'unclosed"):
+            code, _, err = self._main(["--kvm-agent", bad], [_mod("AC-H2-1", _passing)])
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--kvm-agent", err)
+        self.assertFalse(seen, "a usage error runs nothing")
+        code, _, _ = self._main(["--kvm-agent", "sudo -n runuser -u p2pc -- '/opt/p2pc bin/p2pc-agent'"], [_mod("AC-H2-1", run)])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["kvm_agent"], ["sudo", "-n", "runuser", "-u", "p2pc", "--", "/opt/p2pc bin/p2pc-agent"])
+        # The report says that the option was given, not the command (it may hold a path of the machine).
+        self.assertIs(self._report()["run"]["options"]["kvm_agent"], True)
+
+    def test_without_kvm_agent_a_criterion_sees_none(self):
+        seen = {}
+
+        def run(ctx):
+            seen["kvm_agent"] = ctx.options.kvm_agent
+            return _passing(ctx)
+
+        code, _, _ = self._main([], [_mod("AC-H2-1", run)])
+        self.assertEqual((code, seen["kvm_agent"]), (0, None))
+        self.assertIs(self._report()["run"]["options"]["kvm_agent"], False)
 
     def test_a_relay_must_be_an_https_url_or_n0(self):
         for bad in ("http://localhost:3340/", "https://relay.example.invalid/path", "relay.example.invalid"):
@@ -1767,7 +1796,7 @@ class RepoCoverage(unittest.TestCase):
 
     def test_every_si_h2_row_has_a_test_that_cites_it(self):
         rows = h2si.spec_rows(SPEC_H2.read_text(encoding="utf-8"), "SI-H2-")
-        self.assertEqual(rows, [f"SI-H2-{n}" for n in range(1, 23)])
+        self.assertEqual(rows, [f"SI-H2-{n}" for n in range(1, 24)])
         missing = [r for r in rows if self.inv.cited(r) == ([], [])]
         self.assertEqual(missing, [])
 
@@ -2040,6 +2069,224 @@ class CheckHeaders(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------------------------------------------
+# AC-H2-15's run on a node, with a fake CLI and a fake agent (a real hub on loopback: RealJobDevices, below)
+# --------------------------------------------------------------------------------------------------------------
+
+# A stand-in for `p2pc` and for `p2pc-agent`, as one script: it keeps the node's opt-in and the jobs in a JSON file
+# and answers as the product does. `mode` makes it misbehave in one way.
+_FAKE_NODE = r"""
+import json, sys
+STATE = {state!r}
+REASON = "no node offers device `kvm`: turn it on for a node with `p2pc-agent share set --devices kvm`"
+argv = sys.argv[1:]
+state = json.load(open(STATE))
+state["calls"].append(argv)
+mode = state["mode"]
+offered = "kvm" in state["devices"] or mode == "other_node"
+
+def done(code=0):
+    json.dump(state, open(STATE, "w"))
+    sys.exit(code)
+
+if argv[:3] == ["share", "set", "--devices"]:
+    state["devices"] = [] if argv[3] == "none" else [argv[3]]
+    done(3 if mode == "agent_fails" else 0)
+as_json = argv[0] == "--json"
+if as_json:
+    argv = argv[1:]
+command, rest = argv[0], argv[1:]
+asks = "--device" in rest[: rest.index("--")] if "--" in rest else False
+if command == "estimate":
+    feasible = offered or not asks
+    answer = {{"feasible": feasible, "matching_nodes": int(feasible), "would_queue": not feasible, "units_per_hour": 1000}}
+    if not feasible:
+        answer["reason"] = REASON
+    print(json.dumps(answer))
+    done()
+if command == "run" and "--detach" in rest:
+    job = "job_%d" % (len(state["jobs"]) + 1)
+    state["jobs"][job] = {{"asks": asks, "cancelled": False}}
+    print(json.dumps({{"id": job, "status": "queued", "spec": {{"resources": {{"devices": ["kvm"] if asks else []}}}}}}))
+    done()
+if command == "run":
+    if asks and not offered:
+        sys.stderr.write("the job stayed queued\n")
+        done(124)
+    if asks or mode == "leak":
+        print("11" if mode == "wrong_version" else "12")
+        done()
+    sys.stderr.write("FileNotFoundError: [Errno 2] No such file or directory: '/dev/kvm'\n")
+    done(1)
+if command == "status":
+    job = state["jobs"][rest[0]]
+    answer = {{"id": rest[0], "status": "queued", "attempt": 1}}
+    if job["cancelled"]:
+        answer["status"] = "cancelled"
+    elif offered and mode != "never_runs":
+        answer["status"] = "succeeded"
+    else:
+        answer["reason_code"] = "no_matching_node" if mode == "wrong_reason" else "device_not_offered"
+        answer["reason"] = REASON
+    print(json.dumps(answer))
+    done()
+if command == "logs":
+    print("12")
+    done()
+if command == "cancel":
+    state["jobs"][rest[0]]["cancelled"] = True
+    done()
+sys.stderr.write("fake: unknown command %r\n" % (argv,))
+done(125)
+"""
+
+
+class JobDevicesOnANode(unittest.TestCase):
+    """AC-H2-15 with ``--kvm-agent``: what the harness asks of the CLI and of the node's agent, in which order, and
+    what it concludes. The CLI and the agent are a script that answers as the product does."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.state = self.dir / "state.json"
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.script = self.dir / "fake_node.py"
+        self.script.write_text(_FAKE_NODE.format(state=str(self.state)), encoding="utf-8")
+        cli = self.bin / "p2pc"
+        cli.write_text(f"#!/bin/sh\nexec {sys.executable} -I {self.script} \"$@\"\n", encoding="utf-8")
+        cli.chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, mode="ok", devices=()):
+        from unittest import mock
+
+        import ach2_15_job_devices as ac15
+
+        self.state.write_text(json.dumps({"mode": mode, "devices": list(devices), "jobs": {}, "calls": []}), encoding="utf-8")
+        options = h2context.Options(repo=REPO, bin_dir=self.bin, cargo=False, kvm_agent=[sys.executable, "-I", str(self.script)])
+        ctx = h2context.Context(options)
+        fast = {"POLL_S": 0.01, "OFFER_WAIT_S": 0.2, "RUN_LIMIT_S": 0.2, "JOB_WAIT_S": 0.2}
+        try:
+            with mock.patch.multiple(ac15, **fast), mock.patch.dict(os.environ, {"P2PC_API_KEY": FAKE_KEY}):
+                res = ac15.run(ctx).finish()
+        finally:
+            ctx.close()
+        self.ac15 = ac15
+        self.after = json.loads(self.state.read_text(encoding="utf-8"))
+        return res, {c.name: c for c in res.checks}
+
+    def _node_checks(self):
+        ac15 = self.ac15
+        return (ac15.KVM_JOB, ac15.NO_DEVICE, ac15.TURNED_OFF, ac15.TURNED_ON)
+
+    def test_the_four_parts_of_the_criterion_pass_on_a_node_that_behaves(self):
+        res, by_name = self._run()
+        for name in self._node_checks():
+            self.assertEqual(by_name[name].status, h2core.PASS, f"{name}: {by_name[name].reason}")
+        self.assertLessEqual(by_name[self.ac15.TURNED_ON].timings["running_after_s"], 30)
+        calls = self.after["calls"]
+        # The owner's switch, in the criterion's order: on, off, on again.
+        self.assertEqual([c[3] for c in calls if c[:2] == ["share", "set"]], ["kvm", "none", "kvm"])
+        # The job of the criterion, word for word, with and without the device.
+        probe = ["python3", "-c", "import fcntl,os; print(fcntl.ioctl(os.open('/dev/kvm', os.O_RDWR), 0xAE00))"]
+        runs = [c for c in calls if c[0] == "run"]
+        self.assertEqual(runs[0], ["run", "--device", "kvm", "--image", self.ac15.IMAGE, "--", *probe])
+        self.assertEqual(runs[1], ["run", "--image", self.ac15.IMAGE, "--", *probe])
+        self.assertEqual(self.after["devices"], ["kvm"], "the node is left as the criterion found it: opted in")
+        # Nothing was passed for the harness to pass on the tests' and the loopback hub's behalf.
+        self.assertEqual(res.status, h2core.SKIP)
+        # The key never travels in an argument, and the report does not hold it.
+        self.assertNotIn(FAKE_KEY, json.dumps(calls))
+        self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
+
+    def test_without_kvm_agent_the_node_part_is_a_skip_that_says_how_to_run_it(self):
+        from unittest import mock
+
+        import ach2_15_job_devices as ac15
+
+        ctx = h2context.Context(h2context.Options(repo=REPO, bin_dir=self.bin, cargo=False))
+        try:
+            with mock.patch.multiple(ac15, POLL_S=0.01):
+                res = ac15.run(ctx).finish()
+        finally:
+            ctx.close()
+        node = next(c for c in res.checks if c.name == ac15.ON_NODE)
+        self.assertEqual(node.status, h2core.SKIP)
+        self.assertIn("--kvm-agent", node.reason)
+        self.assertFalse(self.state.exists(), "nothing ran")
+        self.assertEqual(res.status, h2core.SKIP)
+
+    def test_a_job_that_did_not_ask_and_still_opens_the_device_fails(self):
+        _, by_name = self._run(mode="leak")
+        self.assertEqual(by_name[self.ac15.KVM_JOB].status, h2core.PASS)
+        self.assertEqual(by_name[self.ac15.NO_DEVICE].status, h2core.FAIL)
+        self.assertIn("did not ask", by_name[self.ac15.NO_DEVICE].reason)
+
+    def test_another_api_version_fails_and_the_rest_is_not_run(self):
+        _, by_name = self._run(mode="wrong_version")
+        self.assertEqual(by_name[self.ac15.KVM_JOB].status, h2core.FAIL)
+        self.assertIn("12", by_name[self.ac15.KVM_JOB].reason)
+        for name in (self.ac15.NO_DEVICE, self.ac15.TURNED_OFF, self.ac15.TURNED_ON):
+            self.assertEqual(by_name[name].status, h2core.SKIP, name)
+        self.assertEqual([c[3] for c in self.after["calls"] if c[:2] == ["share", "set"]], ["kvm"])
+
+    def test_another_node_that_still_offers_kvm_fails_the_switch_and_the_node_is_opted_in_again(self):
+        _, by_name = self._run(mode="other_node")
+        off = by_name[self.ac15.TURNED_OFF]
+        self.assertEqual(off.status, h2core.FAIL)
+        self.assertIn("another node", off.reason)
+        self.assertEqual(by_name[self.ac15.TURNED_ON].status, h2core.SKIP)
+        self.assertEqual(self.after["devices"], ["kvm"], "turned on again, though the check failed")
+        self.assertEqual(self.after["jobs"], {}, "no job was submitted to a hub that would have run it")
+
+    def test_a_queued_job_with_another_reason_code_fails_and_is_cancelled(self):
+        _, by_name = self._run(mode="wrong_reason")
+        off = by_name[self.ac15.TURNED_OFF]
+        self.assertEqual(off.status, h2core.FAIL)
+        self.assertIn("device_not_offered", off.reason)
+        self.assertEqual(self.after["devices"], ["kvm"])
+        self.assertEqual([j["cancelled"] for j in self.after["jobs"].values()], [True])
+
+    def test_a_job_that_does_not_run_within_the_limit_fails_and_is_cancelled(self):
+        _, by_name = self._run(mode="never_runs")
+        self.assertEqual(by_name[self.ac15.TURNED_OFF].status, h2core.PASS, by_name[self.ac15.TURNED_OFF].reason)
+        on = by_name[self.ac15.TURNED_ON]
+        self.assertEqual(on.status, h2core.FAIL)
+        self.assertIn("did not run within", on.reason)
+        self.assertEqual([j["cancelled"] for j in self.after["jobs"].values()], [True])
+
+    def test_an_agent_that_refuses_the_switch_fails_the_first_check(self):
+        _, by_name = self._run(mode="agent_fails")
+        first = by_name[self.ac15.KVM_JOB]
+        self.assertEqual(first.status, h2core.FAIL)
+        self.assertIn("share set --devices kvm", first.reason)
+        self.assertFalse([c for c in self.after["calls"] if c[0] == "run"], "no job was run")
+
+
+class JobDevicesModule(unittest.TestCase):
+    def test_the_job_is_the_one_the_task_names_and_the_limit_is_the_criterion_s(self):
+        import ach2_15_job_devices as ac15
+
+        self.assertEqual(
+            ac15.COMMAND,
+            ("python3", "-c", "import fcntl,os; print(fcntl.ioctl(os.open('/dev/kvm', os.O_RDWR), 0xAE00))"),
+        )
+        self.assertEqual((ac15.API_VERSION, ac15.RUN_LIMIT_S), ("12", 30))
+        self.assertIn("12 from `KVM_GET_API_VERSION`", ac15.SPEC)
+        self.assertIn("within 30 s", ac15.SPEC)
+        self.assertEqual(ac15.ROWS, ("SI-H2-23",))
+
+    def test_the_loopback_hub_takes_a_key_of_its_own_per_call(self):
+        """``LocalHub.api`` signs with the admin key unless another one is given (a key that lists ``kvm``, one
+        that does not)."""
+        import inspect
+
+        self.assertIn("key", inspect.signature(h2local.LocalHub.api).parameters)
+
+
+# --------------------------------------------------------------------------------------------------------------
 # Against the real binaries (only with P2PC_ACCEPTANCE_NET=1; skipped, with the build command, when target/debug does
 # not hold them)
 # --------------------------------------------------------------------------------------------------------------
@@ -2051,7 +2298,7 @@ class NetworkOptIn(unittest.TestCase):
         # no local one: a default run of the self-tests must not start them.
         if os.environ.get("P2PC_ACCEPTANCE_NET") == "1":
             self.skipTest("P2PC_ACCEPTANCE_NET=1: the tests that start a hub run")
-        for cls in (RealRevocation, RealPairing):
+        for cls in (RealRevocation, RealPairing, RealJobDevices):
             with self.subTest(cls=cls.__name__):
                 self.assertTrue(getattr(cls, "__unittest_skip__", False))
                 self.assertIn("P2PC_ACCEPTANCE_NET=1", cls.__unittest_skip_why__)
@@ -2130,6 +2377,65 @@ class RealPairing(unittest.TestCase):
         self.assertEqual(manual, [(h2core.MANUAL, h2core.NOT_RUN)] * len(ac3.PROTOCOLS))
         self.assertEqual(res.status, h2core.MANUAL)
         self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
+
+
+@unittest.skipUnless(NETWORK_ALLOWED, NETWORK_REASON)
+@unittest.skipUnless(_built("p2pc-server"), "needs target/debug/p2pc-server: cargo build -p p2pc-server")
+class RealJobDevices(unittest.TestCase):
+    def test_ac_h2_15_a_real_hub_takes_kvm_from_the_keys_that_may_ask_and_refuses_the_rest(self):
+        import ach2_15_job_devices as ac15
+
+        ctx = h2context.Context(h2context.Options(repo=REPO, bin_dir=BIN_DIR, cargo=False))
+        try:
+            res = ac15.run(ctx).finish()
+        finally:
+            ctx.close()
+        by_name = {c.name: c for c in res.checks}
+        hub = by_name[ac15.LOOPBACK]
+        self.assertEqual(hub.status, h2core.PASS, hub.reason)
+        self.assertEqual(hub.evidence["jobs_created"], 3)
+        self.assertEqual(by_name[ac15.ON_NODE].status, h2core.SKIP)
+        self.assertEqual(res.status, h2core.SKIP)
+        # Nothing the run wrote down holds the admin key or the keys it created.
+        self.assertFalse(h2core.contains_secret(json.dumps(res.to_dict())))
+
+    @unittest.skipUnless(_built("p2pc"), "needs target/debug/p2pc: cargo build -p p2pc-cli")
+    def test_ac_h2_15_the_node_part_speaks_the_real_cli_and_a_hub_with_no_node_does_not_pass_it(self):
+        """The commands of the part that runs on a node (estimate, run --detach, status, cancel, each with
+        ``--device kvm`` where the criterion has it) against the real CLI and a real hub. The hub has no node, so the
+        job waits with ``no_matching_node``: that is not the criterion's ``device_not_offered``, and the check fails
+        saying so."""
+        from unittest import mock
+
+        import ach2_15_job_devices as ac15
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_log = Path(tmp) / "agent.log"
+            agent = [sys.executable, "-I", "-c", "import sys; open(sys.argv[1], 'a').write(' '.join(sys.argv[2:]) + '\\n')", str(agent_log)]
+            ctx = h2context.Context(h2context.Options(repo=REPO, bin_dir=BIN_DIR, cargo=False, kvm_agent=agent))
+            res = ctx.begin(ac15.ID, ac15.TITLE)
+            hub = h2local.LocalHub(BIN_DIR / "p2pc-server", ctx.temp_dir("p2pc-h2-devices-test-"), record=res.record_step)
+            try:
+                hub.start()
+                env = {"P2PC_SERVER": hub.url, "P2PC_API_KEY": hub.key, "P2PC_CONFIG_DIR": str(Path(tmp) / "cli")}
+                with mock.patch.dict(os.environ, env), mock.patch.multiple(ac15, POLL_S=0.1, OFFER_WAIT_S=1):
+                    node = ac15._Node(ctx, BIN_DIR / "p2pc")
+                    session: dict = {}
+                    with res.check(ac15.TURNED_OFF) as c:
+                        ac15._turned_off(c, node, session)
+                    node.cancel(session["job"])
+                off = res.checks[-1]
+                self.assertEqual(off.evidence["estimate"]["feasible"], False)
+                self.assertEqual(off.status, h2core.FAIL)
+                self.assertIn("'no_matching_node', not device_not_offered", off.reason)
+                self.assertEqual(agent_log.read_text(encoding="utf-8"), "share set --devices none\n")
+                status, job = hub.api("GET", f"/v1/jobs/{session['job']}")
+                self.assertEqual((status, job["status"]), (200, "cancelled"))
+                self.assertEqual(job["spec"]["resources"]["devices"], ["kvm"])
+                self.assertEqual(job["spec"]["command"], list(ac15.COMMAND))
+            finally:
+                hub.stop()
+                ctx.close()
 
 
 if __name__ == "__main__":

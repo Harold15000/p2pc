@@ -489,7 +489,8 @@ async fn hello_carries_the_version_an_empty_feature_list_the_inventory_and_the_r
     let mut s = w.next_connection().await;
     let hello = s.handshake(w.owner).await;
     assert_eq!(hello["agent_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(hello["features"], json!([]), "no capability in v0.1");
+    // H2 §6.1, §11.6: `job_devices` is declared by every agent of this version, whatever else it can do.
+    assert_eq!(hello["features"], json!(["job_devices"]), "no other capability in v0.1");
     assert_eq!(hello["inventory"]["hostname"], "node-1");
     // H2 §6.1: without `share_update`, neither `volumes_mb` nor `owner_paused`.
     assert!(hello["inventory"].get("volumes_mb").is_none(), "{hello}");
@@ -857,6 +858,79 @@ async fn inventory_update_is_sent_only_on_a_change() {
     }
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["inventory"]["hostname"], "node-renamed");
+    w.shutdown().await;
+}
+
+/// Refuses every lease with `device_unavailable`, as the executor does when a device's check fails at acceptance.
+#[derive(Debug, Default)]
+struct NoDevice(Mutex<Vec<LeaseId>>);
+
+impl LeaseHandler for NoDevice {
+    fn lease(&self, offer: LeaseOffer) -> BoxFuture<'_, LeaseDecision> {
+        self.0.lock().unwrap().push(offer.lease_id);
+        Box::pin(async { LeaseDecision::Reject(LeaseRejectReason::DeviceUnavailable) })
+    }
+
+    fn cancel(&self, _lease_id: LeaseId, _epoch: u64, _reason: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// SI-H2-23 (H2 §6.1, §11.6 "Protocol", "Lease acceptance"): every agent declares `job_devices` and sends
+/// `Inventory.devices`. When a device's check fails at lease acceptance, the agent answers
+/// `LeaseRejected{device_unavailable}` and detects its inventory again at once, so the `InventoryUpdate` without the
+/// device goes out within the second, not at the 10-minute tick. Any other refusal detects nothing.
+#[tokio::test(start_paused = true)]
+async fn device_unavailable_sends_an_inventory_update_at_once() {
+    let handler = Arc::new(NoDevice::default());
+    let mut w = start(Options {
+        handler: handler.clone(),
+        ..Options::default()
+    });
+    w.inventory.0.lock().unwrap().devices = vec!["kvm".into()];
+    let mut s = w.next_connection().await;
+    let hello = s.handshake(w.owner).await;
+    assert!(
+        hello["features"].as_array().unwrap().contains(&json!("job_devices")),
+        "{hello}"
+    );
+    assert_eq!(hello["inventory"]["devices"], json!(["kvm"]));
+    // A lease the agent cannot parse strictly is `invalid_job`, and no reason to detect anything.
+    let detections = w.inventory.2.load(Ordering::SeqCst);
+    for devices in [json!(["fuse"]), json!(["/dev/kvm"]), json!(["kvm", "kvm"])] {
+        let mut job = good_job();
+        job["resources"]["devices"] = devices.clone();
+        let (id, lease) = lease_msg(w.owner, job);
+        s.send(lease).await;
+        assert_eq!(
+            s.recv_not_heartbeat().await.unwrap(),
+            json!({"type": "lease_rejected", "lease_id": id, "epoch": 1, "reason": "invalid_job"}),
+            "{devices}"
+        );
+    }
+    assert!(handler.0.lock().unwrap().is_empty(), "the executor never saw them");
+    // The owner's `/dev/kvm` stopped passing its check after the last detection: the lease is refused, …
+    w.inventory.0.lock().unwrap().devices = Vec::new();
+    let mut job = good_job();
+    job["resources"]["devices"] = json!(["kvm"]);
+    let (id, lease) = lease_msg(w.owner, job);
+    s.send(lease).await;
+    assert_eq!(
+        s.recv_not_heartbeat().await.unwrap(),
+        json!({"type": "lease_rejected", "lease_id": id, "epoch": 1, "reason": "device_unavailable"})
+    );
+    assert_eq!(handler.0.lock().unwrap().as_slice(), [id]);
+    // … and the hub learns what the node offers now, at once.
+    let (_task, mut rx) = s.serve(true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        w.inventory.2.load(Ordering::SeqCst),
+        detections + 1,
+        "one detection, now"
+    );
+    let sent = inventory_updates(&mut rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0]["inventory"].get("devices").is_none(), "{sent:?}");
     w.shutdown().await;
 }
 
@@ -1434,7 +1508,11 @@ async fn service_jobs_is_declared_and_service_leases_are_taken_only_with_a_port_
         });
         let mut s = w.next_connection().await;
         let hello = s.handshake(w.owner).await;
-        let expected = if with_ports { json!(["service_jobs"]) } else { json!([]) };
+        let expected = if with_ports {
+            json!(["service_jobs", "job_devices"])
+        } else {
+            json!(["job_devices"])
+        };
         assert_eq!(hello["features"], expected, "with_ports = {with_ports}");
         let (id, lease) = lease_msg(w.owner, service_job());
         s.send(lease).await;
@@ -1555,7 +1633,10 @@ async fn an_h2_node_declares_leave_and_approval_and_the_state_file_follows_the_a
     });
     let mut s = w.next_connection().await;
     let hello = s.recv().await.unwrap();
-    assert_eq!(hello["features"], json!(["leave", "share_update", "approval"]));
+    assert_eq!(
+        hello["features"],
+        json!(["leave", "share_update", "approval", "job_devices"])
+    );
     // `share_update` comes with both fields (H2 §6.1): a source that does not report the volume share offers none.
     assert_eq!(hello["inventory"]["owner_paused"], false, "{hello}");
     assert_eq!(hello["inventory"]["volumes_mb"], 0, "{hello}");
@@ -2141,9 +2222,9 @@ async fn blob_inputs_is_declared_and_leases_with_blob_inputs_are_taken_only_with
         let mut s = w.next_connection().await;
         let hello = s.handshake(w.owner).await;
         let expected = if with_blobs {
-            json!(["blob_inputs", "leave", "share_update", "approval"])
+            json!(["blob_inputs", "leave", "share_update", "approval", "job_devices"])
         } else {
-            json!(["leave", "share_update", "approval"])
+            json!(["leave", "share_update", "approval", "job_devices"])
         };
         assert_eq!(hello["features"], expected, "with_blobs = {with_blobs}");
         let (id, lease) = lease_msg(w.owner, job.clone());
@@ -2183,9 +2264,9 @@ async fn volumes_is_declared_and_leases_with_volumes_are_taken_only_with_a_volum
         let mut s = w.next_connection().await;
         let hello = s.handshake(owner).await;
         let expected = if with_volumes {
-            json!(["service_jobs", "volumes"])
+            json!(["service_jobs", "volumes", "job_devices"])
         } else {
-            json!(["service_jobs"])
+            json!(["service_jobs", "job_devices"])
         };
         assert_eq!(hello["features"], expected, "with_volumes = {with_volumes}");
         let rejected =
@@ -2460,7 +2541,7 @@ async fn a_fixed_node_without_a_battery_sends_what_it_sent_before_plus_the_capab
     let mut hello = s.handshake(w.owner).await;
     assert_eq!(
         hello["features"],
-        json!(["leave", "share_update", "live_capacity", "approval"])
+        json!(["leave", "share_update", "live_capacity", "approval", "job_devices"])
     );
     assert_eq!(
         hello["inventory"].as_object_mut().unwrap().remove("battery_paused"),
@@ -2523,7 +2604,7 @@ async fn an_available_node_sends_the_offer_the_cap_one_reason_and_one_bool_and_n
     let hello = s.handshake(w.owner).await;
     assert_eq!(
         hello["features"],
-        json!(["leave", "share_update", "live_capacity", "approval"])
+        json!(["leave", "share_update", "live_capacity", "approval", "job_devices"])
     );
     let expected = |memory_mb: u64, limited_by: &str, battery_paused: bool| {
         let mut inventory = before["inventory"].clone();

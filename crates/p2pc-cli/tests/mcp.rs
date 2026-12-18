@@ -1552,3 +1552,206 @@ fn the_log_filter_keeps_rmcp_at_error() {
     }
     assert!(p2pc_cli::mcp::log_filter(Some("debug")).ends_with("p2pc_cli=DEBUG"));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Job devices (H2 §11.6)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// SI-H2-23 (H2 §7.8): the schema of `p2pc_run` and `p2pc_estimate` lists `devices` as an array over the closed
+/// list, with the bounds of `resources.devices`: an agent cannot even ask for a name outside it, let alone a path.
+#[tokio::test]
+async fn the_run_and_estimate_schemas_list_devices_as_a_closed_enum() {
+    let s = session(|_| MockResponse::empty(404)).await;
+    let tools = s.mcp.list_all_tools().await.unwrap();
+    for name in ["p2pc_run", "p2pc_estimate"] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+        let devices = &schema["properties"]["devices"];
+        let description = devices["description"].as_str().unwrap();
+        assert_eq!(
+            without(devices, "description"),
+            json!({
+                "type": "array",
+                "items": {"type": "string", "enum": ["kvm"]},
+                "maxItems": 4,
+                "uniqueItems": true,
+                "default": [],
+            }),
+            "{name}"
+        );
+        // The enum is the closed list of `p2pc-proto`, and the bound is its bound.
+        let names: Vec<&str> = p2pc_proto::api::JobDevice::ALL.iter().map(|d| d.as_str()).collect();
+        assert_eq!(devices["items"]["enum"], json!(names));
+        assert_eq!(devices["maxItems"], p2pc_proto::validate::MAX_JOB_DEVICES);
+        for needle in ["/dev/kvm", "--device kvm", "paired device"] {
+            assert!(description.contains(needle), "{name}: {needle} not in {description}");
+        }
+        assert!(
+            !schema["required"].as_array().unwrap().contains(&json!("devices")),
+            "{name}"
+        );
+    }
+}
+
+fn without(value: &Value, member: &str) -> Value {
+    let mut v = value.clone();
+    v.as_object_mut().unwrap().remove(member);
+    v
+}
+
+/// A hub that takes every job and every estimate.
+fn devices_hub() -> impl Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static {
+    let id = JobId::generate();
+    move |req| match req.route().as_str() {
+        "POST /v1/jobs" => MockResponse::json(201, &job_json(id, JobStatus::Queued, None)),
+        "POST /v1/estimate" => MockResponse::json(
+            200,
+            &json!({"feasible": true, "matching_nodes": 1, "would_queue": false, "units_per_hour": 1000}),
+        ),
+        _ => MockResponse::empty(404),
+    }
+}
+
+/// SI-H2-23 (H2 §7.8): `devices` of a tool call is sent as `resources.devices`, and a call without it (or with an
+/// empty list) sends no such member: the same request as before the argument existed.
+#[tokio::test]
+async fn devices_of_a_tool_call_become_resources_devices() {
+    let s = session(devices_hub()).await;
+    for (tool, route) in [("p2pc_run", "POST /v1/jobs"), ("p2pc_estimate", "POST /v1/estimate")] {
+        let mut args = run_args();
+        args["devices"] = json!(["kvm"]);
+        let r = s.call(tool, args).await;
+        assert!(!r.is_error, "{tool}: {r:?}");
+        for devices in [None, Some(json!([]))] {
+            let mut args = run_args();
+            if let Some(devices) = devices {
+                args["devices"] = devices;
+            }
+            let r = s.call(tool, args).await;
+            assert!(!r.is_error, "{tool}: {r:?}");
+        }
+        let sent = s.rest.requests_to(route);
+        assert_eq!(sent.len(), 3, "{tool}");
+        assert_eq!(sent[0].json()["resources"]["devices"], json!(["kvm"]), "{tool}");
+        // The client gives every `p2pc_run` without a key its own idempotency key.
+        let comparable = |mut body: Value| {
+            body.as_object_mut().unwrap().remove("idempotency_key");
+            body
+        };
+        let mut with = comparable(sent[0].json());
+        with["resources"].as_object_mut().unwrap().remove("devices");
+        for plain in &sent[1..] {
+            let text = String::from_utf8(plain.body.clone()).unwrap();
+            assert!(!text.contains("devices"), "{tool}: {text}");
+            assert_eq!(comparable(plain.json()), with, "{tool}: only that member differs");
+        }
+    }
+}
+
+/// SI-H2-23 (H2 §7.1, §7.8): a name outside the closed list, a path, the same name twice and five names are tool
+/// errors, and nothing is sent. So is anything that is not a list of strings.
+#[tokio::test]
+async fn devices_outside_the_closed_list_are_tool_errors_and_send_nothing() {
+    let s = session(devices_hub()).await;
+    for tool in ["p2pc_run", "p2pc_estimate"] {
+        for (devices, field, code) in [
+            (json!(["fuse"]), "resources.devices[0]", "unsupported_device"),
+            (json!(["/dev/kvm"]), "resources.devices[0]", "unsupported_device"),
+            (json!(["/dev/sda"]), "resources.devices[0]", "unsupported_device"),
+            (json!(["KVM"]), "resources.devices[0]", "unsupported_device"),
+            (json!(["kvm", "kvm"]), "resources.devices[1]", "duplicate"),
+            (
+                json!(["kvm", "kvm", "kvm", "kvm", "kvm"]),
+                "resources.devices",
+                "too_many",
+            ),
+        ] {
+            let mut args = run_args();
+            args["devices"] = devices.clone();
+            let r = s.call(tool, args).await;
+            assert!(r.is_error, "{tool} {devices}: {r:?}");
+            let e = &r.value["error"];
+            assert_eq!(e["kind"], "validation", "{tool} {devices}: {e}");
+            assert_eq!(e["errors"][0]["field"], field, "{tool} {devices}: {e}");
+            assert_eq!(e["errors"][0]["code"], code, "{tool} {devices}: {e}");
+            // The refused name is not repeated to the agent.
+            assert!(!r.text.contains("/dev/"), "{tool} {devices}: {}", r.text);
+        }
+        for wrong in [json!("kvm"), json!([7]), json!({"kvm": true})] {
+            let mut args = run_args();
+            args["devices"] = wrong.clone();
+            let r = s.call(tool, args).await;
+            assert!(r.is_error, "{tool} {wrong}: {r:?}");
+            assert_eq!(r.value["error"]["kind"], "invalid_arguments", "{tool} {wrong}");
+            assert!(r.value.to_string().contains("devices"), "{tool} {wrong}: {:?}", r.value);
+        }
+    }
+    assert!(s.rest.requests().is_empty(), "nothing was sent");
+}
+
+/// SI-H2-23 (H2 §7.8, §11.6 "Who may ask"): when the hub refuses the device, the agent is told what the owner must
+/// do, not to retry; and an older hub is named as such.
+#[tokio::test]
+async fn a_refused_device_tells_the_agent_what_the_owner_must_do() {
+    for (status, code, detail, needle) in [
+        (
+            403,
+            "job_device_not_allowed",
+            "This caller may not ask for the device `kvm`.",
+            "p2pc keys create --label agent --scope jobs:write --scope jobs:read --device kvm",
+        ),
+        (
+            422,
+            "invalid_body",
+            "unknown field `devices`",
+            "this hub does not support job devices",
+        ),
+    ] {
+        let s = session(move |_| MockResponse::problem(status, code, detail)).await;
+        for tool in ["p2pc_run", "p2pc_estimate"] {
+            let mut args = run_args();
+            args["devices"] = json!(["kvm"]);
+            let r = s.call(tool, args).await;
+            assert!(r.is_error, "{tool}: {r:?}");
+            let e = &r.value["error"];
+            assert_eq!(e["code"], code, "{tool}");
+            let hint = e["hint"].as_str().unwrap();
+            assert!(hint.contains(needle), "{tool} {code}: {hint}");
+            assert!(!hint.contains("allowlist"), "{tool} {code}: the generic hint: {hint}");
+        }
+    }
+    // Any other 403 keeps its hint.
+    let s =
+        session(|_| MockResponse::problem(403, "image_not_allowed", "this key may only run docker.io/library/*")).await;
+    let r = s.call("p2pc_run", run_args()).await;
+    assert!(
+        r.value["error"]["hint"].as_str().unwrap().contains("allowlist"),
+        "{r:?}"
+    );
+}
+
+/// SI-H2-23 (H2 §11.6 "Protocol"): `p2pc_machines` shows the job devices each machine offers now, so that an agent
+/// can tell why a device job waits.
+#[tokio::test]
+async fn machines_show_the_job_devices_they_offer() {
+    let mut a = fixtures::node(NodeId::generate(), "kvm-box");
+    a.inventory.devices = vec!["kvm".into()];
+    let b = fixtures::node(NodeId::generate(), "laptop");
+    let items = vec![a, b];
+    let s = session(move |req| match req.route().as_str() {
+        "GET /v1/nodes" => MockResponse::json(
+            200,
+            &serde_json::to_value(Page {
+                items: items.clone(),
+                next_cursor: None,
+            })
+            .unwrap(),
+        ),
+        _ => MockResponse::empty(404),
+    })
+    .await;
+    let r = s.call("p2pc_machines", json!({})).await;
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(r.value["machines"][0]["devices"], json!(["kvm"]));
+    assert_eq!(r.value["machines"][1]["devices"], json!([]));
+}

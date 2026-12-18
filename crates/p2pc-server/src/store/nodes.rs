@@ -215,6 +215,17 @@ fn decode(row: Row) -> Result<NodeRow, StoreError> {
         enrolled_by_key_id: by_key,
         enrolled_by_device_id: by_device,
     } = row;
+    let features: Vec<String> = serde_json::from_str(&feat).map_err(|_| StoreError::Corrupt("nodes.features"))?;
+    let mut inventory: Inventory = serde_json::from_str(&inv).map_err(|_| StoreError::Corrupt("nodes.inventory"))?;
+    // H2 §11.6 "Protocol": `Inventory.devices` is read only from an agent that declared `job_devices`. Every reader
+    // of a node (the scheduler, `GET /v1/nodes`) goes through this row, so a list from an agent that did not declare
+    // the capability is never believed nor shown.
+    if !features
+        .iter()
+        .any(|f| f == p2pc_proto::protocol::capability::JOB_DEVICES)
+    {
+        inventory.devices.clear();
+    }
     Ok(NodeRow {
         id: parse_col(&id, "nodes.id")?,
         account_id: parse_col(&account, "nodes.account_id")?,
@@ -222,9 +233,9 @@ fn decode(row: Row) -> Result<NodeRow, StoreError> {
         iroh_node_id: iroh,
         name,
         hostname: host,
-        inventory: serde_json::from_str(&inv).map_err(|_| StoreError::Corrupt("nodes.inventory"))?,
+        inventory,
         agent_version: ver,
-        features: serde_json::from_str(&feat).map_err(|_| StoreError::Corrupt("nodes.features"))?,
+        features,
         state: DbState::parse(&state)?,
         draining: drain != 0,
         last_seen_at: from_ts_opt(seen, "nodes.last_seen_at")?,
@@ -596,8 +607,8 @@ pub struct InventoryUpdate {
     pub changed: bool,
     /// The owner's drain request on the node.
     pub draining: bool,
-    /// The new inventory offers more than the stored one did ([`offers_more`]): an offered figure rose, or a pause
-    /// ended.
+    /// The new inventory offers more than the stored one did ([`offers_more`]): an offered figure rose, a job device
+    /// was gained, or a pause ended.
     pub offers_more: bool,
 }
 
@@ -612,9 +623,10 @@ impl InventoryUpdate {
 }
 
 /// Whether `new` offers more than `old` did (H2 §8.10 "Scheduler"): an offered figure rose (`offered.cpu`,
-/// `offered.memory_mb`, `offered.gpu`, `offered.disk_mb`, or the memory cap, [`Inventory::memory_ceiling_mb`]), or a
-/// pause (the owner's or the battery's) ended. Never for a node that is paused now: it takes no new work. A fall, a
-/// pause starting and a change of `memory_limited_by` alone are not more.
+/// `offered.memory_mb`, `offered.gpu`, `offered.disk_mb`, or the memory cap, [`Inventory::memory_ceiling_mb`]), a job
+/// device is offered that was not (H2 §11.6 "Protocol": a node change for the offer cap), or a pause (the owner's or
+/// the battery's) ended. Never for a node that is paused now: it takes no new work. A fall, a device that is no
+/// longer offered, a pause starting and a change of `memory_limited_by` alone are not more.
 #[must_use]
 pub fn offers_more(old: &Inventory, new: &Inventory) -> bool {
     if new.is_paused() {
@@ -633,6 +645,7 @@ pub fn offers_more(old: &Inventory, new: &Inventory) -> bool {
         || n.gpu > o.gpu
         || disk_rose
         || new.memory_ceiling_mb() > old.memory_ceiling_mb()
+        || new.devices.iter().any(|d| !old.devices.contains(d))
 }
 
 /// An inventory in a canonical order, so two reports of the same machine compare equal: GPUs by index then UUID,
@@ -646,6 +659,7 @@ pub fn normalized(inventory: &Inventory) -> Inventory {
         sb.runtimes.sort();
         sb.problems.sort();
     }
+    inv.devices.sort();
     inv
 }
 
@@ -964,6 +978,24 @@ mod tests {
             i.offered.memory_mb = 1024;
             i.offered.cpu = 5.0;
         }));
+        // H2 §11.6 "Protocol": a job device the node starts to offer is a node change too; one it stops offering is a
+        // fall. The order of the names is not a change.
+        assert!(after(&|i| i.devices = vec!["kvm".into()]), "a device gained");
+        let mut with_kvm = base.clone();
+        with_kvm.devices = vec!["kvm".into(), "other".into()];
+        let mut fewer = with_kvm.clone();
+        fewer.devices = vec!["other".into()];
+        assert!(!offers_more(&with_kvm, &fewer), "a device lost");
+        assert!(offers_more(&fewer, &with_kvm));
+        let mut reordered = with_kvm.clone();
+        reordered.devices.reverse();
+        assert!(!offers_more(&with_kvm, &reordered));
+        let mut paused = with_kvm.clone();
+        paused.owner_paused = Some(true);
+        assert!(
+            !offers_more(&fewer, &paused),
+            "a device gained on a node that is paused now"
+        );
         // Back to the `fixed` mode: the cap goes, and the offer is the share again.
         assert!(after(&|i| {
             i.memory_cap_mb = None;

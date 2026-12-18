@@ -18,7 +18,7 @@ use p2pc_proto::ids::AccountId;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// How the account's nodes match a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NodeMatch {
     /// Enrolled nodes of the account that could ever run the job: right pool, labels, hardware, sandbox driver and
     /// offered capacity large enough, whether or not they are busy or online at the moment. Memory goes by the
@@ -28,6 +28,9 @@ pub struct NodeMatch {
     /// Of those, the nodes online, not draining and not paused that have room for the job right now, by what they
     /// offer now (`offered.memory_mb`).
     pub free_nodes: u32,
+    /// With no matching node: why, when the owner can act on it and the scheduler has a text for it (a job device no
+    /// node offers, H2 §11.6: the `reason` a queued job would carry). `None` otherwise.
+    pub reason: Option<String>,
 }
 
 /// The node registry, as far as the API needs it.
@@ -63,7 +66,8 @@ mod tests {
             m,
             NodeMatch {
                 matching_nodes: 0,
-                free_nodes: 0
+                free_nodes: 0,
+                reason: None,
             }
         );
     }

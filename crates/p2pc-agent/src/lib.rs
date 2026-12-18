@@ -32,6 +32,7 @@
 pub mod blobs;
 pub mod config;
 pub mod connection;
+pub mod devices;
 pub mod doctor;
 pub mod egress;
 pub mod executor;

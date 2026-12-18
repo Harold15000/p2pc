@@ -118,7 +118,9 @@ Removes the profile's key from `credentials.toml`.
 
 ### `p2pc whoami`
 
-Prints the account, project, key ID and scopes of the key in use.
+Prints the account, project, key ID and scopes of the key in use, and its limits: the daily cap, the images it may run,
+the job devices it may ask for (`devices`: `any` for a key with the `admin` scope, the names a key was created with,
+or `none`) and when it expires.
 
 ### `p2pc run [flags] -- CMD…`
 
@@ -132,6 +134,7 @@ Submits a job and follows it. The command after `--` is an argv: there is no she
 | `--mem SIZE` | Memory. Default `2G`. |
 | `--gpu 0\|1` | Whole GPUs. Default 0. |
 | `--disk SIZE` | Disk for outputs and the writable layer. Default `2G`. It is also the job's disk limit. |
+| `--device NAME` | A host device the job asks for, by name. The only name is `kvm`. Repeatable. See [Job devices](#job-devices). |
 | `--env KEY=VALUE` | An environment variable. Repeatable. |
 | `--env KEY` | Takes the value from your environment. It is an error if it is not set. |
 | `--env-file PATH` | `KEY=VALUE` lines (see below). `--env` wins over it. |
@@ -156,6 +159,13 @@ image larger than its size cap (20 GiB by default) with `image_too_large`, wheth
 Docker Hub limits anonymous pulls per public IP address, and every node of a home shares one IP: a batch of jobs on
 `latest`, or on an image no node has yet, can reach the limit and fail with `image_pull_failed`. Pin a tag or a digest
 so each node pulls the image once.
+
+**Local images.** A job can run an image that exists only on the node, such as one built there with `podman build` as
+the agent's user. Add `localhost` to `allowed_registries` in the hub's `server.toml`; the list replaces the default
+one, so keep the registries you still use (`allowed_registries = ["docker.io", "ghcr.io", "quay.io", "nvcr.io",
+"registry.gitlab.com", "localhost"]`). Then name the image with a tag other than `latest`, for example
+`localhost/<name>:<tag>`: the node uses its own copy and does not pull. With `latest` the node tries to pull it, and
+there is no registry to pull from.
 
 **`--env-file`** holds `KEY=VALUE` lines. Blank lines and lines starting with `#` are ignored, `export ` is accepted, and
 one pair of single or double quotes around a value is removed. There are no escapes, no multi-line values and no
@@ -234,10 +244,44 @@ A Ctrl-C **during the submission** (or its retries) also exits with 130. The job
 `run` prints its idempotency key: running the same command with `--idempotency-key KEY` returns that job, or submits
 it, without ever creating a second one.
 
+#### Job devices
+
+A job runs without any host device unless it asks for one. `--device kvm` asks for hardware virtualization: the job
+gets `/dev/kvm`, which is what an emulator or a nested virtual machine needs to run at full speed.
+
+```sh
+p2pc run --image docker.io/library/python:3.12-slim --device kvm -- \
+    python3 -c "import os; os.close(os.open('/dev/kvm', os.O_RDWR)); print('kvm ok')"
+```
+
+Three things must hold, and each one is somebody's decision:
+
+- **The job asks.** `--device` takes a name from a short fixed list (today only `kvm`), never a path. Anything else is
+  refused before a request is sent. A job that does not ask never sees the device, on any machine.
+- **The machine offers it.** A machine gives jobs `/dev/kvm` only after its owner turned that on, on the machine
+  itself: `p2pc-agent share set --devices kvm`. `p2pc machines` shows which machines offer it. While none does, the job
+  stays queued and `p2pc status` (and `p2pc estimate`) says so: ``no node offers device `kvm`: turn it on for a node
+  with `p2pc-agent share set --devices kvm` ``.
+- **The key may ask.** Only a key with the `admin` scope, or a key created with
+  [`p2pc keys create --device kvm`](#p2pc-keys-create---label-text---scope-scope---cap-units---image-pattern---device-name---expires-30d),
+  may ask for a device. A paired device (a phone, a developer device) never may.
+
+The same flag works on `p2pc estimate` and `p2pc service run`. Devices are shared: a job that uses `kvm` reserves only
+its CPU, memory and disk, and costs what it would cost without the device.
+
+When the hub refuses, the error says what to do:
+
+| Error | Meaning and fix |
+|---|---|
+| `403 job_device_not_allowed` | ``this key may not ask for `kvm`: create one with `--device kvm` `` (with an admin key), or use an admin key. |
+| `422 invalid_body` that names `devices` | `this hub does not support job devices; update it`. The hub is older than this feature. |
+| `422 unsupported_device` | The hub does not know the name. The hub and this `p2pc` are of different versions; update the older one. |
+
 ### `p2pc estimate [same flags as run] -- CMD…`
 
 Asks the server whether the job could run, how many machines match, whether it would queue and what it reserves per
-hour. Nothing is submitted.
+hour. Nothing is submitted. For a job that asks for a device no machine offers, `feasible` is `no` and `reason` says
+how to turn the device on.
 
 ### `p2pc jobs [--status STATE] [--node NODE_ID] [--limit N] [--all]`
 
@@ -246,13 +290,18 @@ more. With `--all` it fetches every page.
 
 ### `p2pc status JOB_ID` and `p2pc cancel JOB_ID`
 
-`status` shows a job. Its exit code is 0 whatever the job's state, because the command worked. `cancel` is idempotent
-on the server.
+`status` shows a job. Its exit code is 0 whatever the job's state, because the command worked. When the hub says why
+a job waits (`reason`: for example that no machine offers a device it asks for), `status` shows that line; a job that
+asked for devices has a `devices` line. `cancel` is idempotent on the server.
 
 ### `p2pc machines`
 
-Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`), platform, CPU, RAM and GPU **free/offered**,
-and when the machine was last seen.
+Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`, and `(paused)` while the machine's owner
+has paused sharing with `p2pc-agent share set --paused true`), approval, platform, CPU, RAM and GPU
+**free/offered**, the job devices the machine offers now (`DEVICES`: `kvm`, or `-` for none) and when the machine was
+last seen. `p2pc machines show` has the same in its `devices` line. A machine offers a device only while its owner has
+it turned on (`p2pc-agent share set --devices kvm`) and the machine's own check of the device passes; see
+[Job devices](#job-devices).
 
 `p2pc machines show|drain|resume|rm ID_OR_NAME` take a machine's **name or ID**.
 
@@ -380,7 +429,7 @@ See `deploy/README.md`, "Join a Linux machine", "Join a Windows machine" and "Sc
 `p2pc join-token list` shows the tokens and whether each is unused, used, revoked or expired.
 `p2pc join-token revoke ID` revokes an unused token (the ID is `jtk_…`, not the token). Needs an admin key.
 
-### `p2pc keys create --label TEXT --scope SCOPE… [--cap UNITS] [--image PATTERN]… [--expires 30d]`
+### `p2pc keys create --label TEXT --scope SCOPE… [--cap UNITS] [--image PATTERN]… [--device NAME]… [--expires 30d]`
 
 Creates an API key and prints it **once, on stdout**, with a warning on stderr to store it now. So
 `KEY=$(p2pc keys create …)` captures only the key.
@@ -390,10 +439,15 @@ Creates an API key and prints it **once, on stdout**, with a warning on stderr t
 | `--scope` | `admin`, `jobs:write`, `jobs:read`, `nodes:read` or `nodes:write`. Repeatable, at least one. |
 | `--cap UNITS` | Daily cap in compute units (1 unit = 1 vCPU-hour reserved), for example `10` or `2.5`. |
 | `--image PATTERN` | An image glob on the normalized reference, for example `docker.io/library/python:*`. Repeatable. Without any, every image is allowed. |
+| `--device NAME` | A job device the key's jobs may ask for (`p2pc run --device`). The only name is `kvm`. Repeatable. Without any, the key may ask for none. |
 | `--expires DURATION` | When the key expires, for example `30d`. |
 
-A key can never be more powerful than the key that creates it: the server answers `escalation_denied` otherwise.
-`p2pc keys list` shows the keys and `p2pc keys revoke ID` revokes one (the ID is the 12 characters after `p2pc_sk_`).
+A key can never be more powerful than the key that creates it: the server answers `escalation_denied` otherwise. That
+covers `--device` too: you can give a key only a device you may ask for yourself, and the same rule decides who may
+revoke such a key, except that any caller with the `admin` scope may revoke it. A key with the `admin` scope may ask for every device, so it takes no `--device` (the command
+refuses the combination).
+`p2pc keys list` shows the keys, with the devices each one may ask for (`DEVICES`: `any` for an admin key, the names,
+or `none`), and `p2pc keys revoke ID` revokes one (the ID is the 12 characters after `p2pc_sk_`).
 The server refuses to revoke the last unrestricted admin key (`last_admin_key`). Needs an admin key.
 
 ### `p2pc devices pair [--scopes SCOPE,…] [--cap UNITS] [--image PATTERN]…`
@@ -589,8 +643,8 @@ On the new machine, run the installer for its platform and paste the token when 
 
 ```sh
 p2pc machines
-# NAME      ID                         STATE   PLATFORM  CPU FREE/OFFERED  RAM FREE/OFFERED  GPU FREE/OFFERED  LAST SEEN
-# spare-pc  node_01J…                  online  linux     8/8               30 GiB/32 GiB     1/1               3s ago
+# NAME      ID          STATE   APPROVAL  PLATFORM  CPU FREE/OFFERED  RAM FREE/OFFERED  GPU FREE/OFFERED  DEVICES  LAST SEEN
+# spare-pc  node_01J…   online  approved  linux     8/8               30 GiB/32 GiB     1/1               -        3s ago
 p2pc machines show spare-pc
 ```
 

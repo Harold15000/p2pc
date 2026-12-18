@@ -14,6 +14,7 @@ interrupted (the partial report is still written).
 from __future__ import annotations
 
 import argparse
+import shlex
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -57,6 +58,13 @@ def _parser() -> argparse.ArgumentParser:
         "--h1-sdk", type=Path, help="AC-H2-12: the sdk/python folder of the v0.1 release (run with uv), against the H2 hub"
     )
     p.add_argument(
+        "--kvm-agent",
+        metavar="COMMAND",
+        help="AC-H2-15: the command that runs p2pc-agent on this machine, a native Linux node with hardware "
+        "virtualization, as the agent's user (for example 'sudo -n runuser -u p2pc -- /usr/local/bin/p2pc-agent'); "
+        "the harness then turns the node's kvm on, off and on again and runs jobs through the hub of P2PC_SERVER",
+    )
+    p.add_argument(
         "--no-cargo", action="store_true", help="do not run the workspace's tests (AC-H2-11 and the criteria that use them)"
     )
     p.add_argument(
@@ -88,6 +96,14 @@ def _check_relay(value: str) -> str | None:
     if parts.scheme != "https" or not parts.hostname or parts.path not in ("", "/") or parts.query or parts.fragment:
         return f"--relay {value!r}: an https URL with no path (as in [iroh] relays), or n0"
     return None
+
+
+def _split_command(value: str) -> list[str] | None:
+    """``--kvm-agent`` as an argv (it is never run through a shell), or None when it is not a command."""
+    try:
+        return shlex.split(value) or None
+    except ValueError:
+        return None
 
 
 def _check_web_url(value: str) -> str | None:
@@ -147,6 +163,11 @@ def main(argv: list[str] | None = None, *, loader: Callable[[], list] = h2criter
     problems = [p for p in (_check_relay(r) for r in args.relay) if p]
     if args.web_url and (p := _check_web_url(args.web_url)):
         problems.append(p)
+    kvm_agent = None
+    if args.kvm_agent is not None:
+        kvm_agent = _split_command(args.kvm_agent)
+        if kvm_agent is None:
+            problems.append("--kvm-agent: a command, for example 'sudo -n runuser -u p2pc -- /usr/local/bin/p2pc-agent'")
     ids = [m.ID for m in mods]
     selected = mods
     if args.only is not None:
@@ -176,6 +197,7 @@ def main(argv: list[str] | None = None, *, loader: Callable[[], list] = h2criter
         h1_machines=args.h1_machines,
         h1_cli=args.h1_cli,
         h1_sdk=args.h1_sdk,
+        kvm_agent=kvm_agent,
         cargo=not args.no_cargo,
         include_ignored=args.include_ignored,
     )
@@ -197,6 +219,7 @@ def main(argv: list[str] | None = None, *, loader: Callable[[], list] = h2criter
         "h1_machines": args.h1_machines.name if args.h1_machines else None,
         "h1_cli": bool(args.h1_cli),
         "h1_sdk": bool(args.h1_sdk),
+        "kvm_agent": bool(kvm_agent),
         "cargo": options.cargo,
         "include_ignored": options.include_ignored,
     }

@@ -152,6 +152,7 @@ fn inventory() -> impl Strategy<Value = Inventory> {
             option::of(any::<u64>()),
             option::of(any::<u64>()),
             option::of(any::<bool>()),
+            vec(text(), 0..3),
         ),
         (
             option::of(any::<u64>()),
@@ -163,7 +164,7 @@ fn inventory() -> impl Strategy<Value = Inventory> {
             |(
                 (model, cores, memory_mb, os, arch),
                 (gpus, sandbox, offered, agent_version, hostname),
-                ((platform, gpu_status, dxg, wsl2), disk_total_mb, volumes_mb, owner_paused),
+                ((platform, gpu_status, dxg, wsl2), disk_total_mb, volumes_mb, owner_paused, devices),
                 (memory_cap_mb, memory_limited_by, battery_paused),
             )| Inventory {
                 hostname,
@@ -182,6 +183,7 @@ fn inventory() -> impl Strategy<Value = Inventory> {
                 agent_version,
                 volumes_mb,
                 owner_paused,
+                devices,
                 memory_cap_mb,
                 memory_limited_by,
                 battery_paused,
@@ -191,13 +193,15 @@ fn inventory() -> impl Strategy<Value = Inventory> {
 
 fn job_spec() -> impl Strategy<Value = JobSpec> {
     let file = (text(), text()).prop_map(|(path, content_b64)| InputFile { path, content_b64 });
-    let resources =
-        (cpu(), any::<u64>(), any::<u32>(), any::<u64>()).prop_map(|(cpu, memory_mb, gpu, disk_mb)| Resources {
+    let resources = (cpu(), any::<u64>(), any::<u32>(), any::<u64>(), vec(text(), 0..3)).prop_map(
+        |(cpu, memory_mb, gpu, disk_mb, devices)| Resources {
             cpu,
             memory_mb,
             gpu,
             disk_mb,
-        });
+            devices,
+        },
+    );
     let placement = (
         vec(text(), 0..3),
         option::of(ulid().prop_map(NodeId::from_ulid)),

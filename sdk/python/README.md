@@ -228,6 +228,31 @@ local connection (at most 16 at once) and does not go through an HTTP proxy. A r
 `.last_error` of the returned object. Every call has an `AsyncClient` twin
 (`async with client.services.connect(...)`).
 
+### Job devices (H2)
+
+```python
+# A job that needs hardware virtualization asks for /dev/kvm by name. The list is closed: only
+# "kvm" exists, and a job that does not ask never sees the device.
+job = client.jobs.run(
+    image="docker.io/library/python:3.12-slim",
+    command=["python3", "-c", "import os; os.close(os.open('/dev/kvm', os.O_RDWR))"],
+    devices=["kvm"],
+)
+client.estimate(image, command, devices=["kvm"])  # not feasible while no node offers kvm
+
+key = client.keys.create(["jobs:read", "jobs:write"], allowed_devices=["kvm"])  # admin
+client.whoami().allowed_devices  # what the presented key may ask for
+[n.name for n in client.nodes.list() if "kvm" in n.inventory.devices]  # the nodes that offer it
+```
+
+`devices` is also on `jobs.create` and `services.run`, and on `AsyncClient`. A device job runs
+only on a node whose owner turned the device on (`p2pc-agent share set --devices kvm`); until
+one does, it stays `queued` with `reason_code` `device_not_offered` (`missing_capability` while
+a node's agent is too old to offer devices). Only an `admin` key, or a key created with
+`allowed_devices=["kvm"]`, may ask; any other key, and every paired device, gets
+`PermissionDeniedError` with the code `job_device_not_allowed`. Without `devices` the request is
+byte for byte what it was before.
+
 ### Everything else
 
 ```python
@@ -323,11 +348,11 @@ still maps to the closest class:
 |---|---|---|
 | 401 | `AuthenticationError` | `unauthenticated` |
 | 402 | `CapExceededError` | `cap_exceeded` |
-| 403 | `PermissionDeniedError` | `forbidden`, `image_not_allowed`, `escalation_denied` |
+| 403 | `PermissionDeniedError` | `forbidden`, `image_not_allowed`, `escalation_denied`, `job_device_not_allowed` |
 | 404 | `NotFoundError` | `not_found` |
 | 409 | `ConflictError` | `idempotency_conflict`, `last_admin_key`, `token_consumed` |
 | 410 | `NotFoundError` | `output_expired` (the server's `expired`) |
-| 422 | `UnprocessableError` | `validation_failed`, `unsupported_pool`, `too_large`, `invalid_body` |
+| 422 | `UnprocessableError` | `validation_failed`, `unsupported_pool`, `unsupported_device`, `too_large`, `invalid_body` |
 | 429 | `RateLimitError` (`retry_after`) | |
 | 5xx | `ServerError` | `internal` |
 | 400, 405, 408, 413, 415 | `P2PCError` | `invalid_json`, `invalid_query`, `invalid_body` (400: the body cannot be read), `method_not_allowed`, `request_timeout`, `payload_too_large`, `unsupported_media_type` |
@@ -351,7 +376,9 @@ registry that is not on its allowlist, or a job that does not fit one 1 MiB leas
   and values **without NUL, `\n` or `\r`** (encode multi-line values as base64, or pass files);
 - `files`: absolute paths under `/inputs`, at most **512 KiB** in total once decoded;
 - `idempotency_key`: 1-255 printable ASCII characters, no spaces; `outputs_max_mb`: 1-10,240;
-- `resources.cpu`: 0.25-256 and a **multiple of 0.001**.
+- `resources.cpu`: 0.25-256 and a **multiple of 0.001**;
+- `devices` (and a key's `allowed_devices`): at most 4 distinct names of `p2pc.JOB_DEVICES`
+  (only `"kvm"`). Anything else, a path such as `/dev/kvm` included, is refused here.
 
 ## Security notes
 
@@ -381,6 +408,14 @@ model or route that the server does not publish yet waits for its server task.
 ## Changelog
 
 ### Unreleased
+
+Job devices (H2 spec §11.6): `devices=["kvm"]` on `jobs.create` / `jobs.run`, `estimate` and
+`services.run` (sent as `resources.devices`, typed `Literal["kvm"]`, and left out when empty, so
+a call without it sends the body it always sent); `keys.create(..., allowed_devices=["kvm"])`;
+`ApiKey.allowed_devices`, `WhoAmI.allowed_devices`, `Inventory.devices` and
+`ResourcesView.devices` in responses, as plain strings. New: `p2pc.JOB_DEVICES`,
+`p2pc.models.JobDevice`, and the field error code `unsupported_device`. The hub's refusal
+`403 job_device_not_allowed` is a `PermissionDeniedError`.
 
 H2 additions (T2-54, spec §7.8): `client.blobs.put(path)`, `jobs.run(..., inputs={...})` (also on
 `estimate`), `client.services.run(...)` and `client.services.connect(job, port)`, and

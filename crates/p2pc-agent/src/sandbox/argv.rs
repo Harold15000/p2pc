@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use p2pc_proto::api::Platform;
+use p2pc_proto::api::{JobDevice, Platform};
 use p2pc_proto::ids::{AccountId, LeaseId};
 use p2pc_proto::validate::validate_volume_mount;
 
@@ -84,6 +84,9 @@ pub struct ArgvParams<'a> {
     /// The persistent volumes to mount (H2 §11.3), locked and checked by [`crate::volumes::VolumeStore`]. Empty for
     /// every job without volumes: the argv is then H1's.
     pub volumes: &'a [Mount],
+    /// The job devices the lease asked for and the node's check admitted (H2 §11.6), as names of the closed list:
+    /// never a string from the job. Empty for every job that did not ask: the argv is then the one it always had.
+    pub devices: &'a [JobDevice],
 }
 
 /// A value that cannot be put into the argv safely. The message never contains env values.
@@ -167,6 +170,15 @@ fn check_gpu_uuid(uuid: &str) -> Result<(), ArgvError> {
             .strip_prefix("GPU-")
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     if ok { Ok(()) } else { Err(err("invalid GPU UUID")) }
+}
+
+/// The one Podman argument of a job device (H2 §11.6 "Podman"): fixed here for each name of the closed list, and
+/// built from nothing a job sends. Read-write without `m`: with `--cap-drop=all` no job creates a device node anyway.
+#[must_use]
+pub const fn device_arg(device: JobDevice) -> &'static str {
+    match device {
+        JobDevice::Kvm => "--device=/dev/kvm:/dev/kvm:rw",
+    }
 }
 
 /// The full argv after `podman`, starting with `create`.
@@ -272,6 +284,13 @@ pub fn create_argv(p: &ArgvParams<'_>) -> Result<Vec<String>, ArgvError> {
             a.extend(["--device".into(), format!("nvidia.com/gpu={uuid}")]);
         }
     }
+    // H2 §11.6: one fixed argument for each device the lease asked for and the node admitted, in the closed list's
+    // order and each once. The names are the list's own: nothing here comes from a string of the job.
+    for device in JobDevice::ALL {
+        if p.devices.contains(&device) {
+            a.push(device_arg(device).into());
+        }
+    }
     // Options end here. The image, then the shim's own `--`, then the job's argv, verbatim.
     a.push("--".into());
     a.push(p.image.into());
@@ -364,6 +383,7 @@ mod tests {
             image: "docker.io/library/python:3.12-slim",
             command: &f.command,
             volumes: &[],
+            devices: &[],
         }
     }
 
@@ -469,6 +489,144 @@ mod tests {
     fn flags(argv: &[String]) -> &[String] {
         let dash = argv.iter().position(|a| a == "--").unwrap();
         &argv[..dash]
+    }
+
+    /// SI-H2-23 (H2 §11.6 "Podman"): the exact argv of a job that asked for `kvm`, on the rootless Linux profile. It is
+    /// the golden argv of [`si2_golden_argv_linux`] with one more argument, `--device=/dev/kvm:/dev/kvm:rw`, before
+    /// the `--` that ends Podman's options: no `m`, no `--group-add`, no capability, no `--privileged`.
+    #[test]
+    fn si_h2_23_golden_argv_with_kvm() {
+        let f = fixture();
+        let mut p = params(&f, Platform::Linux, "p2pc-lse_01ARZ3NDEKTSV4RRFFQ69G5FAV.slice");
+        p.cpu = 0.25;
+        p.memory_mb = 512;
+        p.disk_mb = 1024;
+        p.devices = &[JobDevice::Kvm];
+        let argv = create_argv(&p).unwrap();
+        let job = "/var/lib/p2pc/jobs/lse_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let expected = strings(&[
+            "create",
+            "--rm",
+            "--network=none",
+            "--http-proxy=false",
+            "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=2048",
+            "--log-driver=none",
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=0.25",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,size=1024m",
+            "-v",
+            &format!("{job}/inputs:/inputs:ro,U"),
+            "-v",
+            &format!("{job}/outputs:/outputs:rw,U"),
+            "-v",
+            &format!("{job}/p2pc:/.p2pc:ro,U"),
+            "--entrypoint",
+            "/.p2pc/shim",
+            "--env-file",
+            &format!("{job}/env"),
+            "--label",
+            "p2pc.lease=lse_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--cgroup-parent=p2pc-lse_01ARZ3NDEKTSV4RRFFQ69G5FAV.slice",
+            "--name",
+            "p2pc-lse_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--device=/dev/kvm:/dev/kvm:rw",
+            "--",
+            "docker.io/library/python:3.12-slim",
+            "--",
+            "python",
+            "-c",
+            "print(6*7)",
+        ]);
+        assert_eq!(argv, expected, "\n{}", Shown(&argv));
+    }
+
+    /// SI-H2-23: a job that did not ask for a device gets none, on either profile, with or without a GPU: its argv is
+    /// the one it had before job devices existed (the SI-2 goldens above pin it byte for byte). And the argv of a job
+    /// that asked differs from it by exactly the one fixed argument.
+    #[test]
+    fn si_h2_23_a_job_that_did_not_ask_gets_no_device() {
+        let f = fixture();
+        for platform in [Platform::Linux, Platform::Wsl2] {
+            for gpu in [None, Some(GpuDevice::All)] {
+                let mut p = params(&f, platform, "p2pc-x.slice");
+                p.gpu = gpu.clone();
+                let without = create_argv(&p).unwrap();
+                assert!(
+                    !without.iter().any(|a| a.contains("kvm") || a.starts_with("--device=")),
+                    "{platform:?} {gpu:?}: {}",
+                    Shown(&without)
+                );
+                assert_eq!(
+                    without.iter().filter(|a| *a == "--device").count(),
+                    usize::from(gpu.is_some()),
+                    "only the GPU's own device"
+                );
+                p.devices = &[JobDevice::Kvm];
+                let with = create_argv(&p).unwrap();
+                let at = with.iter().position(|a| a == "--device=/dev/kvm:/dev/kvm:rw").unwrap();
+                let mut rest = with.clone();
+                rest.remove(at);
+                assert_eq!(rest, without, "{platform:?} {gpu:?}: one argument more, nothing else");
+                // A flag, so before the `--` that ends Podman's options, and the last one before it.
+                assert_eq!(with[at + 1], "--", "{}", Shown(&with));
+            }
+        }
+    }
+
+    /// SI-H2-23 (H2 §11.6 "Podman"): with a GPU, the device comes after the GPU's `--device` and before the `--`.
+    #[test]
+    fn si_h2_23_the_device_follows_the_gpu() {
+        let f = fixture();
+        let mut p = params(&f, Platform::Linux, "p2pc-x.slice");
+        p.gpu = Some(GpuDevice::Uuid("GPU-6a3d0a2e-1b2c-4d5e-8f90-123456789abc".into()));
+        p.devices = &[JobDevice::Kvm];
+        let argv = create_argv(&p).unwrap();
+        let gpu = argv.iter().position(|a| a == "--device").unwrap();
+        assert_eq!(
+            &argv[gpu..gpu + 4],
+            [
+                "--device",
+                "nvidia.com/gpu=GPU-6a3d0a2e-1b2c-4d5e-8f90-123456789abc",
+                "--device=/dev/kvm:/dev/kvm:rw",
+                "--"
+            ]
+        );
+    }
+
+    /// SI-H2-23: each name of the closed list maps to one fixed argument, built from the list's own host path and
+    /// from nothing else. The builder takes names, not strings, so no string of a JobSpec can reach the argv; a name
+    /// given twice adds its argument once; and a device job gets no group, capability or privilege with it.
+    #[test]
+    fn si_h2_23_each_device_is_one_fixed_argument() {
+        for device in JobDevice::ALL {
+            let path = device.host_path();
+            assert_eq!(device_arg(device), format!("--device={path}:{path}:rw"));
+        }
+        assert_eq!(device_arg(JobDevice::Kvm), "--device=/dev/kvm:/dev/kvm:rw");
+        let f = fixture();
+        // Hostile job strings everywhere a job has strings: none of them becomes a device.
+        let hostile: Vec<String> = strings(&["--device=/dev/sda", "--device", "/dev/mem", "--privileged"]);
+        let mut p = params(&f, Platform::Linux, "p2pc-x.slice");
+        p.command = &hostile;
+        p.devices = &[JobDevice::Kvm, JobDevice::Kvm];
+        let argv = create_argv(&p).unwrap();
+        let options = flags(&argv);
+        let devices: Vec<&String> = options.iter().filter(|a| a.contains("--device")).collect();
+        assert_eq!(devices, ["--device=/dev/kvm:/dev/kvm:rw"], "{}", Shown(&argv));
+        for refused in ["--group-add", "--privileged", "--cap-add", "keep-groups", "rwm"] {
+            assert!(
+                !options.iter().any(|a| a.contains(refused)),
+                "{refused}: {}",
+                Shown(&argv)
+            );
+        }
+        assert_eq!(options.iter().filter(|a| *a == "--cap-drop=all").count(), 1);
+        // The hostile strings are the job's own argv, verbatim, after the shim's `--`.
+        assert_eq!(&argv[argv.len() - hostile.len()..], hostile.as_slice());
     }
 
     const ACCOUNT: &str = "acc_01ARZ3NDEKTSV4RRFFQ69G5FAV";

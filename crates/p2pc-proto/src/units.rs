@@ -118,6 +118,7 @@ mod tests {
             memory_mb: 1024,
             gpu,
             disk_mb: 10_240,
+            devices: Vec::new(),
         }
     }
 

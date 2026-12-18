@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use p2pc_proto::api::{
-    Egress as JobEgress, JobKind, JobSpec, Outputs, Placement, Platform, Resources, Retry, SmokeResult,
+    Egress as JobEgress, JobDevice, JobKind, JobSpec, Outputs, Placement, Platform, Resources, Retry, SmokeResult,
 };
 use p2pc_proto::ids::{AccountId, LeaseId};
 use p2pc_proto::protocol::{HealthState, LeaseRejectReason, MAX_NODE_MEMORY_MB, Outcome, Usage};
@@ -81,6 +81,7 @@ use super::{
 };
 use crate::blobs::{BlobInputs, BlobRequest, FetchError};
 use crate::config::Runtime;
+use crate::devices::DeviceGate;
 use crate::volumes::{Mount, VolumeStore};
 
 const MIB: u64 = 1024 * 1024;
@@ -143,6 +144,10 @@ pub struct DriverConfig {
     /// The `BlobFetch` client (H2 §6.1, §7.5): how blob inputs reach the job. `None`, the default: a lease with blob
     /// `inputs` is refused as `invalid_job`.
     pub blobs: Option<BlobInputs>,
+    /// The check of job devices at lease acceptance (H2 §11.6): the owner's live share and the machine as it is
+    /// then. `None`, the default: the node offers no device, and a lease that asks for one is refused as
+    /// `device_unavailable`.
+    pub devices: Option<DeviceGate>,
 }
 
 impl DriverConfig {
@@ -171,6 +176,7 @@ impl DriverConfig {
             usage_interval: USAGE_INTERVAL,
             volumes: None,
             blobs: None,
+            devices: None,
         }
     }
 }
@@ -717,6 +723,22 @@ fn reject(reason: LeaseRejectReason) -> SandboxError {
 }
 
 impl<E: Engine, C: Cgroups, X: Egress> PodmanDriver<E, C, X> {
+    /// The devices a lease gets, from the names its job asks for (H2 §11.6 "Lease acceptance"): each one must be
+    /// in the closed list (`invalid_job` otherwise), turned on by the owner and pass its check now
+    /// (`device_unavailable` otherwise). A job that asks for none gets none, and nothing is checked for it.
+    fn admit_devices(&self, requested: &[String]) -> Result<Vec<JobDevice>, LeaseRejectReason> {
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.cfg.devices {
+            Some(gate) => gate.admit(requested),
+            None => {
+                JobDevice::parse_all(requested).ok_or(LeaseRejectReason::InvalidJob)?;
+                Err(LeaseRejectReason::DeviceUnavailable)
+            }
+        }
+    }
+
     /// A driver for `cfg`.
     pub fn new(cfg: DriverConfig, engine: E, cgroups: C, egress: X) -> Self {
         Self {
@@ -1241,6 +1263,7 @@ fn smoke_job(image: &str) -> JobSpec {
             memory_mb: 128,
             gpu: 0,
             disk_mb: 64,
+            devices: Vec::new(),
         },
         timeout_s: 60,
         egress: JobEgress::default(),
@@ -1262,6 +1285,8 @@ impl<E: Engine, C: Cgroups, X: Egress> Sandbox for PodmanDriver<E, C, X> {
     /// H2 §11.3: the lease's volumes are taken here, in memory, so that a lease that may not mount them, or whose
     /// volume another lease holds, or that does not fit the volume budget, is a `LeaseRejected` and never starts.
     fn admit(&self, lease: &LeaseContext) -> Result<(), LeaseRejectReason> {
+        // H2 §11.6 "Lease acceptance": the devices first, so that nothing is taken for a lease they refuse.
+        self.admit_devices(&lease.job.resources.devices)?;
         if lease.job.volumes.is_empty() {
             return Ok(());
         }
@@ -1344,6 +1369,9 @@ impl<E: Engine, C: Cgroups, X: Egress> Sandbox for PodmanDriver<E, C, X> {
             return Err(reject(LeaseRejectReason::UnsupportedSandbox));
         }
         let gpu = self.gpu_device(&job, gpu.as_ref())?;
+        // H2 §11.6: the devices this job asked for, as names of the closed list, checked once more: the same answer
+        // as at admission, for a lease that did not come through the executor. A job that asked for none gets none.
+        let devices = self.admit_devices(&job.resources.devices).map_err(reject)?;
         // §9 "Disk floor": the owner's disk comes first. Unreadable free space refuses too (fail closed). `statvfs`
         // can stall on a sick disk, so it runs on the blocking pool.
         if !self.floor_allows_new_leases().await {
@@ -1478,6 +1506,7 @@ impl<E: Engine, C: Cgroups, X: Egress> Sandbox for PodmanDriver<E, C, X> {
             image: &job.image,
             command: &job.command,
             volumes: &volumes,
+            devices: &devices,
         })
         .map_err(|e| SandboxError::failed(error_code::CREATE_FAILED, e))?;
         let _ = events.send(SandboxEvent::Phase(Phase::Creating)).await;

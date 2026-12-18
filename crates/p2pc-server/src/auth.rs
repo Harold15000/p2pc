@@ -50,6 +50,8 @@ pub struct Principal {
     pub daily_unit_cap: Option<Units>,
     /// Image globs; `None` allows every image.
     pub allowed_images: Option<Vec<String>>,
+    /// The job devices a key lists (H1 §5, H2 §11.6). Always empty for a device, which has no such list.
+    pub allowed_devices: Vec<String>,
     /// The label, if any (shown by `GET /v1/whoami`).
     pub label: Option<String>,
     /// The expiry, if any (shown by `GET /v1/whoami`).
@@ -92,7 +94,26 @@ impl Principal {
             allowed_images: self.allowed_images.clone(),
             expires_at: self.expires_at,
             blobs_quota_mb: self.blobs_quota_mb,
+            allowed_devices: self.allowed_devices.clone(),
+            device_principal: self.device_id().is_some(),
         }
+    }
+
+    /// The first job device of `devices` this principal may not ask for (H2 §11.6 "Who may ask"), by the one rule
+    /// of `p2pc-proto` ([`PrincipalLimits::may_ask_for_device`]): a key with `admin`, or a key whose
+    /// `allowed_devices` names the device; never a device principal. `None` when it may ask for all of them.
+    ///
+    /// A name outside the closed list is "may not": validation refuses it before (`422 unsupported_device`), and if
+    /// one ever got here it would not be granted.
+    #[must_use]
+    pub fn first_device_not_allowed<'a>(&self, devices: &'a [String]) -> Option<&'a str> {
+        let limits = self.limits();
+        devices
+            .iter()
+            .find(|name| {
+                !p2pc_proto::api::JobDevice::from_name(name).is_some_and(|device| limits.may_ask_for_device(device))
+            })
+            .map(String::as_str)
     }
 
     /// The principal of an API key row.
@@ -105,6 +126,7 @@ impl Principal {
             scopes: row.scopes,
             daily_unit_cap: row.daily_unit_cap,
             allowed_images: row.allowed_images,
+            allowed_devices: row.allowed_devices,
             label: row.label,
             expires_at: row.expires_at,
             blobs_quota_mb: None,
@@ -121,6 +143,8 @@ impl Principal {
             scopes: row.scopes,
             daily_unit_cap: row.daily_unit_cap,
             allowed_images: row.allowed_images,
+            // H2 §5.2, §11.6: a device carries no `allowed_devices`, and never asks for a job device.
+            allowed_devices: Vec::new(),
             label: row.label,
             expires_at: row.expires_at,
             blobs_quota_mb: row.blobs_quota_mb,

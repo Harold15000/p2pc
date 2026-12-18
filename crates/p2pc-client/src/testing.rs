@@ -668,6 +668,7 @@ pub mod fixtures {
                 memory_mb: 2048,
                 gpu: 0,
                 disk_mb: 10_240,
+                devices: Vec::new(),
             },
             timeout_s: 3600,
             egress: Default::default(),
@@ -772,6 +773,7 @@ pub mod fixtures {
                 agent_version: "0.1.0".into(),
                 volumes_mb: None,
                 owner_paused: None,
+                devices: Vec::new(),
                 memory_cap_mb: None,
                 memory_limited_by: None,
                 battery_paused: None,
@@ -808,6 +810,7 @@ pub mod fixtures {
             label: None,
             daily_unit_cap: None,
             allowed_images: None,
+            allowed_devices: Vec::new(),
             expires_at: None,
             principal: None,
         }
@@ -821,6 +824,7 @@ pub mod fixtures {
             label: Some("agent".into()),
             daily_unit_cap: Some(daily_unit_cap),
             allowed_images: Some(vec!["docker.io/library/python:*".into()]),
+            allowed_devices: Vec::new(),
             ..whoami(key_id, scopes)
         }
     }
@@ -854,6 +858,7 @@ pub mod fixtures {
             scopes: vec![Scope::JobsRead],
             daily_unit_cap: None,
             allowed_images: None,
+            allowed_devices: Vec::new(),
             created_at: t0(),
             expires_at: None,
             last_used_at: None,

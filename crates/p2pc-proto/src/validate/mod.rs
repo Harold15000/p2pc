@@ -74,6 +74,8 @@ pub enum ErrorCode {
     InputsExceedDisk,
     /// A blob input the caller's account does not hold (H2 §7.1), found by the server: `422 unknown_blob`.
     UnknownBlob,
+    /// A device name outside the closed list (H2 §7.1 `resources.devices`, §11.6): `422 unsupported_device`.
+    UnsupportedDevice,
 }
 
 impl ErrorCode {
@@ -95,6 +97,7 @@ impl ErrorCode {
             ErrorCode::VolumesNotAllowed => "volumes_not_allowed",
             ErrorCode::InputsExceedDisk => "inputs_exceed_disk",
             ErrorCode::UnknownBlob => "unknown_blob",
+            ErrorCode::UnsupportedDevice => "unsupported_device",
         }
     }
 }
@@ -307,6 +310,8 @@ pub const MIN_IDLE_TIMEOUT_S: u32 = 300;
 pub const MAX_IDLE_TIMEOUT_S: u32 = 604_800;
 /// Largest `retry.max_attempts`.
 pub const MAX_ATTEMPTS: u32 = 5;
+/// Most names in `resources.devices`, and in a key's `allowed_devices` (H2 §7.1).
+pub const MAX_JOB_DEVICES: usize = 4;
 /// Longest `name`, in bytes.
 pub const MAX_NAME_LEN: usize = 256;
 /// Longest `idempotency_key`, in bytes.
@@ -644,6 +649,7 @@ impl JobSpec {
                 format!("must be 1-{}", limits.max_disk_mb),
             );
         }
+        check_device_names("resources.devices", &r.devices, c);
     }
 
     fn check_egress(&self, limits: &Limits, c: &mut Collector) {
@@ -710,6 +716,37 @@ impl JobSpec {
 
     fn check_idempotency_key(&self, c: &mut Collector) {
         check_idempotency_key(self.idempotency_key.as_deref(), c);
+    }
+}
+
+/// A list of job device names (H2 §7.1 `resources.devices`, H1 §5 `allowed_devices`): at most
+/// [`MAX_JOB_DEVICES`], each one a name of the closed list ([`JobDevice`](crate::api::JobDevice)), none twice.
+///
+/// A message never repeats a refused name: it is input, and may be a path or anything else.
+fn check_device_names(field: &str, names: &[String], c: &mut Collector) {
+    if names.len() > MAX_JOB_DEVICES {
+        c.push(field, ErrorCode::TooMany, format!("at most {MAX_JOB_DEVICES} devices"));
+        return;
+    }
+    let known: Vec<&str> = crate::api::JobDevice::ALL.iter().map(|d| d.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    for (i, name) in names.iter().enumerate() {
+        if crate::api::JobDevice::from_name(name).is_none() {
+            c.push(
+                format!("{field}[{i}]"),
+                ErrorCode::UnsupportedDevice,
+                format!(
+                    "not a device this hub knows; the known devices are: {}",
+                    known.join(", ")
+                ),
+            );
+        } else if !seen.insert(name.as_str()) {
+            c.push(
+                format!("{field}[{i}]"),
+                ErrorCode::Duplicate,
+                "the same device appears twice",
+            );
+        }
     }
 }
 
@@ -941,6 +978,7 @@ mod tests {
                 memory_mb: 4096,
                 gpu: 0,
                 disk_mb: 10_240,
+                devices: Vec::new(),
             },
             timeout_s: 3600,
             egress: Egress {

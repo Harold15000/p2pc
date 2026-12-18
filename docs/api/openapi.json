@@ -858,7 +858,7 @@
           "jobs"
         ],
         "summary": "Asks what would happen to a job, without creating it. The body, the header and the validation are those of\n`POST /v1/jobs`.",
-        "description": "`matching_nodes` counts the enrolled nodes that could ever run the job (right pool, labels, a ready sandbox\ndriver, enough offered capacity and GPUs; for a node that offers only the memory that is free right now, its\nmemory cap, `memory_cap_mb`) and `would_queue` says whether it would wait for room right now (no matching node is\nonline, connected, not draining or paused, and with enough free capacity). With no matching node,\n`feasible` is false and `would_queue` true, with a `reason`; a job submitted anyway stays queued, because nothing\nexpires in v0.1. When the request carries the idempotency key of a job this key already submitted with the same\nbody, and that job is held in the queue after 10 failed offers (§8 \"Offer cap\"), `reason` is that job's reason.\n`units_per_hour` is the job's cost per hour, in milli-units.",
+        "description": "`matching_nodes` counts the enrolled nodes that could ever run the job (right pool, labels, a ready sandbox\ndriver, enough offered capacity and GPUs; for a node that offers only the memory that is free right now, its\nmemory cap, `memory_cap_mb`) and `would_queue` says whether it would wait for room right now (no matching node is\nonline, connected, not draining or paused, and with enough free capacity). With no matching node,\n`feasible` is false and `would_queue` true, with a `reason`; a job submitted anyway stays queued, because nothing\nexpires in v0.1. When the only thing missing is a job device no node offers (H2 §11.6), `reason` says which and\nhow the owner of a node turns it on. When the request carries the idempotency key of a job this key already submitted with the same\nbody, and that job is held in the queue after 10 failed offers (§8 \"Offer cap\"), `reason` is that job's reason.\n`units_per_hour` is the job's cost per hour, in milli-units.",
         "operationId": "estimate",
         "parameters": [
           {
@@ -906,7 +906,7 @@
             }
           },
           "403": {
-            "description": "`forbidden`: the key lacks `jobs:read`. `image_not_allowed`: the key may not run the image.",
+            "description": "`forbidden`: the key lacks `jobs:read`. `image_not_allowed`: the key may not run the image. `job_device_not_allowed`: the caller may not ask for a device in `resources.devices` (H2 §11.6).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1038,7 +1038,7 @@
           "jobs"
         ],
         "summary": "Submits a job. It is stored `queued` (attempt 1), and the scheduler places it later.",
-        "description": "- The body is validated with the §7 table; the image is normalized.\n- The key's `allowed_images` must cover the normalized image (`403 image_not_allowed`), and its `daily_unit_cap`\n  must hold the estimate on top of what the key has reserved today, UTC (`402 cap_exceeded`; exactly at the cap is\n  allowed).\n- **Idempotency.** The key comes from `idempotency_key` or the `Idempotency-Key` header (if both are given they\n  must be equal). The same key with the same request returns the existing job (`200`); with a different request,\n  `409 idempotency_conflict`. Two concurrent identical requests create one job. Idempotency keys are scoped to\n  the **API key** that submitted the job, and no response ever contains one: another key reusing the same\n  idempotency key simply gets its own new job (`201`), so it learns nothing about this one.\n- The caller's key is reloaded inside the transaction (§5): a key revoked or expired mid-request gets `401` and\n  no job is created.",
+        "description": "- The body is validated with the §7 table; the image is normalized.\n- The key's `allowed_images` must cover the normalized image (`403 image_not_allowed`), and its `daily_unit_cap`\n  must hold the estimate on top of what the key has reserved today, UTC (`402 cap_exceeded`; exactly at the cap is\n  allowed).\n- **Job devices** (H2 §11.6). `resources.devices` holds names from a closed list (only `kvm`); any other name is\n  `422 unsupported_device`. Only a key with the `admin` scope, or one whose `allowed_devices` names the device,\n  may ask (`403 job_device_not_allowed`); a paired device never may. The job then runs only on a node whose owner\n  turned the device on.\n- **Idempotency.** The key comes from `idempotency_key` or the `Idempotency-Key` header (if both are given they\n  must be equal). The same key with the same request returns the existing job (`200`); with a different request,\n  `409 idempotency_conflict`. Two concurrent identical requests create one job. Idempotency keys are scoped to\n  the **API key** that submitted the job, and no response ever contains one: another key reusing the same\n  idempotency key simply gets its own new job (`201`), so it learns nothing about this one.\n- The caller's key is reloaded inside the transaction (§5): a key revoked or expired mid-request gets `401` and\n  no job is created.",
         "operationId": "create_job",
         "parameters": [
           {
@@ -1114,7 +1114,7 @@
             }
           },
           "403": {
-            "description": "`forbidden`: the key lacks `jobs:write`. `image_not_allowed`: the key's allowed images do not cover the image.",
+            "description": "`forbidden`: the key lacks `jobs:write`. `image_not_allowed`: the key's allowed images do not cover the image. `job_device_not_allowed`: the caller may not ask for a device in `resources.devices` (H2 §11.6).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1134,7 +1134,7 @@
             }
           },
           "422": {
-            "description": "Invalid job: `errors` lists each field. Codes: `validation_failed`, `unsupported_pool`, `too_large` (the job does not fit its `Lease` frame), `invalid_body`, `unknown_blob` (an `inputs` blob the caller's account does not hold), `inputs_exceed_disk` (blob inputs and inline files over `resources.disk_mb` minus 64 MiB).",
+            "description": "Invalid job: `errors` lists each field. Codes: `validation_failed`, `unsupported_pool`, `too_large` (the job does not fit its `Lease` frame), `invalid_body`, `unknown_blob` (an `inputs` blob the caller's account does not hold), `inputs_exceed_disk` (blob inputs and inline files over `resources.disk_mb` minus 64 MiB), `unsupported_device` (a name in `resources.devices` outside the closed list).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1815,7 +1815,7 @@
           "keys"
         ],
         "summary": "Creates an API key in the caller's project. The full key is in the response, once.",
-        "description": "A key can never create a more powerful key (§5 \"No escalation\"): the scopes, `daily_unit_cap`,\n`allowed_images` and `expires_at` of the new key are bounded by the caller's.",
+        "description": "A key can never create a more powerful key (§5 \"No escalation\"): the scopes, `daily_unit_cap`,\n`allowed_images`, `allowed_devices` and `expires_at` of the new key are bounded by the caller's. `allowed_devices`\n(H2 §11.6) may name only job devices the caller may ask for itself: any for an `admin` key, its own list for\nanother key, none for a device. A key with the `admin` scope may ask for every device and takes no list (`422`).",
         "operationId": "create_key",
         "requestBody": {
           "content": {
@@ -1849,7 +1849,7 @@
             }
           },
           "403": {
-            "description": "`forbidden`: the key lacks the admin scope. `escalation_denied`: the request asks for more than the calling key has (scopes, `daily_unit_cap`, `allowed_images` or `expires_at`); `errors` lists the fields.",
+            "description": "`forbidden`: the key lacks the admin scope. `escalation_denied`: the request asks for more than the calling key has (scopes, `daily_unit_cap`, `allowed_images`, `allowed_devices` or `expires_at`); `errors` lists the fields.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1859,7 +1859,7 @@
             }
           },
           "422": {
-            "description": "Invalid body. `expires_at` must be in the future and in whole seconds (no fractional part).",
+            "description": "Invalid body. `expires_at` must be in the future and in whole seconds (no fractional part). `allowed_devices` holds at most 4 distinct names of the closed list (`unsupported_device` for any other), and none on a key with the `admin` scope.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3558,7 +3558,7 @@
         "operationId": "whoami",
         "responses": {
           "200": {
-            "description": "The caller's account, project, ID, scopes and limits (`label`, `daily_unit_cap`, `allowed_images`, `expires_at`; `null` means no limit), and `principal` (`{kind, id}`, H2 §5.5). `key_id` is `null` for a device. Never the secret.",
+            "description": "The caller's account, project, ID, scopes and limits (`label`, `daily_unit_cap`, `allowed_images`, `expires_at`; `null` means no limit), its `allowed_devices` (the job devices it may ask for, H2 §11.6; left out when it lists none, and always for a device), and `principal` (`{kind, id}`, H2 §5.5). `key_id` is `null` for a device. Never the secret.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3597,6 +3597,13 @@
           "created_at"
         ],
         "properties": {
+          "allowed_devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The job devices the key may ask for (H1 §5, H2 §11.6). Left out when empty: none, unless the key has the\n`admin` scope, which implies every device."
+          },
           "allowed_images": {
             "type": [
               "array",
@@ -3978,6 +3985,13 @@
           "scopes"
         ],
         "properties": {
+          "allowed_devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The job devices the key may ask for ([`JobDevice`] names, H1 §5 and H2 §11.6). Absent or empty: none. Only\ndevices the creator may ask for itself; an `admin` key may ask for every device and carries no list (`422`)."
+          },
           "allowed_images": {
             "type": [
               "array",
@@ -4298,7 +4312,8 @@
           "read_only_field",
           "volumes_not_allowed",
           "inputs_exceed_disk",
-          "unknown_blob"
+          "unknown_blob",
+          "unsupported_device"
         ]
       },
       "Estimate": {
@@ -4658,6 +4673,13 @@
             "$ref": "#/components/schemas/CpuInfo",
             "description": "CPU."
           },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The job devices the node offers now (H2 §11.6): the names its owner turned on whose check passes. At most 8;\nabsent or empty means none. Sent only by an agent that declared `job_devices`, and read by the hub only from\nsuch an agent. A name the reader does not know is ignored."
+          },
           "disk_total_mb": {
             "type": [
               "integer",
@@ -4867,7 +4889,7 @@
               "string",
               "null"
             ],
-            "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`, `node_busy`,\n`node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub has looked\nat it. A newer hub may add codes: a client shows one it does not know as \"waiting\"."
+            "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `device_not_offered`, `no_volume_space`,\n`waiting_for_volume_node`, `no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`,\n`node_busy`, `node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub\nhas looked at it. A newer hub may add codes: a client shows one it does not know as \"waiting\"."
           },
           "service": {
             "oneOf": [
@@ -5715,6 +5737,13 @@
                 "created_at"
               ],
               "properties": {
+                "allowed_devices": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "The job devices the key may ask for (H1 §5, H2 §11.6). Left out when empty: none, unless the key has the\n`admin` scope, which implies every device."
+                },
                 "allowed_images": {
                   "type": [
                     "array",
@@ -6111,7 +6140,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`, `node_busy`,\n`node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub has looked\nat it. A newer hub may add codes: a client shows one it does not know as \"waiting\"."
+                  "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `device_not_offered`, `no_volume_space`,\n`waiting_for_volume_node`, `no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`,\n`node_busy`, `node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub\nhas looked at it. A newer hub may add codes: a client shows one it does not know as \"waiting\"."
                 },
                 "service": {
                   "oneOf": [
@@ -7125,6 +7154,13 @@
             "format": "double",
             "description": "vCPUs, 0.25-256, fractional allowed."
           },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host devices the job asks for, 0-4 names from a closed list ([`JobDevice`]: only `kvm`), H2 §7.1 and\n§11.6. A job gets a device only if it names it here. Left out while empty, so a spec without devices\nkeeps its bytes and its idempotency hash."
+          },
           "disk_mb": {
             "type": "integer",
             "format": "int64",
@@ -7158,6 +7194,13 @@
             "type": "number",
             "format": "double",
             "description": "vCPUs, 0.25-256, fractional allowed."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host devices the job asks for, 0-4 names from a closed list ([`JobDevice`]: only `kvm`), H2 §7.1 and\n§11.6. A job gets a device only if it names it here. Left out while empty, so a spec without devices\nkeeps its bytes and its idempotency hash."
           },
           "disk_mb": {
             "type": "integer",
@@ -8179,6 +8222,13 @@
           "account_id": {
             "$ref": "#/components/schemas/AccountId",
             "description": "The key's account."
+          },
+          "allowed_devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The job devices the key may ask for (H1 §5, H2 §11.6). Left out when empty: none, unless the key has the\n`admin` scope. Always empty for a device, which never asks for a job device."
           },
           "allowed_images": {
             "type": [

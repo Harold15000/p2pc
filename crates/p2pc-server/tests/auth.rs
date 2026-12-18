@@ -163,6 +163,7 @@ fn principal_with(scopes: &[Scope]) -> p2pc_server::auth::Principal {
         scopes: scopes.to_vec(),
         daily_unit_cap: None,
         allowed_images: None,
+        allowed_devices: Vec::new(),
         label: None,
         expires_at: None,
         blobs_quota_mb: None,
