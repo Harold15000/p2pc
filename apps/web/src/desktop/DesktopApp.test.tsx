@@ -403,6 +403,26 @@ describe("This PC (§8.4)", () => {
     expect(text()).not.toContain(follow);
   });
 
+  it("drops the offer line and the follow note once sharing stops", async () => {
+    const offer = "Offering 6.5 GiB of memory now (of at most 12 GiB): the rest is in use on this PC.";
+    const follow = "Keep the P2PC app running so P2PC follows this PC's free memory.";
+    app.status = statusView({ live: liveView({ offer, follow_note: follow }) });
+    mount();
+    await shows(offer);
+    // "Stop sharing": the app no longer reads the agent, and says nothing from its last reading.
+    app.status = statusView({
+      state: "stopped",
+      label: "Stopped",
+      tray: "grey",
+      controls: [control("start", "Start sharing")],
+      live: null,
+    });
+    ticks.fire(STATUS_POLL_MS);
+    await shows("Stopped");
+    expect(text()).not.toContain(offer);
+    expect(text()).not.toContain(follow);
+  });
+
   it("changes the memory switch with the share: the RAM figure is the cap while it is on", async () => {
     app.status = statusView({ live: liveView({ memory_mode: "available" }) });
     app.setup = setupView({
@@ -545,6 +565,26 @@ describe("Settings", () => {
     app.status = statusView({ live: null });
     ticks.fire(STATUS_POLL_MS);
     await until(() => !text().includes(ON_BATTERY_LABEL), "hidden", root);
+  });
+
+  it("has no Share on battery once sharing stops", async () => {
+    app.status = statusView({ live: liveView({ on_battery: "pause" }) });
+    app.setup = setupView({
+      step: "ready",
+      share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available" } }),
+    });
+    await openSettings();
+    await shows(ON_BATTERY_LABEL);
+    app.status = statusView({
+      state: "stopped",
+      label: "Stopped",
+      tray: "grey",
+      controls: [control("start", "Start sharing")],
+      live: null,
+    });
+    ticks.fire(STATUS_POLL_MS);
+    await until(() => !text().includes(ON_BATTERY_LABEL), "hidden", root);
+    expect(text()).not.toContain(ON_BATTERY_NOTE);
   });
 
   it("sets the web app's address and the relays on the hub PC only (§9.6 item 3)", async () => {
