@@ -300,6 +300,8 @@ export const MEMORY_AVAILABLE_NOTE =
   "keeps its memory.";
 /** The RAM control while the memory switch is on: the figure is a cap. */
 export const MEMORY_CAP_LABEL = "At most this much RAM";
+/** First run's RAM control while the memory switch is on, written out: docs/beta-guide.md quotes it. */
+export const MEMORY_CAP_GIB_LABEL = "At most this much RAM (GiB)";
 export const MEMORY_FIXED_LABEL = "RAM";
 export const ON_BATTERY_LABEL = "Share on battery";
 export const ON_BATTERY_NOTE =

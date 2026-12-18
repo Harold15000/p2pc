@@ -22,7 +22,7 @@ import {
 } from "./messages";
 import { MemorySwitch, memoryLabel } from "./live";
 import { type ShareRequest, commandErrorOf } from "./native";
-import type { ControlView, LiveView, ShareRecord, ShareView, StatusView } from "./views";
+import type { ControlView, LiveView, MemoryMode, ShareRecord, ShareView, StatusView } from "./views";
 
 const MIB_PER_GIB = 1024;
 
@@ -233,8 +233,11 @@ function ShareForm(props: {
   onApply(request: ShareRequest): void;
 }): JSX.Element {
   const { share, chosen, live } = props;
-  // Taken from the status when the form opens: the values in force, not the ones last sent.
-  const [memoryAvailable, setMemoryAvailable] = useState(live?.memory_mode === "available");
+  // The user's own choice; `null` until they turn the switch. Until then the switch shows the mode in force as the
+  // agent's status says it, also when that arrives after the form opened (the first look after a start), and Apply
+  // sends no memory mode: a figure changed alone never turns "Only use memory this PC is not using" off.
+  const [memoryChoice, setMemoryChoice] = useState<MemoryMode | null>(null);
+  const memoryAvailable = (memoryChoice ?? live?.memory_mode) === "available";
   const capped = live !== null && memoryAvailable;
   const memoryMax = Math.floor(share.memory_mb_max / MIB_PER_GIB);
   const [cpu, setCpu] = useState(String(chosen.cpu));
@@ -244,7 +247,9 @@ function ShareForm(props: {
   return (
     <div>
       <NumberField label="CPU cores" min={1} max={share.cpu_max} value={cpu} onValue={setCpu} />
-      {live !== null && <MemorySwitch checked={memoryAvailable} onChange={setMemoryAvailable} />}
+      {live !== null && (
+        <MemorySwitch checked={memoryAvailable} onChange={(on) => setMemoryChoice(on ? "available" : "fixed")} />
+      )}
       <NumberField label={`${memoryLabel(capped)} in GiB`} min={1} max={memoryMax} value={memory} onValue={setMemory} />
       {share.gpu_offerable && (
         <p>
@@ -264,8 +269,8 @@ function ShareForm(props: {
               memory_mb: Number(memory) * MIB_PER_GIB,
               gpu: share.gpu_offerable && gpu,
               share_gib: Number(disk),
-              // "Share on battery" is Settings': it is left as it is.
-              ...(live !== null ? { memory_mode: memoryAvailable ? "available" : "fixed" } : {}),
+              // Only a mode the user chose, to an agent with live capacity. "Share on battery" is Settings'.
+              ...(live !== null && memoryChoice !== null ? { memory_mode: memoryChoice } : {}),
             })
           }
         >

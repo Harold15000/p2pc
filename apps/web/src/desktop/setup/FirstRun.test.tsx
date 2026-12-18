@@ -16,7 +16,7 @@ import { DesktopApp } from "../DesktopApp";
 import {
   CHANGE_LATER,
   MEMORY_AVAILABLE_LABEL,
-  MEMORY_CAP_LABEL,
+  MEMORY_CAP_GIB_LABEL,
   ON_BATTERY_LABEL,
   ON_BATTERY_NOTE,
   VIRTUALIZATION_GUIDE,
@@ -232,7 +232,7 @@ describe("first run (§8.2)", () => {
     const batterySwitch = input(ON_BATTERY_LABEL);
     expect([memorySwitch.checked, batterySwitch.checked]).toEqual([true, false]);
     // While the memory switch is on, the RAM figure is the cap.
-    expect(input(`${MEMORY_CAP_LABEL} (GiB)`).value).toBe("8");
+    expect(input(MEMORY_CAP_GIB_LABEL).value).toBe("8");
     expect(text()).toContain(ON_BATTERY_NOTE);
     buttonIn(root, "Continue").click();
     await until(() => app.argsOf("setup_share").length === 1, "setup_share", root);

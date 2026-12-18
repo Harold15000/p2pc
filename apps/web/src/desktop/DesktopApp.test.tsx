@@ -428,6 +428,33 @@ describe("This PC (§8.4)", () => {
     expect(app.argsOf("status").length).toBeGreaterThan(looks);
   });
 
+  for (const mode of ["available", "fixed"] as const) {
+    it(`follows the agent's memory mode (${mode}) once its status is read, and a figure changed alone sends no mode`, async () => {
+      // The window opens before the app's first look at the node: no live capacity known yet.
+      app.status = statusView({ live: null });
+      app.setup = setupView({
+        step: "ready",
+        share: shareView({ chosen: { cpu: 4, memory_mb: 8192, gpu: true, share_gib: 80, memory_mode: "available" } }),
+      });
+      mount();
+      await shows("What this PC shares");
+      expect(text()).not.toContain(MEMORY_AVAILABLE_LABEL);
+
+      app.status = statusView({ live: liveView({ memory_mode: mode }) });
+      ticks.fire(STATUS_POLL_MS);
+      await shows(MEMORY_AVAILABLE_LABEL);
+      expect(checkbox(MEMORY_AVAILABLE_LABEL).checked).toBe(mode === "available");
+      expect(text()).toContain(mode === "available" ? `${MEMORY_CAP_LABEL} in GiB` : "RAM in GiB");
+
+      type(field("CPU cores"), "2");
+      await settle();
+      app.answers.set("share_change", (args) => ({ ...(args.request as object) }));
+      buttonIn(root, "Apply").click();
+      await shows(SHARE_APPLIED);
+      expect(app.argsOf("share_change")).toEqual([{ request: { cpu: 2, memory_mb: 8192, gpu: true, share_gib: 80 } }]);
+    });
+  }
+
   it("has no memory switch on an agent without live capacity", async () => {
     app.setup = setupView({
       step: "ready",

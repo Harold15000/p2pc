@@ -19,7 +19,7 @@ import {
   CREATE_HINT,
   INSTALL_WSL,
   JOINED_FINISH,
-  MEMORY_CAP_LABEL,
+  MEMORY_CAP_GIB_LABEL,
   NOT_YOU,
   PAIR_PHONE_HINT,
   QR_LABEL,
@@ -466,8 +466,8 @@ function ShareStep(props: {
       </p>
       <p class="field">
         <label>
-          {/* docs/beta-guide.md quotes "RAM (GiB)": it stays written out. */}
-          {capped ? `${MEMORY_CAP_LABEL} (GiB)` : "RAM (GiB)"}
+          {/* docs/beta-guide.md quotes both labels: they stay written out. */}
+          {capped ? MEMORY_CAP_GIB_LABEL : "RAM (GiB)"}
           <input
             type="number"
             min={1}
