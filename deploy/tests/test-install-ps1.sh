@@ -17,8 +17,11 @@ if ! command -v pwsh >/dev/null 2>&1; then
   exit 0
 fi
 
+# The PowerShell below is written to a file and run with -File: as one -Command argument it outgrew the kernel's limit
+# for a single argument (128 KiB, "Argument list too long"). printf is a bash builtin, so it has no such limit.
+unit_ps1="$(mktemp --suffix=.ps1 "${TMPDIR:-/tmp}/p2pc-ps1-unit.XXXXXX")"
 # shellcheck disable=SC2016  # PowerShell code: nothing in it is meant to expand in bash
-P2PC_PS1="$ps1" P2PC_README="$here/../README.md" pwsh -NoProfile -NonInteractive -Command '
+printf '%s\n' '
   $ErrorActionPreference = "Stop"
   . $env:P2PC_PS1
   $realGetDistroNow = ${function:Get-DistroNow}
@@ -1503,8 +1506,10 @@ P2PC_PS1="$ps1" P2PC_README="$here/../README.md" pwsh -NoProfile -NonInteractive
 
   if ($fail -gt 0) { Write-Host ("test-install-ps1: {0} of {1} assertions FAILED" -f $fail, $n); exit 1 }
   Write-Host ("test-install-ps1: {0} assertions passed" -f $n)
-'
+' >"$unit_ps1"
+P2PC_PS1="$ps1" P2PC_README="$here/../README.md" pwsh -NoProfile -NonInteractive -File "$unit_ps1"
 status=$?
+rm -f "$unit_ps1"
 
 # --- the whole script, in a child pwsh: a join token put on the command line is refused (exit 2) before anything runs,
 # and it is echoed nowhere: not on the console, not in the log (T14b2).
