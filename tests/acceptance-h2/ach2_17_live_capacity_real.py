@@ -186,6 +186,7 @@ class _Balloon:
         self.held = threading.Event()
         self.proc: subprocess.Popen | None = None
         self.stderr = ""
+        self._watcher: threading.Thread | None = None
 
     def start(self) -> None:
         self.proc = subprocess.Popen(
@@ -197,7 +198,8 @@ class _Balloon:
             encoding="utf-8",
             errors="replace",
         )
-        threading.Thread(target=self._watch, daemon=True).start()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+        self._watcher.start()
 
     def _watch(self) -> None:
         proc = self.proc
@@ -213,7 +215,10 @@ class _Balloon:
             if self.held.wait(0.2):
                 return True
             if self.proc is not None and self.proc.poll() is not None:
-                return self.held.wait(1.0)
+                # It ended: the watcher has read all it printed once it is done.
+                if self._watcher is not None:
+                    self._watcher.join(10)
+                return self.held.is_set()
         return False
 
     def wait_gone(self) -> int | None:
