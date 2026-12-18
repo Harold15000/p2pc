@@ -31,6 +31,10 @@ printf '%s\n' '
   $realInvokeInDistro = ${function:Invoke-InDistro}
   $realInvokeWsl = ${function:Invoke-Wsl}
   $realSetNodeTaskSddl = ${function:Set-NodeTaskSddl}
+  $realRegisterNodeTaskWithTriggers = ${function:Register-NodeTaskWithTriggers}
+  $realTestNodeTaskRegistered = ${function:Test-NodeTaskRegistered}
+  $realGetNodeTaskState = ${function:Get-NodeTaskState}
+  $realTestNodeTaskUnattended = ${function:Test-NodeTaskUnattended}
   # The wrapper and the record of a terminal stop, in a scratch dir (the real paths are Windows paths).
   $taskFiles = Join-Path ([System.IO.Path]::GetTempPath()) ("p2pc-taskfiles-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $taskFiles | Out-Null
@@ -394,14 +398,18 @@ printf '%s\n' '
   function Get-AgentStatus { $script:statusCalls++; $script:fakeNow += $script:statusDelay; return (New-Object psobject -Property @{ ExitCode = 0; Output = ("Connection:    " + $script:upgradeConnection) }) }
   function Get-DistroNow { return [DateTimeOffset]::Parse("2026-11-06T12:00:00Z", [System.Globalization.CultureInfo]::InvariantCulture) }
   function Start-Sleep { param([int]$Seconds) $script:fakeNow += $Seconds; if ($Seconds -eq 2) { $script:upgradeSleeps++ } }
-  function Reset-UpgradeTask { $script:upgradeTaskState = "Running"; $script:upgradeConnection = "connected (since 2026-11-06T12:00:01Z)"; $script:upgradeSleeps = 0 }
+  function Reset-UpgradeTask { $script:upgradeTaskState = "Running"; $script:upgradeConnection = "connected (since 2026-11-06T12:00:01Z)"; $script:upgradeSleeps = 0; $script:upgradeTaskUnattended = $false }
   # Registering the task again (round 4 real run, W1c: an upgraded node kept the action of an older install.ps1)
-  function Register-NodeTask { param([switch]$Disabled, [switch]$WarnOnFailure)
+  function Register-NodeTask { param([switch]$Disabled, [switch]$WarnOnFailure, [bool]$Unattended = $false)
       $w = "task:register"
       if ($Disabled) { $w += "-disabled" }
       if (-not $WarnOnFailure) { $w += "-failing" }
+      if ($Unattended) { $w += "-unattended" }
       $script:wslCalls += $w
   }
+  # FL-07: the mode of the registered task (S4U or not), read once before the upgrade touches anything
+  $script:upgradeTaskUnattended = $false
+  function Test-NodeTaskUnattended { return $script:upgradeTaskUnattended }
   $KeepBackups = [switch]$false; $DeleteFailedBackups = [switch]$false; $Force = [switch]$false
 
   # success: the backup becomes .ok.tar and only the newest 3 verified backups are kept; a failed one is never pruned
@@ -432,6 +440,15 @@ printf '%s\n' '
   Check "upgrade ok: registered once, and a failed registration only warns" 1 @($script:wslCalls | Where-Object { $_ -like "task:register*" }).Count
   Write-KeptBackupWarning
   Check "upgrade ok: Write-KeptBackupWarning is silent" 0 @($script:logged | Where-Object { $_.Contains("did not finish") }).Count
+  # FL-07: a node whose task runs with nobody signed in is registered again in that mode, and an interactive one is not
+  Reset-Upgrade; Reset-UpgradeTask
+  $script:upgradeTaskUnattended = $true
+  Invoke-UpgradeSafely
+  Check "upgrade, unattended task: exit 0" 0 $script:ExitCode
+  Check "upgrade, unattended task: registered again unattended, disabled, then enabled and started" $true (($script:wslCalls -join "|").EndsWith("task:register-disabled-unattended|task:enable|task:start"))
+  Reset-Upgrade; Reset-UpgradeTask
+  Invoke-UpgradeSafely
+  Check "upgrade, interactive task: registered again interactive" 0 @($script:wslCalls | Where-Object { $_ -like "task:register*unattended*" }).Count
 
   # failure 25 (the restore): p2pc-state-<ts>.tar stays, its path is logged and the end-of-run warning names it
   Reset-Upgrade
@@ -852,12 +869,16 @@ printf '%s\n' '
   $script:taskCalls = @()
   $script:registerThrows = $null
   $script:sddlThrows = $false
-  function New-ScheduledTaskTrigger { param([switch]$AtLogOn, $User, [switch]$Once, $At, $RepetitionInterval)
-      # MSFT_TaskRepetitionPattern; MSFT_TaskLogonTrigger / MSFT_TaskTimeTrigger
+  function New-ScheduledTaskTrigger { param([switch]$AtLogOn, $User, [switch]$Once, $At, $RepetitionInterval, [switch]$AtStartup)
+      # MSFT_TaskRepetitionPattern; MSFT_TaskLogonTrigger / MSFT_TaskBootTrigger / MSFT_TaskTimeTrigger. CimClass is a
+      # property of every CIM instance: its CimClassName tells the kinds of trigger apart.
       $rep = New-CimShape @{ Duration = $null; Interval = $null; StopAtDurationEnd = $false }
       if ($RepetitionInterval) { $rep.Interval = ("PT{0}M" -f [int]$RepetitionInterval.TotalMinutes); $rep.Duration = "P1D" }
       $p = @{ Enabled = $true; EndBoundary = $null; ExecutionTimeLimit = $null; Id = $null; Repetition = $rep; StartBoundary = "2026-11-06T12:00:00" }
-      if ($AtLogOn) { $p.Delay = $null; $p.UserId = $User } else { $p.RandomDelay = $null }
+      if ($AtLogOn) { $p.Delay = $null; $p.UserId = $User; $cls = "MSFT_TaskLogonTrigger" }
+      elseif ($AtStartup) { $p.Delay = $null; $p.StartBoundary = $null; $cls = "MSFT_TaskBootTrigger" }
+      else { $p.RandomDelay = $null; $cls = "MSFT_TaskTimeTrigger" }
+      $p.CimClass = New-CimShape @{ CimClassName = $cls; CimSuperClassName = "MSFT_TaskTrigger" }
       return (New-CimShape $p)
   }
   function New-ScheduledTaskAction { param($Execute, $Argument)
@@ -875,8 +896,9 @@ printf '%s\n' '
       $script:newTask = New-CimShape @{ Actions = @($Action); Description = $Description; Principal = $Principal; Settings = $Settings; Triggers = @($Trigger) }
       return $script:newTask
   }
-  function Register-ScheduledTask { param($InputObject, $TaskName, $TaskPath, [switch]$Force, $ErrorAction)
+  function Register-ScheduledTask { param($InputObject, $TaskName, $TaskPath, [switch]$Force, $ErrorAction, $User, $Password)
       $script:taskCalls += ("register " + $TaskPath + $TaskName + " force=" + [bool]$Force)
+      if ($null -ne $User -or $null -ne $Password) { $script:taskCalls += "a user or a password was given" }
       $script:registeredInput = $InputObject
       if ($script:registerThrows) { throw $script:registerThrows }
       $state = "Ready"; if (-not $InputObject.Settings.Enabled) { $state = "Disabled" }
@@ -885,10 +907,10 @@ printf '%s\n' '
   function Set-NodeTaskSddl { param([string]$Sddl) $script:taskCalls += ("sddl " + $Sddl); if ($script:sddlThrows) { throw "Access is denied (stub)" } }
   function Get-CurrentUserName { return "HOST\user" }
   function Get-CurrentUserSid { return "S-1-5-21-1-2-3-1001" }
-  function Invoke-StrictRegistration([string[]]$Kinds, [bool]$Disabled) {
+  function Invoke-StrictRegistration([string[]]$Kinds, [bool]$Disabled, [bool]$Unattended = $false) {
       $script:taskCalls = @(); $script:logged = @(); $script:registeredInput = $null
       Remove-Item -LiteralPath (Get-NodeTaskWrapperPath) -Force -ErrorAction SilentlyContinue
-      & { Set-StrictMode -Version Latest; Register-NodeTaskWithTriggers -Kinds $Kinds -Disabled:$Disabled }
+      & { Set-StrictMode -Version Latest; Register-NodeTaskWithTriggers -Kinds $Kinds -Disabled:$Disabled -Unattended:$Unattended }
   }
   $sddlUser = "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)"
   $threw = $null
@@ -907,6 +929,34 @@ printf '%s\n' '
   Check "registration: no warning" 0 @($script:logged | Where-Object { $_.StartsWith("WARN:") }).Count
   Invoke-StrictRegistration @("Every5Minutes") $true
   Check "registration -Disabled: registered disabled (no window in which a trigger could start it)" $false $script:registeredInput.Settings.Enabled
+  # FL-07: -Unattended registers the same task as S4U (no password stored), at startup and every 5 minutes
+  $interactiveTask = $null
+  Invoke-StrictRegistration @("Every5Minutes", "AtLogOn") $false
+  $interactiveTask = $script:registeredInput
+  $threw = $null
+  try { Invoke-StrictRegistration @("Every5Minutes", "AtStartup") $false $true } catch { $threw = $_.Exception.Message }
+  Check "unattended registration against the real object shape: nothing throws" $null $threw
+  $ri = $script:registeredInput
+  Check "unattended: S4U, Limited, as this user (never Highest, never SYSTEM)" "S4U|Limited|HOST\user" ($ri.Principal.LogonType + "|" + $ri.Principal.RunLevel + "|" + $ri.Principal.UserId)
+  Check "unattended: the 5-minute trigger and a boot trigger, no logon trigger" "MSFT_TaskTimeTrigger,MSFT_TaskBootTrigger" ((@($ri.Triggers) | ForEach-Object { $_.CimClass.CimClassName }) -join ",")
+  Check "unattended: the 5-minute trigger repeats with no end" "PT5M|" ($ri.Triggers[0].Repetition.Interval + "|" + $ri.Triggers[0].Repetition.Duration)
+  Check "unattended: no user and no password handed to Register-ScheduledTask, and the rights are set" ("register \P2PC node force=True|sddl " + $sddlUser) ($script:taskCalls -join "|")
+  Check "unattended: the same action as the interactive task" (($interactiveTask.Actions | ConvertTo-Json -Compress -Depth 4)) (($ri.Actions | ConvertTo-Json -Compress -Depth 4))
+  Check "unattended: the same settings as the interactive task" (($interactiveTask.Settings | ConvertTo-Json -Compress -Depth 4)) (($ri.Settings | ConvertTo-Json -Compress -Depth 4))
+  Check "unattended: the same description" $interactiveTask.Description $ri.Description
+  Check "interactive: still Interactive and a logon trigger" "Interactive|MSFT_TaskTimeTrigger,MSFT_TaskLogonTrigger" ($interactiveTask.Principal.LogonType + "|" + ((@($interactiveTask.Triggers) | ForEach-Object { $_.CimClass.CimClassName }) -join ","))
+  # the rights refused for an S4U task: said in the log, as for an interactive one, and the task stays registered
+  $script:sddlThrows = $true
+  $threw = $null
+  try { Invoke-StrictRegistration @("Every5Minutes", "AtStartup") $false $true } catch { $threw = $_.Exception.Message }
+  $script:sddlThrows = $false
+  Check "unattended, rights refused: no failure" $null $threw
+  Check "unattended, rights refused: a warning that says so" 1 @($script:logged | Where-Object { $_.StartsWith("WARN:") -and $_.Contains("Access is denied (stub)") }).Count
+  $threw = $null
+  try { Invoke-StrictRegistration @("Every5Minutes", "Sometimes") $false } catch { $threw = $_.Exception.Message }
+  Check "an unknown trigger kind is refused, not taken for the 5-minute trigger" $true (([string]$threw).Contains("Sometimes"))
+  $codeOnly = (($psText -split "`n" | Where-Object { $_ -notmatch "^\s*#" }) -join "`n")
+  Check "install.ps1 never stores a password, never asks for Highest, SYSTEM or a service account" 0 ([regex]::Matches($codeOnly, "(?i)-Password\b|LogonType\s+(Password|ServiceAccount|InteractiveOrPassword)|RunLevel\s+Highest|-UserId\s+[\x27\x22]?(SYSTEM|NT AUTHORITY|LocalSystem)")).Count
   # the rights cannot be set: a warning, the task stays registered (the runner stamp still keeps the node off the server)
   $script:sddlThrows = $true
   $threw = $null
@@ -985,18 +1035,27 @@ printf '%s\n' '
   Check "task: IgnoreNew (the watchdog does nothing while it runs)" "IgnoreNew" $td.MultipleInstances
   Check "task: StartWhenAvailable"     $true $td.StartWhenAvailable
   Check "triggers: the 5-minute trigger and the per-user sign-in trigger, always (spec 9.0, d0a9ec3)" "Every5Minutes,AtLogOn" ((Get-NodeTaskTriggerKinds) -join ",")
-  Check "no elevation test any more" $false ([bool](Get-Command Test-Elevated -ErrorAction SilentlyContinue))
+  # The sign-in trigger never depends on elevation (spec 9.0, d0a9ec3): only the S4U principal of -Unattended does (FL-07).
+  Check "triggers: the sign-in trigger is never decided by elevation" $false ([regex]::Match($psText, "(?s)function Get-NodeTaskTriggerKinds \{.*?\n\}").Value -match "Elevat")
+  Check "triggers, unattended (FL-07): the 5-minute trigger and at startup, no sign-in trigger" "Every5Minutes,AtStartup" ((Get-NodeTaskTriggerKinds -Unattended $true) -join ",")
   # Register-NodeTask with the registration itself stubbed: what it asks Windows for, and what it does when refused.
   Set-Item -Path function:Register-NodeTask -Value $realRegisterNodeTask
   $script:registered = @()
+  $script:regAttempts = 0
   $script:refuseLogon = $false
   $script:refuseAll = $false
   $script:logged = @()
+  # elevation, stubbed: an interactive registration must never even ask
+  $script:elevated = $true
+  $script:elevationAsked = 0
+  function Test-Elevated { $script:elevationAsked++; return $script:elevated }
   function Register-NodeTaskWithTriggers {
-      param([string[]]$Kinds, [switch]$Disabled)
+      param([string[]]$Kinds, [switch]$Disabled, [switch]$Unattended)
+      $script:regAttempts++
       if ($script:refuseAll -or ($script:refuseLogon -and ($Kinds -contains "AtLogOn"))) { throw (New-Object System.UnauthorizedAccessException "Access is denied") }
       $w = ($Kinds -join ",")
       if ($Disabled) { $w += " disabled" }
+      if ($Unattended) { $w += " unattended" }
       $script:registered += $w
   }
   # -Disabled is passed on; -WarnOnFailure (the upgrade) turns the exit 35 into a warning
@@ -1022,6 +1081,39 @@ printf '%s\n' '
   try { $null = Register-NodeTask } catch { if ($_.Exception.Message -ne $script:FailMarker) { throw } }
   Check "even the time trigger refused: exit 35, no other fallback" 35 $script:ExitCode
   $script:refuseLogon = $false; $script:refuseAll = $false; $script:ExitCode = 0
+  Check "an interactive registration never asks whether the session is elevated" 0 $script:elevationAsked
+  # FL-07: Register-NodeTask -Unattended: one S4U registration, at startup and every 5 minutes, only when elevated
+  $script:registered = @(); $script:logged = @(); $script:regAttempts = 0
+  $got = Register-NodeTask -Unattended $true
+  Check "unattended: one registration, at startup and every 5 minutes, S4U" "Every5Minutes,AtStartup unattended" ($script:registered -join "|")
+  Check "unattended: it returns the kinds" "Every5Minutes,AtStartup" ($got -join ",")
+  Check "unattended: it says the node runs with nobody signed in, no password stored" 1 @($script:logged | Where-Object { $_.StartsWith("OK:") -and $_.Contains("nobody is signed in") -and $_.Contains("no password") }).Count
+  $script:registered = @(); $script:logged = @()
+  $null = Register-NodeTask -Unattended $true -Disabled
+  Check "unattended -Disabled: registered disabled" "Every5Minutes,AtStartup disabled unattended" ($script:registered -join "|")
+  # not elevated: refused before Windows is asked (exit 39, one line)
+  $script:elevated = $false
+  $script:registered = @(); $script:logged = @(); $script:regAttempts = 0; $script:ExitCode = 0
+  try { $null = Register-NodeTask -Unattended $true } catch { if ($_.Exception.Message -ne $script:FailMarker) { throw } }
+  Check "unattended, not elevated: exit 39" 39 $script:ExitCode
+  Check "unattended, not elevated: Windows is never asked" 0 $script:regAttempts
+  Check "unattended, not elevated: one error line, which names elevation" "1|1" ("{0}|{1}" -f @($script:logged | Where-Object { $_.StartsWith("ERROR:") }).Count, @($script:logged | Where-Object { $_.StartsWith("ERROR:") -and $_.Contains("elevated") }).Count)
+  # not elevated, -WarnOnFailure (-Upgrade): a warning, the previous definition stays, no failure
+  $script:registered = @(); $script:logged = @(); $script:regAttempts = 0; $script:ExitCode = 0
+  $got = Register-NodeTask -Disabled -WarnOnFailure -Unattended $true
+  Check "unattended, not elevated, -WarnOnFailure: no failure, nothing returned" "0|True" ("{0}|{1}" -f $script:ExitCode, ($null -eq $got))
+  Check "unattended, not elevated, -WarnOnFailure: Windows is never asked" 0 $script:regAttempts
+  Check "unattended, not elevated, -WarnOnFailure: a warning that the task keeps its previous definition" 1 @($script:logged | Where-Object { $_.StartsWith("WARN:") -and $_.Contains("previous definition") -and $_.Contains("elevated") }).Count
+  # elevated, and Windows refuses: no fallback to the 5-minute trigger alone (that is not this mode)
+  $script:elevated = $true; $script:refuseAll = $true
+  $script:registered = @(); $script:logged = @(); $script:regAttempts = 0; $script:ExitCode = 0
+  try { $null = Register-NodeTask -Unattended $true } catch { if ($_.Exception.Message -ne $script:FailMarker) { throw } }
+  Check "unattended, refused: exit 35" 35 $script:ExitCode
+  Check "unattended, refused: one attempt, no fallback" 1 $script:regAttempts
+  $script:logged = @(); $script:regAttempts = 0; $script:ExitCode = 0
+  $got = Register-NodeTask -Disabled -WarnOnFailure -Unattended $true
+  Check "unattended, refused, -WarnOnFailure: a warning, nothing returned, one attempt" "0|True|1|1" ("{0}|{1}|{2}|{3}" -f $script:ExitCode, ($null -eq $got), $script:regAttempts, @($script:logged | Where-Object { $_.StartsWith("WARN:") -and $_.Contains("previous definition") }).Count)
+  $script:refuseAll = $false; $script:ExitCode = 0
   Check "install.ps1 no longer advises running it elevated to start at sign-in" 0 ([regex]::Matches($psText, "(?i)elevated PowerShell[^\r\n]*sign-in|sign-in[^\r\n]*elevated PowerShell")).Count
   $readmeFlat = ((Get-Content -Raw -LiteralPath $env:P2PC_README) -replace "\s+", " ")
   Check "the README no longer says the logon trigger needs elevation" $false ($readmeFlat -match "(?i)only (when|from an) [^.]*elevated")
@@ -1145,7 +1237,10 @@ printf '%s\n' '
   function Get-ScheduledTask { param($TaskName, $TaskPath, $ErrorAction)
       if (-not $script:taskRegistered) { return $null }
       $a = New-CimShape @{ Arguments = $script:taskArgs; Execute = "C:\Windows\System32\conhost.exe"; Id = $null; WorkingDirectory = $null }
-      return (New-CimShape @{ Actions = @($a); Author = $null; Date = $null; Description = "P2PC node"; Documentation = $null; Principal = $null; SecurityDescriptor = $null; Settings = $null; Source = $null; State = $script:taskState; TaskName = $TaskName; TaskPath = $TaskPath; Triggers = @(); URI = ($TaskPath + $TaskName); Version = $null })
+      # an interactive task as -Join registers it (MSFT_TaskPrincipal2, a time trigger and a logon trigger)
+      $p = New-CimShape @{ DisplayName = $null; GroupId = $null; Id = "Author"; LogonType = "Interactive"; RunLevel = "Limited"; UserId = "HOST\user"; ProcessTokenSidType = $null; RequiredPrivilege = $null }
+      $trs = @((New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)), (New-ScheduledTaskTrigger -AtLogOn -User "HOST\user"))
+      return (New-CimShape @{ Actions = @($a); Author = $null; Date = $null; Description = "P2PC node"; Documentation = $null; Principal = $p; SecurityDescriptor = $null; Settings = $null; Source = $null; State = $script:taskState; TaskName = $TaskName; TaskPath = $TaskPath; Triggers = $trs; URI = ($TaskPath + $TaskName); Version = $null })
   }
   function Reset-Join {
       $script:ExitCode = 0; $script:logged = @(); $script:wslCalls = @(); $script:sleeps = 0
@@ -1504,6 +1599,251 @@ printf '%s\n' '
   Check "-Status, no task: no action warning" 0 @($script:logged | Where-Object { $_.Contains("node-task.cmd") }).Count
   $script:taskRegistered = $true
 
+  # --- FL-07: -Unattended, against a fake Task Scheduler that holds one task ---------------------------------------------
+  # The real Register-NodeTask, Register-NodeTaskWithTriggers, Test-NodeTaskRegistered and Get-NodeTaskState run over the
+  # real-shaped New-ScheduledTask* mocks above. Every call that changes the task is listed in $script:mutations, and
+  # Export-ScheduledTask serializes the whole registered task (definition and state) to compare before and after.
+  Set-Item -Path function:Register-NodeTask -Value $realRegisterNodeTask
+  Set-Item -Path function:Register-NodeTaskWithTriggers -Value $realRegisterNodeTaskWithTriggers
+  Set-Item -Path function:Test-NodeTaskRegistered -Value $realTestNodeTaskRegistered
+  Set-Item -Path function:Get-NodeTaskState -Value $realGetNodeTaskState
+  Set-Item -Path function:Test-NodeTaskUnattended -Value $realTestNodeTaskUnattended
+  $script:store = $null
+  $script:mutations = @()
+  $script:registerThrows = $null
+  function Get-ScheduledTask { param($TaskName, $TaskPath, $ErrorAction) return $script:store }
+  function Register-ScheduledTask { param($InputObject, $TaskName, $TaskPath, [switch]$Force, $ErrorAction, $User, $Password)
+      $script:mutations += "register"; $script:wslCalls += "task:register"
+      if ($null -ne $User -or $null -ne $Password) { $script:mutations += "a user or a password was given" }
+      if ($script:registerThrows) { throw $script:registerThrows }
+      $state = "Ready"; if (-not $InputObject.Settings.Enabled) { $state = "Disabled" }
+      $script:store = New-CimShape @{ Actions = $InputObject.Actions; Description = $InputObject.Description; Principal = $InputObject.Principal; Settings = $InputObject.Settings; State = $state; TaskName = $TaskName; TaskPath = $TaskPath; Triggers = $InputObject.Triggers }
+      return $script:store
+  }
+  function Set-NodeTaskSddl { param([string]$Sddl) $script:mutations += "sddl" }
+  function Disable-NodeTask { $script:wslCalls += "task:disable"; $script:mutations += "disable"; if ($script:store) { $script:store.State = "Disabled" } }
+  function Enable-NodeTask { $script:wslCalls += "task:enable"; $script:mutations += "enable"; if ($script:store -and $script:store.State -eq "Disabled") { $script:store.State = "Ready" }; return $true }
+  function Stop-NodeTask { $script:wslCalls += "task:stop"; $script:mutations += "stop"; if ($script:store -and $script:store.State -eq "Running") { $script:store.State = "Ready" } }
+  function Start-NodeTask { $script:wslCalls += "task:start"; $script:mutations += "start"; if ($script:store -and $script:store.State -ne "Disabled") { $script:store.State = "Running" }; return $true }
+  function Export-ScheduledTask { param($TaskName, $TaskPath) if (-not $script:store) { return "" }; return ($script:store | ConvertTo-Json -Depth 8 -Compress) }
+  # "<LogonType>|<RunLevel>|<trigger classes>" of the registered task
+  function Get-FakeMode {
+      if (-not $script:store) { return "none" }
+      return ("{0}|{1}|{2}" -f $script:store.Principal.LogonType, $script:store.Principal.RunLevel, ((@($script:store.Triggers) | ForEach-Object { $_.CimClass.CimClassName -replace "^MSFT_Task", "" }) -join ","))
+  }
+  $s4u = "S4U|Limited|TimeTrigger,BootTrigger"
+  $inter = "Interactive|Limited|TimeTrigger,LogonTrigger"
+  # a task registered as install.ps1 registers it, in a state; then a fresh run (elevated, no -Unattended given)
+  function Set-FakeTask([bool]$u, [string]$state) {
+      $script:store = $null
+      Register-NodeTaskWithTriggers -Kinds (Get-NodeTaskTriggerKinds -Unattended $u) -Unattended:$u
+      $script:store.State = $state
+      Reset-Join
+      $script:enrolled = $true; $script:mutations = @(); $script:UnattendedWanted = $null; $script:elevated = $true; $script:elevationAsked = 0
+  }
+  function Invoke-SwitchSafely { try { Invoke-UnattendedAction } catch { if ($_.Exception.Message -ne $script:FailMarker) { throw } } }
+  function Invoke-FakeUpgrade {
+      & {
+          function Test-Prerequisites { }
+          function Assert-UpgradeDirClean { }
+          function Test-Image { return "p2pc-node-test.tar.gz" }
+          function Invoke-UpgradeSteps { $script:UpgradeTouched = $true; $script:UpgradeDone = $true }
+          Invoke-UpgradeSafely
+      }
+  }
+  $strictCurrent = { param([bool]$u) & { Set-StrictMode -Version Latest; Test-NodeTaskCurrent -Unattended $u } }
+
+  # -Join -Unattended on a new node (no task yet): S4U, at startup and every 5 minutes, started (AC-1)
+  Set-FakeTask $false "Ready"
+  $script:store = $null; $script:enrolled = $false
+  $script:PipedInput = @($fakeToken)
+  $script:UnattendedWanted = $true
+  Invoke-JoinSafely
+  Check "-Join -Unattended: exit 0" 0 $script:ExitCode
+  Check "-Join -Unattended: S4U, Limited, the 5-minute and the boot trigger, no logon trigger (AC-1)" $s4u (Get-FakeMode)
+  Check "-Join -Unattended: the 5-minute repetition has no end (AC-1)" "PT5M|" ($script:store.Triggers[0].Repetition.Interval + "|" + $script:store.Triggers[0].Repetition.Duration)
+  Check "-Join -Unattended: the task runs" "Running" $script:store.State
+  Check "-Join -Unattended: it is current for its mode (strict mode)" $true (& $strictCurrent $true)
+  Check "-Join -Unattended: and not current for the other mode" $false (& $strictCurrent $false)
+  Check "-Join -Unattended: no user and no password ever handed to Register-ScheduledTask" 0 @($script:mutations | Where-Object { $_.Contains("password") }).Count
+  Check "-Join -Unattended: the rights are set, as for an interactive task" 1 @($script:mutations | Where-Object { $_ -eq "sddl" }).Count
+  Check "-Join -Unattended: it asked whether the session is elevated" $true ($script:elevationAsked -ge 1)
+  & $noToken "join unattended"
+  # the mode is kept by a later -Join (no switch) and by -Join -Force with a new token (AC-2)
+  $script:UnattendedWanted = $null; $script:ExitCode = 0; $script:wslCalls = @()
+  Invoke-JoinSafely
+  Check "-Join on an unattended node, no switch: exit 0" 0 $script:ExitCode
+  Check "-Join on an unattended node, no switch: still unattended (AC-2)" $s4u (Get-FakeMode)
+  Check "-Join on an unattended node, no switch: registered again and running" "task:register|task:start|Running" ((($script:wslCalls) -join "|") + "|" + $script:store.State)
+  $script:PipedInput = @($fakeToken); $script:ExitCode = 0
+  $Force = [switch]$true
+  Invoke-JoinSafely
+  $Force = [switch]$false
+  Check "-Join -Force on an unattended node: exit 0" 0 $script:ExitCode
+  Check "-Join -Force on an unattended node: still unattended (AC-2)" $s4u (Get-FakeMode)
+  Check "-Join -Force on an unattended node: running again" "Running" $script:store.State
+  # ... and an interactive node stays interactive, without being asked about elevation (AC-2, the other direction)
+  Set-FakeTask $false "Running"
+  Invoke-JoinSafely
+  Check "-Join on an interactive node: still interactive" $inter (Get-FakeMode)
+  Set-FakeTask $false "Running"
+  $script:PipedInput = @($fakeToken)
+  $Force = [switch]$true
+  Invoke-JoinSafely
+  $Force = [switch]$false
+  Check "-Join -Force on an interactive node: exit 0, still interactive (AC-2)" ("0|" + $inter) ("{0}|{1}" -f $script:ExitCode, (Get-FakeMode))
+  Check "-Join on an interactive node: elevation is never asked" 0 $script:elevationAsked
+  # -Upgrade keeps the mode, both directions (AC-2)
+  Set-FakeTask $true "Running"
+  Invoke-FakeUpgrade
+  Check "-Upgrade of an unattended node: exit 0" 0 $script:ExitCode
+  Check "-Upgrade of an unattended node: registered again, still unattended (AC-2)" ("1|" + $s4u) ("{0}|{1}" -f @($script:mutations | Where-Object { $_ -eq "register" }).Count, (Get-FakeMode))
+  Check "-Upgrade of an unattended node: running again" "Running" $script:store.State
+  Set-FakeTask $false "Running"
+  Invoke-FakeUpgrade
+  Check "-Upgrade of an interactive node: exit 0, registered again, still interactive (AC-2)" ("0|1|" + $inter) ("{0}|{1}|{2}" -f $script:ExitCode, @($script:mutations | Where-Object { $_ -eq "register" }).Count, (Get-FakeMode))
+  # -Upgrade of an unattended node, not elevated: the task cannot be registered again, so it keeps its definition (still
+  # S4U, never turned interactive) and runs again; a warning says so
+  Set-FakeTask $true "Running"
+  $script:elevated = $false
+  $before = (Get-FakeMode)
+  Invoke-FakeUpgrade
+  $script:elevated = $true
+  Check "-Upgrade, unattended, not elevated: exit 0" 0 $script:ExitCode
+  Check "-Upgrade, unattended, not elevated: not registered again, still unattended" ("0|" + $s4u) ("{0}|{1}" -f @($script:mutations | Where-Object { $_ -eq "register" }).Count, (Get-FakeMode))
+  Check "-Upgrade, unattended, not elevated: running again" "Running" $script:store.State
+  Check "-Upgrade, unattended, not elevated: a warning that it keeps its previous definition" 1 @($script:logged | Where-Object { $_.StartsWith("WARN:") -and $_.Contains("previous definition") }).Count
+
+  # -Join with a change of mode: a running node is stopped first, so that it starts again under the new principal
+  Set-FakeTask $false "Running"
+  $script:UnattendedWanted = $true
+  Invoke-JoinSafely
+  Check "-Join -Unattended on a running interactive node: exit 0, now unattended, running" ("0|" + $s4u + "|Running") ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), $script:store.State)
+  Check "-Join -Unattended on a running interactive node: stopped, registered, started" "task:disable|task:stop|--terminate p2pc-node|task:register|task:start" ($script:wslCalls -join "|")
+  Set-FakeTask $true "Running"
+  $script:UnattendedWanted = $false
+  $script:elevated = $false
+  Invoke-JoinSafely
+  $script:elevated = $true
+  Check "-Join -Unattended:false on a running unattended node, not elevated: exit 0, interactive, running" ("0|" + $inter + "|Running") ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), $script:store.State)
+  Check "-Join -Unattended:false: stopped, registered, started" "task:disable|task:stop|--terminate p2pc-node|task:register|task:start" ($script:wslCalls -join "|")
+
+  # -Unattended alone: the mode of a joined node is switched, and the node restarted under it
+  Set-FakeTask $false "Running"
+  $script:UnattendedWanted = $true
+  Invoke-SwitchSafely
+  Check "-Unattended alone: exit 0" 0 $script:ExitCode
+  Check "-Unattended alone: now unattended (AC-1)" $s4u (Get-FakeMode)
+  Check "-Unattended alone: stopped, registered disabled, enabled and started" "task:disable|task:stop|--terminate p2pc-node|task:register|task:enable|task:start" ($script:wslCalls -join "|")
+  Check "-Unattended alone: running" "Running" $script:store.State
+  Check "-Unattended alone: it says the node now runs with nobody signed in" 1 @($script:logged | Where-Object { $_.StartsWith("OK:") -and $_.Contains("nobody is signed in") -and $_.Contains("no password") }).Count
+  Check "-Unattended alone: it waited for the agent to connect since the start" 1 @($script:logged | Where-Object { $_.StartsWith("INFO: Connection:") }).Count
+  # again: nothing to change, nothing touched
+  $script:wslCalls = @(); $script:mutations = @(); $script:logged = @(); $script:ExitCode = 0
+  $before = Export-ScheduledTask -TaskName "P2PC node" -TaskPath "\"
+  Invoke-SwitchSafely
+  Check "-Unattended again: exit 0" 0 $script:ExitCode
+  Check "-Unattended again: nothing touched" "0|0" ("{0}|{1}" -f @($script:mutations).Count, @($script:wslCalls).Count)
+  Check "-Unattended again: the task is exactly as before" $before (Export-ScheduledTask -TaskName "P2PC node" -TaskPath "\")
+  Check "-Unattended again: it says there is nothing to change" 1 @($script:logged | Where-Object { $_.StartsWith("OK:") -and $_.Contains("already") }).Count
+  # and back, which needs no elevation
+  $script:UnattendedWanted = $false; $script:elevated = $false; $script:wslCalls = @(); $script:elevationAsked = 0
+  Invoke-SwitchSafely
+  $script:elevated = $true
+  Check "-Unattended:false: exit 0, interactive again, running" ("0|" + $inter + "|Running") ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), $script:store.State)
+  Check "-Unattended:false: elevation is never asked" 0 $script:elevationAsked
+  # a node stopped with -Stop stays stopped: the mode changes, the task stays disabled, nothing is started
+  Set-FakeTask $false "Disabled"
+  $script:UnattendedWanted = $true
+  Invoke-SwitchSafely
+  Check "-Unattended on a stopped node: exit 0, unattended, still disabled" ("0|" + $s4u + "|Disabled") ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), $script:store.State)
+  Check "-Unattended on a stopped node: nothing started, the node not terminated again" 0 @($script:wslCalls | Where-Object { $_ -eq "task:start" -or $_ -eq "task:enable" -or $_.Contains("--terminate") }).Count
+  Check "-Unattended on a stopped node: it says it stays stopped until -Start" 1 @($script:logged | Where-Object { $_.StartsWith("WARN:") -and $_.Contains("stays stopped") -and $_.Contains("-Start") }).Count
+  # a node that stopped for good, whose disable failed (the task still Ready): the stop record decides, it stays off
+  Set-FakeTask $false "Ready"
+  Write-StopRecord 7
+  $script:UnattendedWanted = $true
+  Invoke-SwitchSafely
+  Check "-Unattended after a terminal stop: exit 0, unattended, disabled" ("0|" + $s4u + "|Disabled") ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), $script:store.State)
+  Check "-Unattended after a terminal stop: nothing started" 0 @($script:wslCalls | Where-Object { $_ -eq "task:start" }).Count
+  Check "-Unattended after a terminal stop: the record stays" $true (Test-Path -LiteralPath (Get-NodeStopRecordPath))
+  Remove-StopRecord
+  # no task registered: nothing to switch, and it says to join
+  Set-FakeTask $false "Ready"
+  $script:store = $null
+  $script:UnattendedWanted = $true
+  Invoke-SwitchSafely
+  Check "-Unattended with no task: exit 35, nothing registered" "35|none|0" ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), @($script:mutations).Count)
+  Check "-Unattended with no task: it points at -Join -Unattended" 1 @($script:logged | Where-Object { $_.Contains(".\install.ps1 -Join -Unattended") }).Count
+  # Windows refuses the new registration: the task keeps its mode, runs again, and the run fails with 35
+  Set-FakeTask $false "Running"
+  $script:UnattendedWanted = $true
+  $script:registerThrows = "Access is denied (stub register)"
+  Invoke-SwitchSafely
+  $script:registerThrows = $null
+  Check "-Unattended, registration refused: exit 35, still interactive, running again" ("35|" + $inter + "|Running") ("{0}|{1}|{2}" -f $script:ExitCode, (Get-FakeMode), $script:store.State)
+  Check "-Unattended, registration refused: the error says it keeps its previous mode" 1 @($script:logged | Where-Object { $_.StartsWith("ERROR:") -and $_.Contains("previous") }).Count
+
+  # AC-3: without elevation, -Unattended (alone, with -Join, -Join -Force, or kept by -Join) exits 39 with one line, and
+  # the task is exactly as before: the same export, no call that changes it, the node not stopped, the token not used.
+  foreach ($case in @("alone", "join", "join with a token", "join -Force", "join, the mode kept")) {
+      Set-FakeTask ($case -eq "join, the mode kept") "Running"
+      if ($case -ne "join, the mode kept") { $script:UnattendedWanted = $true }
+      if ($case -eq "join with a token") { $script:enrolled = $false; $script:PipedInput = @($fakeToken) }
+      if ($case -eq "join -Force") { $script:PipedInput = @($fakeToken); $Force = [switch]$true }
+      $script:elevated = $false
+      $before = Export-ScheduledTask -TaskName "P2PC node" -TaskPath "\"
+      if ($case -eq "alone") { Invoke-SwitchSafely } else { Invoke-JoinSafely }
+      $after = Export-ScheduledTask -TaskName "P2PC node" -TaskPath "\"
+      $script:elevated = $true; $Force = [switch]$false
+      Check ("not elevated, " + $case + ": exit 39") 39 $script:ExitCode
+      Check ("not elevated, " + $case + ": the task is exactly as before (Export-ScheduledTask, AC-3)") $before $after
+      Check ("not elevated, " + $case + ": no call changed the task") 0 @($script:mutations).Count
+      Check ("not elevated, " + $case + ": the node was not stopped, and no token was read or used") "0|True" ("{0}|{1}" -f @($script:wslCalls).Count, ($null -eq $script:readHostSecure -and $null -eq $script:joinSecret))
+      Check ("not elevated, " + $case + ": one line, an error that names elevation") "1|1" ("{0}|{1}" -f @($script:logged).Count, @($script:logged | Where-Object { $_.StartsWith("ERROR:") -and $_.Contains("elevated") }).Count)
+  }
+  Check "not elevated, the mode kept: the line says how to switch back" 1 @($script:logged | Where-Object { $_.Contains("-Unattended:") }).Count
+
+  # -Status: "Runs when nobody is signed in: yes|no", from the registered principal (AC-4)
+  Set-FakeTask $true "Running"
+  Invoke-StatusAction
+  Check "-Status, unattended: Runs when nobody is signed in: yes (AC-4)" 1 @($script:logged | Where-Object { $_ -eq "INFO: Runs when nobody is signed in: yes" }).Count
+  Check "-Status, unattended: right after the task line" $true (($script:logged[0]).Contains("Scheduled Task") -and $script:logged[1] -eq "INFO: Runs when nobody is signed in: yes")
+  Check "-Status, unattended: no mode warning" 0 @($script:logged | Where-Object { $_.Contains("do not match") }).Count
+  Check "-Status: it changes nothing" 0 @($script:mutations).Count
+  Set-FakeTask $false "Running"
+  Invoke-StatusAction
+  Check "-Status, interactive: Runs when nobody is signed in: no (AC-4)" 1 @($script:logged | Where-Object { $_ -eq "INFO: Runs when nobody is signed in: no" }).Count
+  Check "-Status, interactive: no mode warning" 0 @($script:logged | Where-Object { $_.Contains("do not match") }).Count
+  # an interactive task with the 5-minute trigger alone (Windows refused the sign-in trigger) is what -Join registers
+  Set-FakeTask $false "Running"
+  $script:store = $null
+  Register-NodeTaskWithTriggers -Kinds @("Every5Minutes")
+  $script:store.State = "Running"
+  $script:logged = @()
+  Invoke-StatusAction
+  Check "-Status, interactive with the 5-minute trigger alone: current, no mode warning" "True|0" ("{0}|{1}" -f (& $strictCurrent $false), @($script:logged | Where-Object { $_.Contains("do not match") }).Count)
+  # an S4U task with a sign-in trigger is not what -Unattended registers: not current, and -Status says what to run
+  $script:store = $null
+  Register-NodeTaskWithTriggers -Kinds @("Every5Minutes", "AtLogOn") -Unattended
+  $script:store.State = "Running"
+  $script:logged = @()
+  Invoke-StatusAction
+  Check "an S4U task with a sign-in trigger: not current" $false (& $strictCurrent $true)
+  Check "-Status, an S4U task with a sign-in trigger: yes, and a warning with what to run" "1|1" ("{0}|{1}" -f @($script:logged | Where-Object { $_ -eq "INFO: Runs when nobody is signed in: yes" }).Count, @($script:logged | Where-Object { $_.StartsWith("WARN:") -and $_.Contains("do not match") -and $_.Contains("-Join") }).Count)
+  # a task raised to Highest by hand is not current either
+  Set-FakeTask $true "Running"
+  $script:store.Principal.RunLevel = "Highest"
+  Check "an S4U task that runs elevated (Highest): not current" $false (& $strictCurrent $true)
+  # the action of an older install.ps1: not current, whatever the mode
+  Set-FakeTask $true "Running"
+  $script:store.Actions[0].Arguments = $oldArgs
+  Check "an S4U task with an older action: not current" $false (& $strictCurrent $true)
+  $script:store = $null
+  Check "no task: neither current nor not" $null (Test-NodeTaskCurrent -Unattended $true)
+  Invoke-StatusAction
+  Check "-Status, no task: Runs when nobody is signed in: no" 1 @($script:logged | Where-Object { $_ -eq "INFO: Runs when nobody is signed in: no" }).Count
+
   if ($fail -gt 0) { Write-Host ("test-install-ps1: {0} of {1} assertions FAILED" -f $fail, $n); exit 1 }
   Write-Host ("test-install-ps1: {0} assertions passed" -f $n)
 ' >"$unit_ps1"
@@ -1581,8 +1921,26 @@ if [[ "$out" != *"-Force"* ]]; then
   echo "FAIL: a confirmation with stdin redirected: the message does not point at -Force: $out" >&2
   child_fail=1
 fi
+# FL-07: -Unattended goes with -Join, or alone on a joined PC. With anything else it is a usage error (exit 2) before
+# anything runs (no WSL, no Task Scheduler: neither exists here, so reaching them would fail with another code).
+unattended_cases=0
+for combo in -Status -Stop -Start -Upgrade -Uninstall -CheckOnly -Force "-Tar x.tar.gz"; do
+  # shellcheck disable=SC2086  # "-Tar x.tar.gz" is two arguments on purpose
+  out="$(LOCALAPPDATA="$scratch/la-unattended" pwsh -NoProfile -NonInteractive -File "$ps1" -Unattended $combo </dev/null 2>&1)"
+  rc=$?
+  if [[ "$rc" != 2 ]]; then
+    echo "FAIL: -Unattended $combo: want exit 2, got $rc: $out" >&2
+    child_fail=1
+  fi
+  if [[ "$out" != *"-Unattended"* ]]; then
+    echo "FAIL: -Unattended $combo: the message does not name -Unattended: $out" >&2
+    child_fail=1
+  fi
+  unattended_cases=$((unattended_cases + 1))
+done
 if ((child_fail)); then
   exit 1
 fi
 echo "test-install-ps1: a token on the command line is refused and never echoed (6 cases); an unanswerable prompt fails at once (1 case)"
+echo "test-install-ps1: -Unattended with another action is a usage error ($unattended_cases cases)"
 exit "$status"

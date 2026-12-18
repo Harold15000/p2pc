@@ -10,6 +10,8 @@
   Install   :  .\install.ps1 -Tar .\p2pc-node-0.2.2.tar.gz
   Join      :  .\install.ps1 -Join [-Force]          then paste the join token when asked (the input is hidden)
                Get-Content .\token.txt | .\install.ps1 -Join      the token from the pipeline instead
+  Unattended:  .\install.ps1 -Join -Unattended      or, on a joined PC,   .\install.ps1 -Unattended   (elevated)
+               .\install.ps1 -Unattended:$false     back to running only while you are signed in
   Status    :  .\install.ps1 -Status
   Stop/Start:  .\install.ps1 -Stop    |    .\install.ps1 -Start
   Upgrade   :  .\install.ps1 -Upgrade -Tar .\p2pc-node-0.3.0.tar.gz
@@ -47,6 +49,18 @@
   -Uninstall stops and removes the task before it unregisters the distro (and removes it even when the distro is
   gone); -Upgrade disables and stops it, upgrades, registers it again (disabled: an older install.ps1's task gets the
   wrapper), and enables and starts it again unless it was disabled before.
+
+  -Unattended (FL-07) is for a PC nobody signs in to (a tower, a lab box): after a reboot, a Windows Update one included,
+  the node starts with nobody signed in. It registers the same task (same name, action, wrapper, settings and rights)
+  with the principal  -UserId <you> -LogonType S4U -RunLevel Limited  (as you, never elevated, never SYSTEM, and no
+  password is stored: S4U has no network credentials, which the node does not need) and the triggers at startup and
+  every 5 minutes; there is no sign-in trigger (the watchdog and IgnoreNew cover a sign-in). Windows lets only an
+  elevated PowerShell register an S4U task: without one, -Unattended stops with exit 39 before anything is touched.
+  It does not sign anybody in, and the desktop app is not started, so the agent follows the WSL VM's memory alone (H2
+  spec 8.10, "host report stale"). The mode is kept: a later -Join, -Join -Force or -Upgrade registers the task again in
+  the mode it has (read from the registered principal: S4U or not). -Unattended alone switches a joined PC's mode and
+  restarts its node under the new principal (a node stopped with -Stop, or for good, stays stopped);
+  -Unattended:$false switches back (no elevation needed). -Status says "Runs when nobody is signed in: yes|no".
 
   -Upgrade keeps the agent's identity AND its enrollment: all mutable node state lives in /var/lib/p2pc, the agent's
   config included (/var/lib/p2pc/agent.toml, named by P2PC_AGENT_CONFIG; images up to 0.2.1 kept it in
@@ -99,6 +113,8 @@
     37  -Uninstall: the Scheduled Task could not be removed (the distro was NOT touched)
     38  -Upgrade: the node did not come back enrolled (no [server] in /var/lib/p2pc/agent.toml after the restore, or the
         agent stopped with exit 8 or 7): it says what to run
+    39  -Unattended, or -Join on a node whose task runs unattended: this PowerShell is not elevated, and only an elevated
+        one may register a task that runs when nobody is signed in (S4U). Nothing was touched.
 
 .PARAMETER Tar
   The image: p2pc-node-<version>.tar.gz.
@@ -109,8 +125,13 @@
 .PARAMETER Join
   Enroll the node (the token is asked for, hidden, or read from the pipeline: never a parameter), then register and
   start the Scheduled Task "P2PC node" that keeps the agent running. Rerun it to re-register the task.
+.PARAMETER Unattended
+  With -Join, or alone on a joined PC: the Scheduled Task runs whether you are signed in or not (S4U, no password
+  stored), at startup and every 5 minutes. Needs an elevated PowerShell. -Unattended:$false switches back to running
+  only while you are signed in. Without the switch, -Join and -Upgrade keep the mode the task has.
 .PARAMETER Status
-  Show the Scheduled Task's state, `p2pc-agent status` and p2pc-node-run's status (/var/lib/p2pc/node-run.status).
+  Show the Scheduled Task's state, whether it runs when nobody is signed in, `p2pc-agent status` and p2pc-node-run's
+  status (/var/lib/p2pc/node-run.status).
 .PARAMETER Stop
   Take the node offline: disable and stop the Scheduled Task, then terminate the distro. It stays offline (no start at
   sign-in or from the 5-minute trigger) until -Start.
@@ -141,6 +162,7 @@ param(
     [switch]$Upgrade,
     [switch]$Uninstall,
     [switch]$Join,
+    [switch]$Unattended,
     [switch]$Status,
     [switch]$Stop,
     [switch]$Start,
@@ -940,6 +962,8 @@ function Invoke-UpgradeAction {
     # image is meant to fix; after 7, 8 or an unknown code it stays off until -Join -Force with a new token (spec 9.0),
     # even when its task is still Ready because the disable failed.
     $taskRegistered = Test-NodeTaskRegistered
+    # The task's mode (FL-07), read before anything is touched: it is registered again in that mode, never in another.
+    $taskUnattended = ($taskRegistered -and ($true -eq (Test-NodeTaskUnattended)))
     $taskWasEnabled = $false
     $stop = Read-NodeStopRecord
     if ($taskRegistered) {
@@ -965,7 +989,9 @@ function Invoke-UpgradeAction {
             # (T14b2 real run 4, W1c: an upgraded node kept round 1's action, and a terminal exit never disabled it). It is
             # registered DISABLED (a new registration is enabled, and its triggers could start the node at once); what
             # follows enables it again or leaves it off, as before the upgrade. A failure only warns: the old task stays.
-            $null = Register-NodeTask -Disabled -WarnOnFailure
+            # In its mode: an unattended node stays unattended (from a PowerShell that is not elevated it cannot be
+            # registered again, so it keeps its previous definition, with a warning), an interactive one interactive.
+            $null = Register-NodeTask -Disabled -WarnOnFailure -Unattended $taskUnattended
         }
         if ($taskRegistered -and -not $taskWasEnabled -and $null -ne $stop) {
             Disable-NodeTask   # again: it must stay off even if Windows ignored the disabled setting
@@ -1338,7 +1364,11 @@ function Get-NodeTaskDefinition {
 # Get-NodeTaskTriggerKinds: the triggers the task gets (spec 9.0, corrected in d0a9ec3): the 5-minute repetition and the
 # logon trigger FOR THIS USER, always, elevated or not. A Limited, medium-integrity token registers a per-user logon
 # trigger fine (measured); Windows refuses only a logon trigger for any user, which P2PC never asks for.
+# -Unattended (FL-07): the 5-minute repetition and at startup, and no logon trigger: nobody signs in on such a PC, and
+# when somebody does, the watchdog (IgnoreNew) already covers it.
 function Get-NodeTaskTriggerKinds {
+    param([bool]$Unattended = $false)
+    if ($Unattended) { return @('Every5Minutes', 'AtStartup') }
     return @('Every5Minutes', 'AtLogOn')
 }
 
@@ -1507,11 +1537,12 @@ function Test-AccessDenied {
     return ($e.Message -match 'Access is denied|0x80070005|0x80041003')
 }
 
-# Register-NodeTaskWithTriggers <kinds> [-Disabled]: writes the wrapper, then creates or replaces (idempotent) the task
-# with those triggers, and gives the user full control of it (Set-NodeTaskRights). -Disabled registers it disabled, so
-# that no trigger can start it before the caller decides (-Upgrade). Throws when the registration fails.
+# Register-NodeTaskWithTriggers <kinds> [-Disabled] [-Unattended]: writes the wrapper, then creates or replaces
+# (idempotent) the task with those triggers, and gives the user full control of it (Set-NodeTaskRights). -Disabled
+# registers it disabled, so that no trigger can start it before the caller decides (-Upgrade). -Unattended registers the
+# S4U principal instead of the interactive one: everything else is the same. Throws when the registration fails.
 function Register-NodeTaskWithTriggers {
-    param([string[]]$Kinds, [switch]$Disabled)
+    param([string[]]$Kinds, [switch]$Disabled, [switch]$Unattended)
     $null = Write-NodeTaskWrapper
     $d = Get-NodeTaskDefinition
     $user = Get-CurrentUserName
@@ -1519,15 +1550,26 @@ function Register-NodeTaskWithTriggers {
     foreach ($k in $Kinds) {
         if ($k -eq 'AtLogOn') {
             $triggers += New-ScheduledTaskTrigger -AtLogOn -User $user
-        } else {
+        } elseif ($k -eq 'AtStartup') {
+            $triggers += New-ScheduledTaskTrigger -AtStartup
+        } elseif ($k -eq 'Every5Minutes') {
             $t = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $d.RepeatMinutes)
             # No RepetitionDuration: an empty duration repeats with no end.
             $t.Repetition.Duration = ''
             $triggers += $t
+        } else {
+            throw ('Unknown trigger kind for the Scheduled Task: {0}' -f $k)
         }
     }
     $action = New-ScheduledTaskAction -Execute $d.Execute -Argument $d.Argument
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $d.RunLevel
+    if ($Unattended) {
+        # S4U ("run whether the user is logged on or not", "do not store password"): the task runs as this user, with
+        # nobody signed in, from session 0, and no password is stored. Its token has no network credentials, which the
+        # node does not need (WSL's network is the VM's own). WSL 2.0.2 and later runs for a regular user there.
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel $d.RunLevel
+    } else {
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $d.RunLevel
+    }
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit $d.ExecutionTimeLimit -RestartCount $d.RestartCount -RestartInterval (New-TimeSpan -Minutes $d.RestartIntervalMinutes) -MultipleInstances $d.MultipleInstances -StartWhenAvailable -Disable:$Disabled
     # New-ScheduledTask returns a CIM MSFT_ScheduledTask (Actions, Principal, Settings, Triggers, Description): it has
     # no RegistrationInfo, so the security descriptor cannot ride along with it (T14b2 real run 4: every registration
@@ -1564,8 +1606,11 @@ function Set-NodeTaskSddl {
 # starts within 5 minutes of signing in. Never falls back to anything else. Returns the trigger kinds it registered.
 # -Disabled registers it disabled. When even that fails: exit 35, or with -WarnOnFailure (-Upgrade, where the task
 # already exists) a warning that it keeps its previous definition, and $null.
+# -Unattended $true (FL-07): the S4U task instead (Register-UnattendedNodeTask), with no fallback. The callers pass the
+# mode the task must keep (Get-WantedUnattended), so no re-registration ever changes it by itself.
 function Register-NodeTask {
-    param([switch]$Disabled, [switch]$WarnOnFailure)
+    param([switch]$Disabled, [switch]$WarnOnFailure, [bool]$Unattended = $false)
+    if ($Unattended) { return (Register-UnattendedNodeTask -Disabled:$Disabled -WarnOnFailure:$WarnOnFailure) }
     $kinds = Get-NodeTaskTriggerKinds
     try {
         Register-NodeTaskWithTriggers -Kinds $kinds -Disabled:$Disabled
@@ -1594,6 +1639,115 @@ function Register-NodeTask {
     }
     Write-Log ("Scheduled Task '{0}' registered: every 5 minutes (a watchdog: it does nothing while the node runs), no time limit, restart on failure, allowed on battery." -f $TaskName) 'OK'
     Write-Log (Get-TimeTriggerOnlyAdvice) 'WARN'
+    return $kinds
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# -Unattended (FL-07): the same task, run whether the user is signed in or not (S4U), at startup and every 5 minutes
+# ---------------------------------------------------------------------------------------------------------------
+# Test-Elevated: this PowerShell runs elevated (an administrator's full token). Only the S4U principal of -Unattended
+# needs it: Windows lets only an elevated session register a task that runs when nobody is signed in. The interactive
+# task never asks (its sign-in trigger is registered by a normal user too).
+function Test-Elevated {
+    $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Test-NodeTaskUnattended: $true when the registered task's principal is S4U (it runs when nobody is signed in), $false
+# for any other principal, $null when no task is registered.
+function Test-NodeTaskUnattended {
+    $t = Get-NodeTask
+    if (-not $t) { return $null }
+    return ($null -ne $t.Principal -and [string]$t.Principal.LogonType -eq 'S4U')
+}
+
+# Get-WantedUnattended: the mode the task must have: the one asked for (-Unattended or -Unattended:$false), else the one
+# the registered task has now (so -Join and -Upgrade keep it, both ways), else interactive.
+function Get-WantedUnattended {
+    if ($null -ne $script:UnattendedWanted) { return [bool]$script:UnattendedWanted }
+    return ($true -eq (Test-NodeTaskUnattended))
+}
+
+# Assert-NodeTaskModeAllowed <unattended>: stops with exit 39, in one line and before anything is touched, when the task
+# must be registered unattended and this PowerShell is not elevated. The interactive mode needs nothing.
+function Assert-NodeTaskModeAllowed {
+    param([bool]$Unattended)
+    if (-not $Unattended) { return }
+    if (Test-Elevated) { return }
+    if ($null -ne $script:UnattendedWanted) {
+        Fail 39 'Running the node when nobody is signed in (-Unattended) needs an elevated PowerShell (Run as administrator). Nothing was changed.'
+    }
+    Fail 39 'This node''s task runs when nobody is signed in: registering it again needs an elevated PowerShell (Run as administrator), or add -Unattended:$false to switch it back. Nothing was changed.'
+}
+
+# Get-NodeTaskRegisteredTriggerKinds <task>: the kinds of the registered task's triggers, in the words of
+# Get-NodeTaskTriggerKinds (a trigger of any other kind, or a time trigger that does not repeat every 5 minutes, is
+# 'Other'). A trigger's kind is its CIM class.
+function Get-NodeTaskRegisteredTriggerKinds {
+    param($Task)
+    $every = 'PT{0}M' -f (Get-NodeTaskDefinition).RepeatMinutes
+    $kinds = @()
+    foreach ($tr in @($Task.Triggers)) {
+        if ($null -eq $tr) { $kinds += 'Other' }
+        elseif ($tr.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger') { $kinds += 'AtLogOn' }
+        elseif ($tr.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger') { $kinds += 'AtStartup' }
+        elseif ($tr.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' -and $null -ne $tr.Repetition -and [string]$tr.Repetition.Interval -eq $every) { $kinds += 'Every5Minutes' }
+        else { $kinds += 'Other' }
+    }
+    return $kinds
+}
+
+# Test-NodeTaskModeCurrent <unattended>: $true when the registered task has that mode's principal (S4U or Interactive,
+# RunLevel Limited) and that mode's triggers (for the interactive mode, the 5-minute trigger alone is the fallback of
+# Register-NodeTask and counts too); $false otherwise; $null when no task is registered.
+function Test-NodeTaskModeCurrent {
+    param([bool]$Unattended)
+    $t = Get-NodeTask
+    if (-not $t) { return $null }
+    $p = $t.Principal
+    if ($null -eq $p) { return $false }
+    $logon = 'Interactive'
+    if ($Unattended) { $logon = 'S4U' }
+    if ([string]$p.LogonType -ne $logon -or [string]$p.RunLevel -ne (Get-NodeTaskDefinition).RunLevel) { return $false }
+    $have = (@(Get-NodeTaskRegisteredTriggerKinds $t) | Sort-Object) -join ','
+    $allowed = @((@(Get-NodeTaskTriggerKinds -Unattended $Unattended) | Sort-Object) -join ',')
+    if (-not $Unattended) { $allowed += 'Every5Minutes' }
+    return ($allowed -contains $have)
+}
+
+# Test-NodeTaskCurrent <unattended>: the registered task is what this install.ps1 registers for that mode: its action
+# (Test-NodeTaskActionCurrent) and its principal and triggers (Test-NodeTaskModeCurrent). $null when there is no task.
+function Test-NodeTaskCurrent {
+    param([bool]$Unattended)
+    $action = Test-NodeTaskActionCurrent
+    if ($null -eq $action) { return $null }
+    return ($action -and ($true -eq (Test-NodeTaskModeCurrent -Unattended $Unattended)))
+}
+
+# Register-UnattendedNodeTask [-Disabled] [-WarnOnFailure]: the S4U task, at startup and every 5 minutes. Only from an
+# elevated PowerShell: otherwise exit 39 before Windows is asked, or with -WarnOnFailure (-Upgrade) a warning that the
+# task keeps its previous definition, and $null. No fallback: a time trigger alone, or an interactive principal, would be
+# another mode; a refusal is exit 35, or that warning. Returns the trigger kinds it registered.
+function Register-UnattendedNodeTask {
+    param([switch]$Disabled, [switch]$WarnOnFailure)
+    $kinds = Get-NodeTaskTriggerKinds -Unattended $true
+    if (-not (Test-Elevated)) {
+        if ($WarnOnFailure) {
+            Write-Log ("The Scheduled Task '{0}' runs when nobody is signed in, and only an elevated PowerShell may register it again: it keeps its previous definition." -f $TaskName) 'WARN'
+            return $null
+        }
+        Assert-NodeTaskModeAllowed -Unattended $true
+    }
+    try {
+        Register-NodeTaskWithTriggers -Kinds $kinds -Disabled:$Disabled -Unattended
+    } catch {
+        if ($WarnOnFailure) {
+            Write-Log ("Could not register the Scheduled Task '{0}' again ({1}): it keeps its previous definition." -f $TaskName, $_.Exception.Message) 'WARN'
+            return $null
+        }
+        Fail 35 ("Could not register the Scheduled Task '{0}' to run when nobody is signed in: {1}" -f $TaskName, $_.Exception.Message)
+    }
+    Write-Log ("Scheduled Task '{0}' registered to run also when nobody is signed in, as you (S4U: never elevated, no password stored): at startup and every 5 minutes (a watchdog: it does nothing while the node runs), no time limit, restart on failure, allowed on battery." -f $TaskName) 'OK'
     return $kinds
 }
 
@@ -1894,6 +2048,10 @@ function Invoke-JoinAction {
     if (-not (Test-DistroExists)) {
         Fail 31 ("{0} is not installed." -f $DistroName) @('Install it first:   .\install.ps1 -Tar <image>')
     }
+    # The task's mode (FL-07): the one asked for, else the one it has. An unattended task needs an elevated PowerShell:
+    # checked here, before the token is read and before a running node is touched (exit 39).
+    $unattended = Get-WantedUnattended
+    Assert-NodeTaskModeAllowed -Unattended $unattended
     foreach ($bin in @($AgentPath, $ShimPath)) {
         $probe = Invoke-InDistro @('/usr/bin/test', '-x', $bin)
         if ($probe.ExitCode -ne 0) {
@@ -1966,7 +2124,14 @@ function Invoke-JoinAction {
     $runningBefore = ((Get-NodeTaskState) -eq 'Running')
     # Started again on purpose: a terminal stop from before is forgotten (the wrapper's record and the runner's).
     if ($null -ne $stop) { Clear-NodeStop }
-    $null = Register-NodeTask
+    # A change of mode (-Unattended, -Unattended:$false): a running node is stopped first, so that it starts again under
+    # the new principal (a running instance would otherwise go on under the old one).
+    $taskUnattended = Test-NodeTaskUnattended
+    if ($runningBefore -and $null -ne $taskUnattended -and $taskUnattended -ne $unattended) {
+        Suspend-NodeTask
+        $runningBefore = $false
+    }
+    $null = Register-NodeTask -Unattended $unattended
     $startedAt = Get-DistroNow
     if (-not (Start-NodeTask)) { Fail 35 ("The Scheduled Task '{0}' could not be started." -f $TaskName) }
     $notBefore = $null
@@ -1981,6 +2146,11 @@ function Invoke-StatusAction {
     Test-Wsl
     if (-not (Test-DistroExists)) { Fail 31 ("{0} is not installed." -f $DistroName) }
     Write-Log ("Scheduled Task '{0}': {1}" -f $TaskName, (Get-NodeTaskInfoText))
+    # FL-07: from the registered principal (S4U: it runs when nobody is signed in).
+    $taskUnattended = Test-NodeTaskUnattended
+    $yesNo = 'no'
+    if ($true -eq $taskUnattended) { $yesNo = 'yes' }
+    Write-Log ("Runs when nobody is signed in: {0}" -f $yesNo)
     if (-not (Test-NewConfigLayout)) {
         Write-Log 'This image is older than 0.2.2: its agent config is /etc/p2pc/agent.toml, which an upgrade does not carry over by itself; -Upgrade to 0.2.2 or newer moves it into /var/lib/p2pc.' 'WARN'
     }
@@ -2012,6 +2182,11 @@ function Invoke-StatusAction {
         Write-Log ("The Scheduled Task '{0}' does not run {1} (it was registered by an older install.ps1, or the file is missing): after a terminal exit it would not stop the node for good." -f $TaskName, (Get-NodeTaskWrapperPath)) 'WARN'
         Write-Log '  Register it again (this starts the node):   .\install.ps1 -Join' 'WARN'
     }
+    # A principal or triggers that are not what this install.ps1 registers for that mode (an S4U task with a sign-in
+    # trigger, a task raised to Highest by hand): -Join registers it again, in the same mode.
+    if ($null -ne $taskUnattended -and $false -eq (Test-NodeTaskModeCurrent -Unattended $taskUnattended)) {
+        Write-Log ("The Scheduled Task '{0}' has a principal or triggers that do not match its mode (runs when nobody is signed in: {1}). Register it again (this starts the node):   .\install.ps1 -Join" -f $TaskName, $yesNo) 'WARN'
+    }
     # An orphan: the agent runs but the task does not, so nothing supervises it and stopping the task does not stop it
     # (Stop-ScheduledTask kills conhost but not its wsl.exe: T14b2 real run, W5).
     $state = Get-NodeTaskState
@@ -2034,7 +2209,51 @@ function Invoke-StopAction {
         Write-Log ("The Scheduled Task '{0}' is not registered; stopping the distro only." -f $TaskName) 'WARN'
         $null = Invoke-Wsl @('--terminate', $DistroName)
     }
-    Write-Log ("Stopped: the node is offline. The task '{0}' stays disabled (no start at sign-in, none from its 5-minute trigger) until:   .\install.ps1 -Start" -f $TaskName) 'OK'
+    Write-Log ("Stopped: the node is offline. The task '{0}' stays disabled (no start at sign-in or at startup, none from its 5-minute trigger) until:   .\install.ps1 -Start" -f $TaskName) 'OK'
+}
+
+# -Unattended alone (FL-07): switch the mode of a joined PC's task, -Unattended to run when nobody is signed in,
+# -Unattended:$false back to only while you are signed in. Refused before anything is touched when the new mode needs
+# elevation (exit 39). A running node is stopped, the task registered again (disabled) in the new mode, then enabled and
+# started, and only a connection made since that start counts. A node that was stopped (-Stop, or for good: the stop
+# record decides, as for -Upgrade) gets the new mode and stays stopped. When Windows refuses the new registration the
+# task keeps its previous mode, is started again if it ran, and the run fails with 35.
+function Invoke-UnattendedAction {
+    Test-Wsl
+    if (-not (Test-DistroExists)) { Fail 31 ("{0} is not installed." -f $DistroName) }
+    $want = [bool]$script:UnattendedWanted
+    $wanted = '-Unattended'
+    if (-not $want) { $wanted = '-Unattended:$false' }
+    if (-not (Test-NodeTaskRegistered)) {
+        Fail 35 ("The Scheduled Task '{0}' is not registered, so there is no mode to switch." -f $TaskName) @(('Join this PC (in that mode):   .\install.ps1 -Join {0}' -f $wanted))
+    }
+    Assert-NodeTaskModeAllowed -Unattended $want
+    $how = 'only while you are signed in'
+    if ($want) { $how = 'also when nobody is signed in' }
+    if ($true -eq (Test-NodeTaskCurrent -Unattended $want)) {
+        Write-Log ("The Scheduled Task '{0}' already runs {1}: nothing to change." -f $TaskName, $how) 'OK'
+        return
+    }
+    $stop = Read-NodeStopRecord
+    $wasEnabled = ($null -eq $stop -and (Get-NodeTaskState) -ne 'Disabled')
+    if ($wasEnabled) { Suspend-NodeTask }
+    $kinds = Register-NodeTask -Disabled -WarnOnFailure -Unattended $want
+    if ($null -eq $kinds) {
+        $after = 'It stays stopped, as it was.'
+        if ($wasEnabled -and (Resume-NodeTask)) { $after = 'It was started again.' }
+        Fail 35 ("The Scheduled Task '{0}' could not be registered to run {1}: it keeps its previous mode. {2}" -f $TaskName, $how, $after)
+    }
+    if (-not $wasEnabled) {
+        Disable-NodeTask   # again: it must stay off even if Windows ignored the disabled setting
+        Write-Log ("The node was stopped, so it stays stopped; the Scheduled Task '{0}' now runs {1} once started:   .\install.ps1 -Start" -f $TaskName, $how) 'WARN'
+        return
+    }
+    $startedAt = Get-DistroNow
+    if (-not (Resume-NodeTask)) { Fail 35 ("The Scheduled Task '{0}' could not be enabled or started." -f $TaskName) }
+    $back = '-Unattended'
+    if ($want) { $back = '-Unattended:$false' }
+    Write-Log ("The node now runs {0}. To switch back:   .\install.ps1 {1}" -f $how, $back) 'OK'
+    $null = Wait-NodeConnected -NotBefore $startedAt -FailIfTaskStopped $true
 }
 
 function Invoke-StartAction {
@@ -2090,6 +2309,11 @@ function Main {
         if (@($script:ExtraArgs).Count -gt 0) { Fail 2 ('Unknown argument(s) (not shown). Never put the join token on the command line: run .\install.ps1 -Join and paste it when asked, or pipe it.') }
         $actions = @($Join, $Status, $Stop, $Start, $Upgrade, $Uninstall) | Where-Object { $_ }
         if (@($actions).Count -gt 1) { Fail 2 'Run one action at a time: -Join, -Status, -Stop, -Start, -Upgrade or -Uninstall.' }
+        # -Unattended (FL-07) goes with -Join, or alone on a joined PC (it switches the mode); -Upgrade keeps the mode.
+        if ($null -ne $script:UnattendedWanted -and ($Status -or $Stop -or $Start -or $Upgrade -or $Uninstall -or $CheckOnly -or $Tar -or $Sha256Path)) {
+            Fail 2 '-Unattended goes with -Join, or alone on a joined PC to switch its mode (-Upgrade keeps the mode the task has).'
+        }
+        if ($null -ne $script:UnattendedWanted -and $Force -and -not $Join) { Fail 2 '-Force does not apply to -Unattended alone (only to -Join -Unattended).' }
         if (($Join -or $Status -or $Stop -or $Start) -and $CheckOnly) { Fail 2 '-CheckOnly goes with an install or -Upgrade only.' }
         if (($Join -or $Status -or $Stop -or $Start) -and ($Tar -or $Sha256Path)) {
             Fail 2 '-Join, -Status, -Stop and -Start take no image (and no value at all). Never put the join token on the command line (it is visible to other programs and kept in the history): run .\install.ps1 -Join and paste it when asked, or pipe it.'
@@ -2115,6 +2339,8 @@ function Main {
             Invoke-UninstallAction
         } elseif ($Upgrade) {
             Invoke-UpgradeAction $InstallDir
+        } elseif ($null -ne $script:UnattendedWanted) {
+            Invoke-UnattendedAction
         } else {
             Invoke-Install $InstallDir
         }
@@ -2138,4 +2364,8 @@ function Main {
 # not read: only -Join reads it (Read-JoinToken).
 $script:PipedInput = $input
 $script:ExtraArgs = @($args)
+# -Unattended as given (FL-07): $true, $false (-Unattended:$false) or $null when it was not given (the task keeps its
+# mode). Only a bound parameter tells "not given" apart from -Unattended:$false.
+$script:UnattendedWanted = $null
+if ($PSBoundParameters.ContainsKey('Unattended')) { $script:UnattendedWanted = [bool]$Unattended }
 if ($MyInvocation.InvocationName -ne '.') { Main }
