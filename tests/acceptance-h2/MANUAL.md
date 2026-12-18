@@ -610,6 +610,53 @@ Record as `AC-H2-14` / `fresh-tester`.
 | `questions` | Questions the tester had to ask | ≤ 0 |
 | `mismatches` | Places where the guide and the screen did not match (in the notes) | ≤ 0 |
 
+## AC-H2-17 · Live capacity on real nodes
+
+### AC-H2-17 · A balloon on the Windows side lowers the offer of the Windows test PC
+
+Record as `AC-H2-17` / `windows-balloon`.
+
+**Needs:** (b) the reference PC (Windows 11, NVIDIA GPU with at least 6 GiB of VRAM), set up as the hub (AC-H2-1), idle, the P2PC app running and "Only use memory this PC is not using" on; the admin CLI on the hub PC (see the notes); a stopwatch, and a screen recorder (on the phone: its built-in screen recording).
+
+1. On the hub PC, `p2pc --json machines` lists the PC: write down its `id`, `inventory.offered.memory_mb` and `inventory.memory_cap_mb`. `inventory.memory_limited_by` is present (the node follows its free memory).
+2. Start a job that runs there for 5 minutes: `p2pc --json run --detach --image docker.io/library/alpine:3.20 --mem 256M -- sleep 300`, and wait until `p2pc --json status <id>` shows `running`.
+3. In a PowerShell window on that PC, outside P2PC, take half of the offer: `$mib = <half of offered.memory_mb>; $held = 1..$mib | ForEach-Object { $b = New-Object byte[] 1MB; for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; ,$b }; Read-Host 'holding: press Enter to free'`. Start the stopwatch when it prints `holding`.
+4. On the hub PC run `p2pc --json machines show <id>` every 2 s. Stop the stopwatch when `inventory.offered.memory_mb` is lower than the value you wrote down; write down `inventory.memory_limited_by`.
+5. Submit a job that asks for the memory the PC offered before: `p2pc --json run --detach --image docker.io/library/alpine:3.20 --mem <the first offered.memory_mb>M -- true`. `p2pc --json status <id>` shows it `queued` with `reason_code` `node_memory_low`, or running on another node.
+6. Press Enter in the PowerShell window and start the stopwatch again. Stop it when `inventory.offered.memory_mb` is higher than the lowered value.
+7. The 5-minute job ends `succeeded` (`p2pc --json status <id>`).
+
+| Measure | What to write down | Passes when |
+|---|---|---|
+| `windows_fall_s` | From the balloon holding the memory to the lower offer | ≤ 15 s |
+| `windows_reason` | memory_limited_by was windows_free_memory | yes |
+| `windows_no_fit` | The job that no longer fit waited with node_memory_low, or ran elsewhere | yes |
+| `windows_rise_s` | From freeing the balloon to the higher offer | ≤ 45 s |
+| `windows_kept_running` | The job that ran there all along ended succeeded | yes |
+
+> Admin CLI on the hub PC: in PowerShell run `wsl.exe -d p2pc-node -u root --exec /usr/local/bin/p2pc-server keys recover --data-dir /var/lib/p2pc-server`. It prints a new admin key once: keep it out of the sheet and out of chats. Then, in the shell where you run `p2pc` (the Windows build, or the Linux build in another WSL distro), set `P2PC_SERVER=http://127.0.0.1:7477` and `P2PC_API_KEY` to that key. When the lab is done, `p2pc keys revoke <its id>` (`p2pc whoami` shows the id).
+
+### AC-H2-17 · A Windows laptop pauses on battery and shares again when plugged in
+
+Record as `AC-H2-17` / `laptop-battery`.
+
+**Needs:** (c) the second Windows 11 PC (the laptop), with P2PC installed, joined (AC-H2-2), plugged in, the P2PC app running; the admin CLI on the hub PC (see the notes); a stopwatch, and a screen recorder (on the phone: its built-in screen recording).
+
+1. On the hub PC, `p2pc --json machines show <the laptop's id>` shows `inventory.battery_paused` false.
+2. Start a job that runs on the laptop for 5 minutes (pause the other PCs first, or use `--node <id>`): `p2pc --json run --detach --image docker.io/library/alpine:3.20 --mem 256M -- sleep 300`; wait until it is `running`.
+3. Unplug the laptop and start the stopwatch. Run `p2pc --json machines show <id>` every 2 s; stop the stopwatch when `inventory.battery_paused` is true. `p2pc machines` shows the laptop as `online (paused: on battery)`.
+4. Submit `p2pc --json run --detach --node <id> --image docker.io/library/alpine:3.20 -- true`: `p2pc --json status <id>` shows it `queued` with `reason_code` `node_on_battery`. The 5-minute job is still `running`.
+5. Plug the laptop in and start the stopwatch again. Stop it when `inventory.battery_paused` is false. The queued job then runs, and the 5-minute job ends `succeeded`.
+
+| Measure | What to write down | Passes when |
+|---|---|---|
+| `battery_paused_s` | From unplugging to battery_paused true | ≤ 15 s |
+| `battery_waits` | The new job waited with node_on_battery and the running one kept running | yes |
+| `power_back_s` | From plugging in to battery_paused false | ≤ 75 s |
+| `battery_kept_running` | The job that ran there all along ended succeeded | yes |
+
+> Admin CLI on the hub PC: in PowerShell run `wsl.exe -d p2pc-node -u root --exec /usr/local/bin/p2pc-server keys recover --data-dir /var/lib/p2pc-server`. It prints a new admin key once: keep it out of the sheet and out of chats. Then, in the shell where you run `p2pc` (the Windows build, or the Linux build in another WSL distro), set `P2PC_SERVER=http://127.0.0.1:7477` and `P2PC_API_KEY` to that key. When the lab is done, `p2pc keys revoke <its id>` (`p2pc whoami` shows the id).
+
 ## E11-2b · E11 part 2b: the template service in the WSL2 distro
 
 ### E11-2b · The chat service in the distro: cached start, downloads through the proxy, ports only through the bridge

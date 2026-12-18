@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import types
@@ -765,8 +766,8 @@ class Registry(unittest.TestCase):
         cls.rows = h2criteria.spec_rows(cls.spec)
         cls.mods = h2criteria.load_all()
 
-    def test_the_spec_has_fifteen_criteria(self):
-        self.assertEqual([r.id for r in self.rows], [f"AC-H2-{n}" for n in range(1, 16)])
+    def test_the_spec_has_seventeen_criteria(self):
+        self.assertEqual([r.id for r in self.rows], [f"AC-H2-{n}" for n in range(1, 18)])
 
     def test_there_is_one_module_per_spec_row_and_one_for_e11_part_2b(self):
         self.assertEqual([m.ID for m in self.mods], [r.id for r in self.rows] + ["E11-2b"])
@@ -802,7 +803,7 @@ class Registry(unittest.TestCase):
         ids = [m.ID for m in self.mods]
         self.assertEqual(h2criteria.parse_only("AC-H2-7, ach2-11,ac-h2-07", ids), ["AC-H2-7", "AC-H2-11"])
         self.assertEqual(h2criteria.parse_only("e11-2b,AC-H2-1", ids), ["AC-H2-1", "E11-2b"])
-        for bad in ("AC-H2-16", "AC-7", "", "AC-H2-7,,AC-H2-8", "x"):
+        for bad in ("AC-H2-18", "AC-7", "", "AC-H2-7,,AC-H2-8", "x"):
             with self.assertRaises(ValueError, msg=bad):
                 h2criteria.parse_only(bad, ids)
 
@@ -1032,6 +1033,47 @@ class Runner(unittest.TestCase):
         code, _, _ = self._main([], [_mod("AC-H2-1", run)])
         self.assertEqual((code, seen["kvm_agent"]), (0, None))
         self.assertIs(self._report()["run"]["options"]["kvm_agent"], False)
+
+    def test_live_node_needs_its_shell_and_an_id_and_the_report_holds_neither(self):
+        seen = {}
+
+        def run(ctx):
+            seen.update(node=ctx.options.live_node, shell=ctx.options.live_node_shell)
+            return _passing(ctx)
+
+        node = "node_01J00000000000000000000000"
+        for bad in (
+            ["--live-node", node],
+            ["--live-node-shell", "ssh lab-node"],
+            ["--live-node", "spare-pc", "--live-node-shell", "ssh lab-node"],
+            ["--live-node", node, "--live-node-shell", "  "],
+            ["--live-node", node, "--live-node-shell", "ssh 'unclosed"],
+        ):
+            code, _, err = self._main(bad, [_mod("AC-H2-1", _passing)])
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--live-node", err)
+        self.assertFalse(seen, "a usage error runs nothing")
+        code, _, _ = self._main(
+            ["--live-node", node, "--live-node-shell", "ssh -o BatchMode=yes 'lab node'"], [_mod("AC-H2-1", run)]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, {"node": node, "shell": ["ssh", "-o", "BatchMode=yes", "lab node"]})
+        # The report says that the options were given, not the node or the command (a host name of the lab).
+        options = self._report()["run"]["options"]
+        self.assertIs(options["live_node"], True)
+        self.assertNotIn(node, json.dumps(options))
+        self.assertNotIn("lab node", json.dumps(options))
+
+    def test_without_live_node_a_criterion_sees_none(self):
+        seen = {}
+
+        def run(ctx):
+            seen.update(node=ctx.options.live_node, shell=ctx.options.live_node_shell)
+            return _passing(ctx)
+
+        code, _, _ = self._main([], [_mod("AC-H2-1", run)])
+        self.assertEqual((code, seen), (0, {"node": None, "shell": None}))
+        self.assertIs(self._report()["run"]["options"]["live_node"], False)
 
     def test_a_relay_must_be_an_https_url_or_n0(self):
         for bad in ("http://localhost:3340/", "https://relay.example.invalid/path", "relay.example.invalid"):
@@ -1796,7 +1838,7 @@ class RepoCoverage(unittest.TestCase):
 
     def test_every_si_h2_row_has_a_test_that_cites_it(self):
         rows = h2si.spec_rows(SPEC_H2.read_text(encoding="utf-8"), "SI-H2-")
-        self.assertEqual(rows, [f"SI-H2-{n}" for n in range(1, 24)])
+        self.assertEqual(rows, [f"SI-H2-{n}" for n in range(1, 25)])
         missing = [r for r in rows if self.inv.cited(r) == ([], [])]
         self.assertEqual(missing, [])
 
@@ -2290,6 +2332,273 @@ class JobDevicesModule(unittest.TestCase):
 # Against the real binaries (only with P2PC_ACCEPTANCE_NET=1; skipped, with the build command, when target/debug does
 # not hold them)
 # --------------------------------------------------------------------------------------------------------------
+
+
+# --------------------------------------------------------------------------------------------------------------
+# AC-H2-17's run on a Linux node, with a fake CLI and a fake node shell
+# --------------------------------------------------------------------------------------------------------------
+
+# A stand-in for `p2pc` and for the lab's shell on the node, as one script: it keeps the balloon and the jobs in a
+# JSON file and answers as the product does. `mode` makes it misbehave in one way.
+_FAKE_LIVE_NODE = r"""
+import json, shlex, sys, time
+STATE = {state!r}
+NODE = {node!r}
+BASE, CAP = 8192, 12288
+argv = sys.argv[1:]
+state = json.load(open(STATE))
+state["calls"].append(argv)
+mode = state["mode"]
+
+def save():
+    json.dump(state, open(STATE, "w"))
+
+def done(code=0):
+    save()
+    sys.exit(code)
+
+if argv[0] != "--json" and argv[0] != "cancel":
+    # The node's shell: one command line, the balloon.
+    words = shlex.split(argv[0])
+    assert words[:2] == ["python3", "-c"], words
+    if mode == "no_memory":
+        sys.stderr.write("MemoryError\n")
+        done(1)
+    mib, hold = int(words[3]), float(words[4])
+    state["balloon"] = {{"mib": mib, "until": time.time() + hold}}
+    save()
+    print("held", flush=True)
+    time.sleep(hold)
+    sys.exit(0)
+
+balloon = state.get("balloon")
+held = balloon is not None and time.time() < balloon["until"]
+over = balloon is not None and not held
+low = held or (over and mode == "no_rise")
+if argv[0] == "cancel":
+    state["jobs"][argv[1]]["cancelled"] = True
+    done()
+command, rest = argv[1], argv[2:]
+if command == "machines":
+    offered = BASE - balloon["mib"] if low and mode != "no_fall" else BASE
+    why = "share" if offered == BASE else ("memory_pressure" if mode == "wrong_reason" else "free_memory")
+    inventory = {{"platform": "linux", "offered": {{"cpu": 4.0, "memory_mb": offered, "gpu": 0}}, "battery_paused": False}}
+    if mode != "fixed":
+        inventory.update(memory_cap_mb=CAP, memory_limited_by=why)
+    running = [j for j in state["jobs"].values() if j["pinned"]]
+    free = offered - (256 if running and mode != "busy" else 0) - (1024 if mode == "busy" else 0)
+    if not state["jobs"] and mode != "busy":
+        free = offered
+    print(json.dumps({{"id": NODE, "state": "online", "inventory": inventory, "free": {{"cpu": 4.0, "memory_mb": free, "gpu": 0}}}}))
+    done()
+if command == "run":
+    job = "job_%d" % (len(state["jobs"]) + 1)
+    words = rest[: rest.index("--")]
+    state["jobs"][job] = {{"pinned": "--node" in words, "mem": words[words.index("--mem") + 1], "cancelled": False,
+                          "command": rest[rest.index("--") + 1 :]}}
+    print(json.dumps({{"id": job, "status": "queued"}}))
+    done()
+if command == "status":
+    job = state["jobs"][rest[0]]
+    answer = {{"id": rest[0], "status": "queued", "attempt": 1}}
+    if job["cancelled"]:
+        answer["status"] = "cancelled"
+    elif job["pinned"]:
+        answer.update(status="running", node_id=NODE)
+        if over:
+            answer["status"] = "failed" if mode == "killed" else "succeeded"
+        if held and mode == "killed":
+            answer["status"] = "failed"
+    elif held and mode == "placed_anyway":
+        answer.update(status="running", node_id=NODE)
+    elif held and mode == "elsewhere":
+        answer.update(status="running", node_id="node_other")
+    elif held:
+        answer.update(reason_code="node_busy" if mode == "busy_reason" else "node_memory_low", reason="short of free memory")
+    else:
+        answer.update(status="succeeded", node_id=NODE)
+    print(json.dumps(answer))
+    done()
+sys.stderr.write("fake: unknown command %r\n" % (argv,))
+done(125)
+"""
+
+
+class LiveCapacityOnANode(unittest.TestCase):
+    """AC-H2-17 with ``--live-node`` and ``--live-node-shell``: what the harness asks of the CLI and of the node, and
+    what it concludes. The CLI and the node's shell are a script that answers as the product does."""
+
+    NODE = "node_01J00000000000000000000000"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.state = self.dir / "state.json"
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.script = self.dir / "fake_live_node.py"
+        self.script.write_text(_FAKE_LIVE_NODE.format(state=str(self.state), node=self.NODE), encoding="utf-8")
+        cli = self.bin / "p2pc"
+        cli.write_text(f"#!/bin/sh\nexec {sys.executable} -I {self.script} \"$@\"\n", encoding="utf-8")
+        cli.chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, mode="ok", configured=True):
+        from unittest import mock
+
+        import ach2_17_live_capacity_real as ac17
+
+        self.state.write_text(json.dumps({"mode": mode, "jobs": {}, "calls": []}), encoding="utf-8")
+        node = {"live_node": self.NODE, "live_node_shell": [sys.executable, "-I", str(self.script)]} if configured else {}
+        options = h2context.Options(repo=REPO, bin_dir=self.bin, cargo=False, **node)
+        ctx = h2context.Context(options)
+        fast = {
+            "POLL_S": 0.02,
+            "FALL_LIMIT_S": 1.0,
+            "RISE_LIMIT_S": 1.0,
+            "BALLOON_HOLD_S": 1.5,
+            "BALLOON_START_S": 10,
+            "JOB_SLEEP_S": 1,
+            "JOB_START_S": 1.0,
+            "JOB_END_SLACK_S": 1.0,
+            "REASON_WAIT_S": 0.3,
+            "QUEUED_LOOKS": 1,
+        }
+        try:
+            with mock.patch.multiple(ac17, **fast), mock.patch.dict(os.environ, {"P2PC_API_KEY": FAKE_KEY}):
+                res = ac17.run(ctx).finish()
+        finally:
+            ctx.close()
+        self.ac17 = ac17
+        self.after = json.loads(self.state.read_text(encoding="utf-8"))
+        return res, {c.name: c for c in res.checks}
+
+    def _parts(self):
+        ac17 = self.ac17
+        return (ac17.IDLE, ac17.FALL, ac17.NO_FIT, ac17.RISE, ac17.KEPT_RUNNING)
+
+    def test_the_parts_of_the_criterion_pass_on_a_node_that_behaves(self):
+        res, by_name = self._run()
+        for name in self._parts():
+            self.assertEqual(by_name[name].status, h2core.PASS, f"{name}: {by_name[name].reason}")
+        self.assertLessEqual(by_name[self.ac17.FALL].timings["offer_fell_after_s"], 15)
+        self.assertLessEqual(by_name[self.ac17.RISE].timings["offer_rose_after_s"], 45)
+        calls = self.after["calls"]
+        # The balloon: one command line for the node's shell, half of the offer, ending by itself.
+        shell = [c for c in calls if c[0] not in ("--json", "cancel")]
+        self.assertEqual(len(shell), 1)
+        words = shlex.split(shell[0][0])
+        self.assertEqual((words[:2], words[2], words[3:]), (["python3", "-c"], self.ac17.BALLOON, ["4096", "1.5"]))
+        # The job that runs through it is pinned to the node; the one that no longer fits is not, and asks for what
+        # the node offered before (less the first job's reservation).
+        jobs = self.after["jobs"]
+        self.assertEqual([(j["pinned"], j["mem"], j["command"][0]) for j in jobs.values()], [(True, "256M", "sleep"), (False, "7936M", "true")])
+        runs = [c for c in calls if c[:2] == ["--json", "run"]]
+        self.assertEqual(runs[0][2:6], ["--detach", "--node", self.NODE, "--image"])
+        # Nothing ran the workspace's tests here, and the Windows parts need a person: the criterion is not passed.
+        self.assertNotEqual(res.status, h2core.PASS)
+        # The key never travels in an argument, and the report does not hold it.
+        self.assertNotIn(FAKE_KEY, json.dumps(calls))
+        self.assertNotIn(FAKE_KEY, json.dumps(res.to_dict()))
+
+    def test_without_the_options_the_part_on_the_node_is_skipped_with_what_to_pass(self):
+        res, by_name = self._run(configured=False)
+        node = by_name[self.ac17.ON_NODE]
+        self.assertEqual(node.status, h2core.SKIP)
+        self.assertIn("--live-node", node.reason)
+        self.assertIn("--live-node-shell", node.reason)
+        self.assertFalse(self.after["calls"], "nothing was asked of the hub or the node")
+
+    def test_a_node_that_is_not_in_available_mode_or_not_idle_is_not_measured(self):
+        for mode, word in (("fixed", "share set --memory available"), ("busy", "not idle")):
+            res, by_name = self._run(mode)
+            self.assertEqual(by_name[self.ac17.IDLE].status, h2core.FAIL, mode)
+            self.assertIn(word, by_name[self.ac17.IDLE].reason)
+            for name in self._parts()[1:]:
+                self.assertEqual(by_name[name].status, h2core.SKIP, f"{mode}: {name}")
+            self.assertFalse([c for c in self.after["calls"] if c[0] != "--json"], "no balloon was started")
+
+    def test_an_offer_that_does_not_fall_or_falls_for_another_reason_fails(self):
+        for mode in ("no_fall", "wrong_reason"):
+            res, by_name = self._run(mode)
+            fall = by_name[self.ac17.FALL]
+            self.assertEqual(fall.status, h2core.FAIL, mode)
+            self.assertIn("still offers", fall.reason)
+            for name in (self.ac17.NO_FIT, self.ac17.RISE, self.ac17.KEPT_RUNNING):
+                self.assertEqual(by_name[name].status, h2core.SKIP, f"{mode}: {name}")
+            # The job the harness started on the node is not left behind.
+            self.assertTrue(self.after["jobs"]["job_1"]["cancelled"])
+
+    def test_a_balloon_that_gets_no_memory_fails_the_fall(self):
+        res, by_name = self._run("no_memory")
+        fall = by_name[self.ac17.FALL]
+        self.assertEqual(fall.status, h2core.FAIL)
+        self.assertIn("did not get its memory", fall.reason)
+        self.assertIn("MemoryError", fall.reason)
+
+    def test_a_job_placed_on_the_node_while_it_no_longer_fits_fails(self):
+        res, by_name = self._run("placed_anyway")
+        self.assertEqual(by_name[self.ac17.FALL].status, h2core.PASS, by_name[self.ac17.FALL].reason)
+        self.assertEqual(by_name[self.ac17.NO_FIT].status, h2core.FAIL)
+        self.assertIn("not queued", by_name[self.ac17.NO_FIT].reason)
+
+    def test_a_job_that_waits_for_another_reason_fails_and_one_that_runs_elsewhere_passes(self):
+        res, by_name = self._run("busy_reason")
+        self.assertEqual(by_name[self.ac17.NO_FIT].status, h2core.FAIL)
+        self.assertIn("node_memory_low", by_name[self.ac17.NO_FIT].reason)
+        res, by_name = self._run("elsewhere")
+        self.assertEqual(by_name[self.ac17.NO_FIT].status, h2core.PASS, by_name[self.ac17.NO_FIT].reason)
+        self.assertIs(by_name[self.ac17.NO_FIT].evidence["ran_on_another_node"], True)
+
+    def test_an_offer_that_stays_low_after_the_balloon_fails_the_rise(self):
+        res, by_name = self._run("no_rise")
+        self.assertEqual(by_name[self.ac17.NO_FIT].status, h2core.PASS, by_name[self.ac17.NO_FIT].reason)
+        self.assertEqual(by_name[self.ac17.RISE].status, h2core.FAIL)
+        self.assertIn("still offers", by_name[self.ac17.RISE].reason)
+
+    def test_a_running_job_that_does_not_end_succeeded_fails_and_the_jobs_are_cancelled(self):
+        res, by_name = self._run("killed")
+        kept = by_name[self.ac17.KEPT_RUNNING]
+        self.assertEqual(kept.status, h2core.FAIL)
+        self.assertIn("not succeeded", kept.reason)
+        # Cleanup: what the harness started and did not see end is cancelled.
+        self.assertTrue(self.after["jobs"]["job_1"]["cancelled"])
+
+
+class LiveCapacityModules(unittest.TestCase):
+    def test_the_limits_are_the_criterion_s_and_the_balloon_ends_by_itself(self):
+        import ach2_17_live_capacity_real as ac17
+
+        self.assertEqual((ac17.FALL_LIMIT_S, ac17.RISE_LIMIT_S, ac17.BATTERY_LIMIT_S, ac17.POWER_LIMIT_S), (15, 45, 15, 75))
+        for words in ("within 15 s (`free_memory`)", "raises the offer within 45 s", "within 15 s and plugging it in clears it within 75 s"):
+            self.assertIn(words, ac17.SPEC)
+        self.assertEqual(ac17.ROWS, ("SI-H2-24",))
+        # The balloon is a program of its own that holds the memory for a fixed time: nothing on the node is left
+        # to clean up if the harness stops.
+        compile(ac17.BALLOON, "<balloon>", "exec")
+        self.assertIn("time.sleep(float(sys.argv[2]))", ac17.BALLOON)
+        # The manual parts measure the same limits.
+        by_key = {m.key: m for p in ac17.PROTOCOLS for m in p.measures}
+        self.assertEqual(
+            [by_key[k].max for k in ("windows_fall_s", "windows_rise_s", "battery_paused_s", "power_back_s")], [15, 45, 15, 75]
+        )
+
+    def test_ac_h2_16_names_its_integration_test_and_the_invariant(self):
+        import ach2_16_live_capacity_fake as ac16
+
+        self.assertEqual(
+            ac16.SELECTORS, ("crates/p2pc-server/tests/live_capacity_agent.rs::ac_h2_16_live_capacity_on_a_fake_node",)
+        )
+        self.assertEqual(ac16.ROWS, ("SI-H2-24",))
+        self.assertEqual(ac16.PROTOCOLS, ())
+        # The test exists under that name, and is not ignored: the criterion runs it.
+        inv = h2si.inventory(REPO)
+        path, _, name = ac16.SELECTORS[0].partition("::")
+        tests = [t for t in inv.rust if t.file == path and t.name == name]
+        self.assertEqual(len(tests), 1)
+        self.assertFalse(tests[0].ignored)
 
 
 class NetworkOptIn(unittest.TestCase):
