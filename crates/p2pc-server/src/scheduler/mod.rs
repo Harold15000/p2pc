@@ -413,18 +413,28 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Why [`fit::why_waiting`] says it waits, with the text the owner can act on (H2 §5.5, §6.1, §11.3).
-    fn of(why: fit::Wait) -> Self {
+    /// Why [`fit::why_waiting`] says `req` waits among `candidates`, with the text the owner can act on (H2 §5.5,
+    /// §6.1, §11.3, §11.6).
+    fn of(why: fit::Wait, candidates: &[Candidate], req: &Request) -> Self {
         let text = match why {
             fit::Wait::PendingApproval => Some(REASON_WAITING_FOR_APPROVAL.to_string()),
             fit::Wait::MissingCapability(cap) => Some(format!(
                 "no node can run it: its agent does not support `{cap}` (update the agent)"
             )),
+            fit::Wait::DeviceNotOffered => fit::missing_device(candidates, req).map(reason_device_not_offered),
             fit::Wait::NoVolumeSpace => Some(REASON_NO_VOLUME_SPACE.to_string()),
             _ => None,
         };
         Self { code: why.code(), text }
     }
+}
+
+/// `Job.reason` of a queued job that asks for a device no node offers (H2 §11.6 "Scheduler"), and the `reason` of
+/// `POST /v1/estimate` for such a job. `device` is a name of the closed list: the job was validated when it was
+/// created.
+#[must_use]
+pub fn reason_device_not_offered(device: &str) -> String {
+    format!("no node offers device `{device}`: turn it on for a node with `p2pc-agent share set --devices {device}`")
 }
 
 /// `Job.reason` of a queued job that only `pending_approval` nodes could run (H2 §5.5).
@@ -1944,7 +1954,11 @@ impl Scheduler {
         let open: Vec<Candidate> = candidates.iter().filter(|c| !cooling(c.node_id)).cloned().collect();
         match fit::choose(&open, &job.request, job.last_lost_node_id) {
             Some(choice) => Decision::Place(choice),
-            None => Decision::Wait(Waiting::of(fit::why_waiting(candidates, &job.request, cooling))),
+            None => Decision::Wait(Waiting::of(
+                fit::why_waiting(candidates, &job.request, cooling),
+                candidates,
+                &job.request,
+            )),
         }
     }
 
@@ -2059,7 +2073,12 @@ impl Scheduler {
             pools: spec.placement.pools.clone(),
             labels: spec.placement.labels.clone(),
             node_id: spec.placement.node_id,
-            needs: fit::needs(spec.kind, !spec.volumes.is_empty(), !spec.inputs.is_empty()),
+            needs: fit::needs(
+                spec.kind,
+                !spec.volumes.is_empty(),
+                !spec.inputs.is_empty(),
+                !spec.resources.devices.is_empty(),
+            ),
             volumes: spec
                 .volumes
                 .iter()
@@ -2068,11 +2087,13 @@ impl Scheduler {
                     max_mb: v.max_mb,
                 })
                 .collect(),
+            devices: spec.resources.devices.clone(),
         };
         let mut conn = self.inner.db.acquire().await?;
         let mut m = NodeMatch::default();
-        for c in self.candidates(&mut conn, account_id).await? {
-            match fit::fits(&c, &req) {
+        let candidates = self.candidates(&mut conn, account_id).await?;
+        for c in &candidates {
+            match fit::fits(c, &req) {
                 Ok(_) => {
                     m.matching_nodes += 1;
                     m.free_nodes += 1;
@@ -2080,6 +2101,12 @@ impl Scheduler {
                 Err(e) if !e.is_static() => m.matching_nodes += 1,
                 Err(_) => {}
             }
+        }
+        // H2 §11.6: with no eligible node because none offers a device, the estimate says what the queued job would
+        // (the same order as placement: `pending_approval` and `missing_capability` come first, and have no text
+        // here, as before).
+        if m.matching_nodes == 0 && fit::why_nowhere(&candidates, &req) == Some(fit::Misfit::DeviceNotOffered) {
+            m.reason = fit::missing_device(&candidates, &req).map(reason_device_not_offered);
         }
         Ok(m)
     }

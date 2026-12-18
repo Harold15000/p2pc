@@ -36,6 +36,7 @@ class Options:
     h1_machines: Path | None = None  # the H1 harness's machines file (AC-H2-12)
     h1_cli: Path | None = None  # the v0.1 release's p2pc binary (AC-H2-12)
     h1_sdk: Path | None = None  # the v0.1 release's sdk/python folder (AC-H2-12)
+    kvm_agent: list[str] | None = None  # --kvm-agent: the command that runs this node's p2pc-agent (AC-H2-15)
     cargo: bool = True
     include_ignored: bool = False
 

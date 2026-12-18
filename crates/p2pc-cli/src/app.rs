@@ -317,6 +317,9 @@ fn render_error(err: &mut dyn Write, error: &CliError, json: bool) -> io::Result
             if api.status == 401 {
                 text.push_str("hint: check the API key; `p2pc login` stores a new one\n");
             }
+            if let Some(refusal) = crate::job_devices::Refusal::of(api) {
+                text.push_str(&format!("hint: {}\n", refusal.hint()));
+            }
         }
         _ => {}
     }
@@ -327,10 +330,17 @@ fn render_error(err: &mut dyn Write, error: &CliError, json: bool) -> io::Result
 fn error_json(error: &CliError) -> String {
     use serde_json::{Value, json};
     let body = match error {
-        CliError::Client(p2pc_client::Error::Api(api)) => json!({
-            "kind": "api", "status": api.status, "code": api.code, "title": api.title,
-            "detail": api.detail, "errors": api.errors,
-        }),
+        CliError::Client(p2pc_client::Error::Api(api)) => {
+            let mut body = json!({
+                "kind": "api", "status": api.status, "code": api.code, "title": api.title,
+                "detail": api.detail, "errors": api.errors,
+            });
+            // A refusal about job devices (H2 §11.6) says what to do, as the text output does.
+            if let Some(refusal) = crate::job_devices::Refusal::of(api) {
+                body["hint"] = Value::String(refusal.hint());
+            }
+            body
+        }
         CliError::Client(p2pc_client::Error::Network(_)) => json!({"kind": "network", "message": error.to_string()}),
         CliError::Client(p2pc_client::Error::Unexpected(u)) => {
             json!({"kind": "unexpected_response", "status": u.status, "message": u.message})

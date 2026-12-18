@@ -26,9 +26,14 @@
 //! "Retries"); that node is still used when it is the only one that fits.
 //!
 //! **H2 eligibility** (H2 §5.5, §6.1). A node gets a job only if its agent declared every capability the job needs
-//! (`service_jobs`, `volumes`, `blob_inputs`: [`needs`]) and the node is `approved`: a `pending_approval` node is
-//! never a fit, whatever it offers (SI-H2-19). Both are reported as their own [`Misfit`], so the scheduler can say why
-//! a job waits ([`why_nowhere`]).
+//! (`service_jobs`, `volumes`, `blob_inputs`, `job_devices`: [`needs`]) and the node is `approved`: a
+//! `pending_approval` node is never a fit, whatever it offers (SI-H2-19). Both are reported as their own [`Misfit`],
+//! so the scheduler can say why a job waits ([`why_nowhere`]).
+//!
+//! **Job devices** (H2 §11.6, SI-H2-23). A job with `resources.devices` goes only to a node whose agent declared
+//! `job_devices` and whose `Inventory.devices` holds every requested name ([`offered_devices`]); otherwise the node
+//! is ineligible ([`Misfit::DeviceNotOffered`]). Devices are shared: [`Reserved`] and [`Held`] have no field for
+//! them, [`Score`] ignores them, and any number of device jobs fit on a node within its CPU, memory and disk.
 //!
 //! **Volumes on the node** (H2 §11.3). A volume is mounted by one container at a time, and the node's volume share
 //! (`Inventory.volumes_mb`) covers every volume on it. A job with volumes therefore never goes to a node where one of
@@ -83,6 +88,9 @@ pub struct Request {
     pub needs: Vec<&'static str>,
     /// Its volumes (H2 §7.1), for the one-holder rule and the volume budget (§11.3). Empty for most jobs.
     pub volumes: Vec<VolumeNeed>,
+    /// The job devices it asks for (`resources.devices`, H2 §11.6), by name. Empty for most jobs. A node must offer
+    /// every one; they are shared, so nothing is counted or reserved for them.
+    pub devices: Vec<String>,
 }
 
 /// One volume a job mounts, as placement sees it (H2 §11.3).
@@ -103,9 +111,10 @@ impl Request {
 }
 
 /// The agent capabilities a job needs (H2 §6.1): `service_jobs` for a service, `volumes` for a job with volumes,
-/// `blob_inputs` for a job with blob inputs. A lease that needs one goes only to an agent that declared it.
+/// `blob_inputs` for a job with blob inputs, `job_devices` for a job with `resources.devices` (H2 §11.6). A lease
+/// that needs one goes only to an agent that declared it.
 #[must_use]
-pub fn needs(kind: JobKind, volumes: bool, blob_inputs: bool) -> Vec<&'static str> {
+pub fn needs(kind: JobKind, volumes: bool, blob_inputs: bool, devices: bool) -> Vec<&'static str> {
     let mut out = Vec::new();
     if kind == JobKind::Service {
         out.push(capability::SERVICE_JOBS);
@@ -116,7 +125,21 @@ pub fn needs(kind: JobKind, volumes: bool, blob_inputs: bool) -> Vec<&'static st
     if blob_inputs {
         out.push(capability::BLOB_INPUTS);
     }
+    if devices {
+        out.push(capability::JOB_DEVICES);
+    }
     out
+}
+
+/// The job devices `c` offers (H2 §11.6 "Protocol"): `Inventory.devices`, read only from an agent that declared
+/// `job_devices`. A list from an agent that did not declare it is not believed.
+#[must_use]
+pub fn offered_devices(c: &Candidate) -> &[String] {
+    if c.features.iter().any(|f| f == capability::JOB_DEVICES) {
+        &c.inventory.devices
+    } else {
+        &[]
+    }
 }
 
 /// What a lease holds on its node: the `leases.reserved` JSON.
@@ -233,6 +256,9 @@ pub enum Misfit {
     NoSandbox,
     /// Its agent did not declare a capability the job needs (H2 §6.1): the capability.
     MissingCapability(&'static str),
+    /// Its agent declared `job_devices`, but the node does not offer a device the job asks for (H2 §11.6): its owner
+    /// has not turned it on, or its check fails. [`missing_device`] names the device.
+    DeviceNotOffered,
     /// The node offers less than the job asks for, even when idle.
     TooSmall,
     /// Its volume share (`Inventory.volumes_mb`) cannot hold the job's volumes even with no volume in use (H2 §11.3).
@@ -256,6 +282,7 @@ impl Misfit {
             Misfit::Placement
                 | Misfit::NoSandbox
                 | Misfit::MissingCapability(_)
+                | Misfit::DeviceNotOffered
                 | Misfit::TooSmall
                 | Misfit::NoVolumeSpace
                 | Misfit::PendingApproval
@@ -279,6 +306,11 @@ pub fn fits(c: &Candidate, req: &Request) -> Result<Option<String>, Misfit> {
     }
     if let Some(missing) = req.needs.iter().find(|n| !c.features.iter().any(|f| f == *n)) {
         return Err(Misfit::MissingCapability(missing));
+    }
+    // H2 §11.6: every requested device, by name. Shared: nothing is held for it below.
+    let offered = offered_devices(c);
+    if !req.devices.iter().all(|d| offered.contains(d)) {
+        return Err(Misfit::DeviceNotOffered);
     }
     let gpus = offered_gpus(&c.inventory);
     if cpu_milli(c.inventory.offered.cpu) < req.cpu_milli
@@ -437,9 +469,10 @@ pub fn affinity(candidates: &[Candidate], req: &Request, holder: NodeId, cooling
 }
 
 /// Why no node will take `req` however long it waits, when that is something the owner can act on (H2 §5.5, §6.1,
-/// §11.3): [`Misfit::PendingApproval`] when approval is all a node lacks, else [`Misfit::MissingCapability`] when a
-/// node lacks only a capability, else [`Misfit::NoVolumeSpace`] when a node's volume share is too small. `None` when
-/// some node is eligible (the job just waits for room, as in H1) or when no node comes that close.
+/// §7.2, §11.3, §11.6): [`Misfit::PendingApproval`] when approval is all a node lacks, else
+/// [`Misfit::MissingCapability`] when a node lacks a capability, else [`Misfit::DeviceNotOffered`] when a node does
+/// not offer a device, else [`Misfit::NoVolumeSpace`] when a node's volume share is too small. `None` when some node
+/// is eligible (the job just waits for room, as in H1) or when no node comes that close.
 #[must_use]
 pub fn why_nowhere(candidates: &[Candidate], req: &Request) -> Option<Misfit> {
     let misfits: Vec<Misfit> = candidates.iter().filter_map(|c| fits(c, req).err()).collect();
@@ -450,8 +483,23 @@ pub fn why_nowhere(candidates: &[Candidate], req: &Request) -> Option<Misfit> {
         .iter()
         .find(|m| matches!(m, Misfit::PendingApproval))
         .or_else(|| misfits.iter().find(|m| matches!(m, Misfit::MissingCapability(_))))
+        .or_else(|| misfits.iter().find(|m| matches!(m, Misfit::DeviceNotOffered)))
         .or_else(|| misfits.iter().find(|m| matches!(m, Misfit::NoVolumeSpace)))
         .copied()
+}
+
+/// The device [`Misfit::DeviceNotOffered`] is about, for the `reason` of H2 §11.6: the first name `req` asks for that
+/// a node with the `job_devices` capability does not offer. `None` when no node is refused for a device.
+#[must_use]
+pub fn missing_device<'a>(candidates: &[Candidate], req: &'a Request) -> Option<&'a str> {
+    let refused: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| fits(c, req) == Err(Misfit::DeviceNotOffered))
+        .collect();
+    req.devices
+        .iter()
+        .find(|d| refused.iter().any(|c| !offered_devices(c).contains(d)))
+        .map(String::as_str)
 }
 
 /// Why a queued job that no node takes now waits: its `Job.reason_code` (T2-19, [`Wait::code`]).
@@ -464,6 +512,8 @@ pub enum Wait {
     PendingApproval,
     /// Only nodes whose agent lacks a capability it needs could run it (H2 §6.1): the capability.
     MissingCapability(&'static str),
+    /// Only nodes that do not offer a device it asks for could run it (H2 §11.6).
+    DeviceNotOffered,
     /// Only nodes whose volume share is too small for its volumes could run it (H2 §11.3).
     NoVolumeSpace,
     /// A node would take it now, but may not be offered it yet (§8 "Offer cap").
@@ -488,6 +538,7 @@ impl Wait {
             Wait::NoMatchingNode => reason_code::NO_MATCHING_NODE,
             Wait::PendingApproval => reason_code::PENDING_APPROVAL,
             Wait::MissingCapability(_) => reason_code::MISSING_CAPABILITY,
+            Wait::DeviceNotOffered => reason_code::DEVICE_NOT_OFFERED,
             Wait::NoVolumeSpace => reason_code::NO_VOLUME_SPACE,
             Wait::OfferCooldown => reason_code::OFFER_COOLDOWN,
             Wait::GpuBusy => reason_code::GPU_BUSY,
@@ -515,6 +566,7 @@ pub fn why_waiting(candidates: &[Candidate], req: &Request, cooling: &dyn Fn(Nod
         return match why_nowhere(candidates, req) {
             Some(Misfit::PendingApproval) => Wait::PendingApproval,
             Some(Misfit::MissingCapability(capability)) => Wait::MissingCapability(capability),
+            Some(Misfit::DeviceNotOffered) => Wait::DeviceNotOffered,
             Some(Misfit::NoVolumeSpace) => Wait::NoVolumeSpace,
             _ => Wait::NoMatchingNode,
         };
@@ -904,24 +956,24 @@ mod tests {
     /// H2 §6.1: a job that needs a capability goes only to an agent that declared it.
     #[test]
     fn a_job_needs_the_capabilities_of_its_kind_volumes_and_blob_inputs() {
-        assert!(needs(JobKind::Batch, false, false).is_empty());
-        assert_eq!(needs(JobKind::Service, false, false), ["service_jobs"]);
+        assert!(needs(JobKind::Batch, false, false, false).is_empty());
+        assert_eq!(needs(JobKind::Service, false, false, false), ["service_jobs"]);
         assert_eq!(
-            needs(JobKind::Service, true, true),
+            needs(JobKind::Service, true, true, false),
             ["service_jobs", "volumes", "blob_inputs"]
         );
-        assert_eq!(needs(JobKind::Batch, false, true), ["blob_inputs"]);
+        assert_eq!(needs(JobKind::Batch, false, true, false), ["blob_inputs"]);
         let h1 = node(4.0, 8192, 0);
         let mut h2 = node(4.0, 8192, 0);
         h2.features = vec!["service_jobs".into(), "leave".into()];
         let mut service = req(1.0, 1024, 0);
-        service.needs = needs(JobKind::Service, false, false);
+        service.needs = needs(JobKind::Service, false, false, false);
         assert_eq!(fits(&h1, &service), Err(Misfit::MissingCapability("service_jobs")));
         assert_eq!(fits(&h2, &service), Ok(None));
         assert!(Misfit::MissingCapability("service_jobs").is_static());
         // A batch job needs none: an H1 agent takes it as before.
         assert_eq!(fits(&h1, &req(1.0, 1024, 0)), Ok(None));
-        service.needs = needs(JobKind::Service, true, false);
+        service.needs = needs(JobKind::Service, true, false, false);
         assert_eq!(fits(&h2, &service), Err(Misfit::MissingCapability("volumes")));
         assert_eq!(choose(&[h1, h2], &service, None), None, "no node declares `volumes`");
     }
@@ -929,7 +981,7 @@ mod tests {
     #[test]
     fn why_nowhere_names_approval_then_a_missing_capability() {
         let mut service = req(1.0, 1024, 0);
-        service.needs = needs(JobKind::Service, false, false);
+        service.needs = needs(JobKind::Service, false, false, false);
         let h1 = node(4.0, 8192, 0);
         let mut pending = node(4.0, 8192, 0);
         pending.features = vec!["service_jobs".into()];
@@ -1040,7 +1092,7 @@ mod tests {
         );
         assert_eq!(why_waiting(&[pending, off], &gpu_job, &never), Wait::NoGpuNodeOnline);
         let mut service = cpu_job.clone();
-        service.needs = needs(JobKind::Service, false, false);
+        service.needs = needs(JobKind::Service, false, false, false);
         assert_eq!(
             why_waiting(&[node(4.0, 8192, 0)], &service, &never),
             Wait::MissingCapability("service_jobs")
@@ -1052,6 +1104,132 @@ mod tests {
         assert_eq!(why_waiting(&[small_share], &with_volume, &never), Wait::NoVolumeSpace);
     }
 
+    /// A request for `devices` on top of [`req`], with the capability a device job needs.
+    fn device_req(devices: &[&str]) -> Request {
+        Request {
+            devices: devices.iter().map(ToString::to_string).collect(),
+            needs: needs(JobKind::Batch, false, false, !devices.is_empty()),
+            ..req(1.0, 1024, 0)
+        }
+    }
+
+    /// A node whose agent declared `job_devices` and offers `devices`.
+    fn device_node(devices: &[&str]) -> Candidate {
+        let mut c = node(4.0, 8192, 0);
+        c.features = vec![capability::JOB_DEVICES.to_string()];
+        c.inventory.devices = devices.iter().map(ToString::to_string).collect();
+        c
+    }
+
+    /// SI-H2-23 (H2 §11.6 "Scheduler"): a device job goes only to a node whose agent declared `job_devices` and
+    /// offers every requested name. A job without devices is placed as before, on any of them.
+    #[test]
+    fn a_device_job_needs_the_capability_and_every_device() {
+        let kvm = device_req(&["kvm"]);
+        assert_eq!(kvm.needs, [capability::JOB_DEVICES]);
+        assert!(needs(JobKind::Batch, false, false, false).is_empty());
+
+        // Offered: it fits, and reserves no GPU.
+        assert_eq!(fits(&device_node(&["kvm"]), &kvm), Ok(None));
+        // The capability is missing: an older agent never gets a device lease.
+        assert_eq!(
+            fits(&node(4.0, 8192, 0), &kvm),
+            Err(Misfit::MissingCapability("job_devices"))
+        );
+        // The capability without the device: the owner has not turned it on, or its check fails.
+        assert_eq!(fits(&device_node(&[]), &kvm), Err(Misfit::DeviceNotOffered));
+        assert_eq!(fits(&device_node(&["other"]), &kvm), Err(Misfit::DeviceNotOffered));
+        // Every requested name, not just one.
+        let two = device_req(&["kvm", "other"]);
+        assert_eq!(fits(&device_node(&["kvm"]), &two), Err(Misfit::DeviceNotOffered));
+        assert_eq!(fits(&device_node(&["other", "kvm"]), &two), Ok(None));
+        // `Inventory.devices` is read only from an agent that declared the capability: a list without it is ignored,
+        // even for a request built without `needs`.
+        let mut undeclared = node(4.0, 8192, 0);
+        undeclared.inventory.devices = vec!["kvm".to_string()];
+        assert_eq!(fits(&undeclared, &kvm), Err(Misfit::MissingCapability("job_devices")));
+        let mut no_needs = kvm.clone();
+        no_needs.needs.clear();
+        assert_eq!(fits(&undeclared, &no_needs), Err(Misfit::DeviceNotOffered));
+        // Static: such a node does not count in `matching_nodes`, and no affinity waits for it.
+        assert!(Misfit::DeviceNotOffered.is_static());
+        // A job that asks for no device is placed on every one of these nodes.
+        for c in [device_node(&["kvm"]), device_node(&[]), node(4.0, 8192, 0), undeclared] {
+            assert_eq!(fits(&c, &req(1.0, 1024, 0)), Ok(None));
+        }
+        // Among mixed nodes, the one that offers the device is chosen.
+        let offering = device_node(&["kvm"]);
+        let all = [node(4.0, 8192, 0), device_node(&[]), offering.clone()];
+        assert_eq!(choose(&all, &kvm, None).map(|c| c.node_id), Some(offering.node_id));
+        assert_eq!(choose(&all[..2], &kvm, None), None);
+    }
+
+    /// SI-H2-23 (H2 §11.6): devices are shared. No count, no reservation: a second device job fits beside the first
+    /// while CPU and memory last, and best fit scores a device job like the same job without devices.
+    #[test]
+    fn two_jobs_share_a_device_with_no_reservation() {
+        let mut c = device_node(&["kvm"]);
+        let kvm = device_req(&["kvm"]);
+        assert_eq!(fits(&c, &kvm), Ok(None));
+        // The first job's lease holds CPU and memory, and nothing of the device (`Reserved` has no such field).
+        hold(&mut c, 1.0, 1024, None);
+        assert_eq!(fits(&c, &kvm), Ok(None), "the second job shares the device");
+        hold(&mut c, 1.0, 1024, None);
+        hold(&mut c, 1.0, 1024, None);
+        assert_eq!(fits(&c, &kvm), Ok(None), "and a fourth, while the node has room");
+        hold(&mut c, 1.0, 1024, None);
+        assert_eq!(fits(&c, &kvm), Err(Misfit::Busy), "only CPU and memory run out");
+        assert!(c.held.gpus.is_empty());
+
+        let fresh = device_node(&["kvm"]);
+        assert_eq!(score(&fresh, &kvm), score(&fresh, &req(1.0, 1024, 0)));
+    }
+
+    /// SI-H2-23 (H2 §7.2): when no node is eligible, the hub names `pending_approval`, then `missing_capability`,
+    /// then `device_not_offered`, then `no_volume_space`.
+    #[test]
+    fn device_not_offered_is_the_reason_in_its_place() {
+        let never = |_: NodeId| false;
+        let kvm = device_req(&["kvm"]);
+        // Only nodes that declared the capability without offering the device.
+        assert_eq!(why_nowhere(&[device_node(&[])], &kvm), Some(Misfit::DeviceNotOffered));
+        assert_eq!(why_waiting(&[device_node(&[])], &kvm, &never), Wait::DeviceNotOffered);
+        assert_eq!(Wait::DeviceNotOffered.code(), "device_not_offered");
+        assert_eq!(missing_device(&[device_node(&[])], &kvm), Some("kvm"));
+        // An older agent beside it: `missing_capability` comes first.
+        let mixed = [device_node(&[]), node(4.0, 8192, 0)];
+        assert_eq!(
+            why_waiting(&mixed, &kvm, &never),
+            Wait::MissingCapability("job_devices")
+        );
+        // A pending node that offers the device comes before both.
+        let mut pending = device_node(&["kvm"]);
+        pending.approved = false;
+        let with_pending = [device_node(&[]), node(4.0, 8192, 0), pending.clone()];
+        assert_eq!(why_waiting(&with_pending, &kvm, &never), Wait::PendingApproval);
+        // A pending node that does not offer it lacks more than approval.
+        let mut pending_without = device_node(&[]);
+        pending_without.approved = false;
+        assert_eq!(why_waiting(&[pending_without], &kvm, &never), Wait::DeviceNotOffered);
+        // `device_not_offered` comes before `no_volume_space`.
+        let mut with_volume = kvm.clone();
+        with_volume.volumes = vec![volume("models", 20_480)];
+        let mut small_share = device_node(&["kvm"]);
+        small_share.inventory.volumes_mb = Some(1024);
+        assert_eq!(
+            why_waiting(&[small_share, device_node(&[])], &with_volume, &never),
+            Wait::DeviceNotOffered
+        );
+        // Once a node offers it and is merely off, the job waits for that node as any job does.
+        let mut off = device_node(&["kvm"]);
+        off.available = false;
+        assert_eq!(why_waiting(&[off, device_node(&[])], &kvm, &never), Wait::NoNodeOnline);
+        // No node at all, or none that matches otherwise: not a device problem.
+        assert_eq!(why_waiting(&[], &kvm, &never), Wait::NoMatchingNode);
+        assert_eq!(missing_device(&[], &kvm), None);
+        assert_eq!(missing_device(&[device_node(&["kvm"])], &kvm), None);
+    }
+
     /// The codes on the wire (`Job.reason_code`): each wait has its own, and they are the ones of `p2pc-proto`.
     #[test]
     fn every_wait_has_its_own_code() {
@@ -1059,6 +1237,7 @@ mod tests {
             Wait::NoMatchingNode,
             Wait::PendingApproval,
             Wait::MissingCapability("volumes"),
+            Wait::DeviceNotOffered,
             Wait::NoVolumeSpace,
             Wait::OfferCooldown,
             Wait::GpuBusy,

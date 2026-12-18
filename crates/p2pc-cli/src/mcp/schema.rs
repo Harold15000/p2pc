@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use p2pc_proto::api::JobDevice;
+use p2pc_proto::validate::MAX_JOB_DEVICES;
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Value, json};
 
@@ -16,6 +18,11 @@ use super::{MAX_INLINE_FILE_BYTES, MAX_LOG_BYTES, MAX_WAIT_S};
 /// daily cap").
 const SPEND_NOTE: &str = "Jobs spend this API key's daily unit cap (1 unit = 1 vCPU-hour reserved, 1 GPU-hour = 10 \
      units, per UTC day); the server enforces the cap and refuses jobs beyond it.";
+
+/// The closed list of job devices (H2 §11.6), as the `enum` of the `devices` argument.
+fn device_names() -> Vec<&'static str> {
+    JobDevice::ALL.iter().map(|d| d.as_str()).collect()
+}
 
 fn object(value: Value) -> Arc<JsonObject> {
     match value {
@@ -57,6 +64,16 @@ fn job_schema() -> Value {
                 "type": "integer", "minimum": 1, "default": 2048,
                 "description": "Disk in MiB: the most the job may write, and what it holds on the machine. A job \
                                 that writes more fails with `disk_limit`; run it again with a larger `disk_mb`."
+            },
+            "devices": {
+                "type": "array", "items": {"type": "string", "enum": device_names()},
+                "maxItems": MAX_JOB_DEVICES, "uniqueItems": true, "default": [],
+                "description": "Host devices the job asks for, by name. `kvm` gives the job `/dev/kvm` (hardware \
+                                virtualization, for example for an emulator). Leave it out unless the job needs one: \
+                                a job that does not ask never gets a device. The job then runs only on a machine \
+                                whose owner turned the device on, and only if this key may ask: a key with the admin \
+                                scope, or one the owner created with `p2pc keys create --device kvm`. A paired device \
+                                never may. A name is never a path."
             },
             "timeout_s": {
                 "type": "integer", "minimum": 1, "maximum": 86_400, "default": 3600,
@@ -241,8 +258,9 @@ pub fn tool_definitions() -> Vec<Tool> {
         Tool::new(
             "p2pc_machines",
             description(
-                "List the owner's machines with their state (online or offline, draining) and free capacity (vCPUs, \
-                 memory, GPUs). Needs a key with the nodes:read scope.",
+                "List the owner's machines with their state (online or offline, draining), free capacity (vCPUs, \
+                 memory, GPUs) and the job devices each one offers now (`devices`). Needs a key with the nodes:read \
+                 scope.",
             ),
             object(json!({"type": "object", "additionalProperties": false, "properties": {}})),
         )

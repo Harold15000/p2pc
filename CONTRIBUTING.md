@@ -81,6 +81,8 @@ expected: do not work around it.
      mount the agent walks it without following links and refuses any symlink, any entry that is not a directory or
      a regular file, and any regular file with more than one link; it is deleted without following links. No other
      host path;
+   - device nodes only from the closed list of H2 spec §11.6 (the CDI GPU and `kvm`), only to a job that asked for
+     them, only on a node whose owner shares them (`kvm` only after an explicit opt-in), and never from job input;
    - limits on CPU, memory, PIDs, disk and wall-clock time.
 4. **Nodes never listen on the network** by default. Agents only connect outbound. One bounded exception (ADR-016, H2
    spec §4.3 "Listening" and §10.5): on the hub PC, only while the hub is enabled, the hub's own iroh endpoint

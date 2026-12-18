@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use p2pc_client::ListParams;
-use p2pc_proto::api::{ApiKeyInfo, CreateApiKey, Scope};
+use p2pc_proto::api::{ApiKeyInfo, CreateApiKey, JobDevice, Scope};
 use p2pc_proto::units::Units;
 use time::OffsetDateTime;
 
@@ -22,8 +22,9 @@ pub async fn run(ctx: &mut Ctx<'_, '_>, args: KeysArgs) -> Result<u8, CliError> 
             scopes,
             cap,
             images,
+            devices,
             expires,
-        } => create(ctx, label, scopes, cap, images, expires).await,
+        } => create(ctx, label, scopes, cap, images, devices, expires).await,
         KeysCommand::List => list(ctx).await,
         KeysCommand::Revoke { id } => {
             ctx.client()?.revoke_key(&id).await?;
@@ -43,6 +44,7 @@ async fn create(
     scopes: Vec<Scope>,
     cap: Option<Units>,
     images: Vec<String>,
+    devices: Vec<JobDevice>,
     expires: Option<Duration>,
 ) -> Result<u8, CliError> {
     let now = ctx.host.now;
@@ -62,6 +64,8 @@ async fn create(
         expires_at,
         daily_unit_cap: cap,
         allowed_images: (!images.is_empty()).then_some(images),
+        // H2 §11.6: left out of the request when empty, which is the request an older hub knows.
+        allowed_devices: crate::job_devices::wire_names(&devices),
     };
     request.validate(now)?;
     let created = ctx.client()?.create_key(&request).await?;
@@ -69,9 +73,18 @@ async fn create(
     // The key goes to stdout exactly once; the warning and the summary go to stderr, so `$(p2pc keys create …)`
     // captures only the key.
     let scopes: Vec<String> = created.info.scopes.iter().map(wire_name).collect();
+    // What the hub granted, not what was asked for.
+    let devices = if created.info.allowed_devices.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; its jobs may ask for {}",
+            crate::output::printable(&created.info.allowed_devices.join(", "))
+        )
+    };
     writeln!(
         ctx.host.err,
-        "Created key {} with scopes {}. Store the key now: it is shown only this once and cannot be recovered.",
+        "Created key {} with scopes {}{devices}. Store the key now: it is shown only this once and cannot be recovered.",
         created.info.id,
         scopes.join(", ")
     )?;
@@ -124,6 +137,7 @@ fn key_table(keys: &[ApiKeyInfo], now: OffsetDateTime) -> Table {
         "SCOPES",
         "DAILY CAP",
         "IMAGES",
+        "DEVICES",
         "EXPIRES",
         "LAST USED",
         "STATUS",
@@ -138,6 +152,7 @@ fn key_table(keys: &[ApiKeyInfo], now: OffsetDateTime) -> Table {
             k.allowed_images
                 .as_ref()
                 .map_or_else(|| "any".to_string(), |i| i.join(",")),
+            crate::job_devices::fmt_allowed(&k.scopes, &k.allowed_devices, false),
             k.expires_at.map_or_else(|| "never".to_string(), fmt_time),
             k.last_used_at
                 .map_or_else(|| "never".to_string(), |at| fmt_age(now, at)),

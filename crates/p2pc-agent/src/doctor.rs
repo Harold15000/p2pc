@@ -23,6 +23,7 @@ use p2pc_net::relays::{
 use p2pc_proto::api::{GpuStatusKind, Inventory, Platform};
 use p2pc_proto::ids::LeaseId;
 
+use crate::devices::{DeviceReport, DeviceState};
 use crate::inventory::{BootStatus, DetectError, Probe, Report, clean};
 use crate::platform::Problem;
 use crate::sandbox::jobdir::{JOBS_DIR, JobDir};
@@ -296,6 +297,43 @@ fn platform_name(p: Platform) -> &'static str {
     }
 }
 
+/// The job devices the owner turned on (H2 §11.6 "Doctor"): each one offered, or the check that failed with its fix.
+/// Never blocking: a node that cannot offer a device still runs every job that does not ask for it.
+fn device_lines(out: &mut String, devices: &[DeviceReport]) {
+    if devices.is_empty() {
+        let _ = writeln!(
+            out,
+            "Devices: none turned on (`p2pc-agent share set --devices kvm` lets a job that asks for it use /dev/kvm)"
+        );
+        return;
+    }
+    let _ = writeln!(out, "Devices:");
+    for device in devices {
+        match &device.state {
+            DeviceState::Offered => {
+                let _ = writeln!(
+                    out,
+                    "  - {}: offered to the jobs that ask for it, and to no other job",
+                    device.name
+                );
+            }
+            DeviceState::OpenNotChecked { why } => {
+                let _ = writeln!(
+                    out,
+                    "  - {}: the open check was not checked ({}); the other checks pass",
+                    device.name,
+                    clean(why)
+                );
+            }
+            DeviceState::Failed(problem) => {
+                let _ = writeln!(out, "  - {}: NOT offered", device.name);
+                let _ = writeln!(out, "  [!] {}: {}", problem.code, clean(&problem.detail));
+                let _ = writeln!(out, "      fix: {}", problem.hint);
+            }
+        }
+    }
+}
+
 fn problem_lines(out: &mut String, problems: &[Problem]) {
     for p in problems {
         let _ = writeln!(out, "  [x] {}: {}", p.code, p.detail);
@@ -415,9 +453,11 @@ pub fn render(f: &Findings<'_>) -> (String, bool) {
                 s.gpus.len(),
                 s.disk_mb
             );
-            for w in &s.warnings {
+            // A device that is not offered has its own lines below, with the fix apart.
+            for w in s.warnings.iter().filter(|w| !w.starts_with("device `")) {
                 let _ = writeln!(out, "  [!] {w}");
             }
+            device_lines(&mut out, &report.local.devices);
         }
         Err(e) => {
             blocking += 1;
@@ -548,6 +588,15 @@ pub fn inventory_text(report: &Report) -> String {
         "offered     {} vCPU, {} MiB RAM, {} GPU, {} MiB disk",
         inv.offered.cpu, inv.offered.memory_mb, inv.offered.gpu, local.share.disk_mb
     );
+    // H2 §11.6: only when the owner turned a device on; the inventory of a node that did not is the one of before.
+    if !local.devices.is_empty() {
+        let offered = if inv.devices.is_empty() {
+            "none".to_string()
+        } else {
+            inv.devices.join(", ")
+        };
+        let _ = writeln!(out, "devices     {offered} (only for the jobs that ask)");
+    }
     for w in &local.share.warnings {
         let _ = writeln!(out, "warning     {w}");
     }
@@ -594,6 +643,7 @@ mod tests {
                 &FakeRunner::new(),
                 crate::config::Runtime::Crun,
                 Path::new("/var/lib/p2pc"),
+                &[],
                 std::time::Duration::from_secs(crate::config::DEFAULT_DETECT_TIMEOUT_S),
             ));
         (dir, probe)
@@ -820,6 +870,169 @@ mod tests {
             stray.is_empty(),
             "control characters in the doctor output: {stray:?}\n{text}"
         );
+    }
+
+    /// SI-H2-23 (H2 §11.6 "Doctor"): doctor shows each device the owner turned on as offered, or names the check
+    /// that failed with its fix, and that never makes the node not ready. A `devices` default in `containers.conf`
+    /// does: it is a blocking problem that names the file and the exact fix.
+    #[test]
+    fn doctor_shows_each_device_and_the_fix_of_a_failed_check() {
+        use crate::devices::{
+            CONTAINERS_CONF_DEVICES_FIX, ConfDevices, FakeDevices, KVM_GROUP_ONLY_FIX_LINUX, KVM_GROUP_ONLY_FIX_WSL2,
+            KvmFacts, NodeStat, OpenCheck, containers_conf_problems,
+        };
+
+        let (_dir, mut probe) = fake_probe("Linux version 6.8.0-48-generic\n");
+        probe.problems.clear();
+        let mut with_kvm = config();
+        with_kvm.share.devices = vec![p2pc_proto::api::JobDevice::Kvm];
+        let doctor = |probe: &Probe, config: &Config| {
+            let report = probe.clone().report(config);
+            render(&Findings {
+                config_source: "x".into(),
+                config_error: None,
+                identity: IdentityState::Ok("d75a98".into()),
+                probe,
+                report: &report,
+                egress_socket: EgressSocketState::Ok,
+                relays: RelayState::NotEnrolled,
+            })
+        };
+        let facts = |mode: u32, open: OpenCheck, in_group: Option<bool>| KvmFacts {
+            node: NodeStat::Found(FakeDevices::kvm_node(mode)),
+            open,
+            group: Some("kvm".into()),
+            in_group,
+        };
+
+        // Not turned on: one line that says how, and nothing else about devices.
+        probe.kvm = facts(0o666, OpenCheck::Ok, Some(false));
+        let (text, ready) = doctor(&probe, &config());
+        assert!(ready, "{text}");
+        assert!(text.contains("Devices: none turned on"), "{text}");
+        assert!(text.contains("p2pc-agent share set --devices kvm"), "{text}");
+        let inventory = |probe: &Probe, config: &Config| inventory_text(&probe.clone().report(config).unwrap());
+        assert!(
+            !inventory(&probe, &config()).contains("devices"),
+            "the inventory text of before"
+        );
+        assert!(inventory(&probe, &with_kvm).contains("devices     kvm (only for the jobs that ask)\n"));
+        // Turned on and usable.
+        let (text, ready) = doctor(&probe, &with_kvm);
+        assert!(ready, "{text}");
+        assert!(text.contains("  - kvm: offered to the jobs that ask for it"), "{text}");
+        assert!(!text.contains("NOT offered"), "{text}");
+        // The usual case of a Linux machine and of a WSL2 node: 0660 root:kvm. The same check, each profile's fix.
+        for (platform, fix, other) in [
+            (Platform::Linux, KVM_GROUP_ONLY_FIX_LINUX, KVM_GROUP_ONLY_FIX_WSL2),
+            (Platform::Wsl2, KVM_GROUP_ONLY_FIX_WSL2, KVM_GROUP_ONLY_FIX_LINUX),
+        ] {
+            for in_group in [Some(true), Some(false)] {
+                probe.platform = platform;
+                probe.kvm = facts(0o660, OpenCheck::Ok, in_group);
+                let (text, ready) = doctor(&probe, &with_kvm);
+                assert!(ready, "a device that is not offered blocks nothing:\n{text}");
+                assert!(text.contains("  - kvm: NOT offered"), "{text}");
+                assert!(text.contains("  [!] kvm_group_only: "), "{text}");
+                assert!(text.contains(&format!("      fix: {fix}")), "{platform:?}:\n{text}");
+                assert!(!text.contains(other), "{platform:?}:\n{text}");
+                let membership = if in_group == Some(true) {
+                    "is in group `kvm`"
+                } else {
+                    "is not in group `kvm`"
+                };
+                assert!(text.contains(membership), "{in_group:?}:\n{text}");
+                assert!(text.contains("The agent never changes the mode itself"), "{text}");
+                assert!(!text.contains("[x] kvm"), "never a blocking problem:\n{text}");
+                let listed = inventory(&probe, &with_kvm);
+                assert!(
+                    listed.contains("devices     none (only for the jobs that ask)\n"),
+                    "{listed}"
+                );
+                assert!(
+                    listed.contains("warning     device `kvm` is not offered: kvm_group_only"),
+                    "{listed}"
+                );
+            }
+        }
+        probe.platform = Platform::Linux;
+        // The other failed checks, each by its code.
+        let mut wrong = FakeDevices::kvm_node(0o666);
+        wrong.minor = 200;
+        let failing = [
+            (
+                "kvm_missing",
+                KvmFacts {
+                    node: NodeStat::Missing,
+                    open: OpenCheck::NotChecked("there is no device to open".into()),
+                    group: None,
+                    in_group: None,
+                },
+            ),
+            (
+                "kvm_not_device",
+                KvmFacts {
+                    node: NodeStat::Found(wrong),
+                    open: OpenCheck::NotChecked("it is not the KVM device".into()),
+                    group: None,
+                    in_group: None,
+                },
+            ),
+            (
+                "kvm_not_openable",
+                facts(0o666, OpenCheck::Failed("Permission denied (os error 13)".into()), None),
+            ),
+        ];
+        for (code, kvm) in failing {
+            probe.kvm = kvm;
+            let (text, ready) = doctor(&probe, &with_kvm);
+            assert!(ready, "{code}:\n{text}");
+            assert!(text.contains(&format!("  [!] {code}: ")), "{code}:\n{text}");
+            let fixes = text.split("  - kvm: NOT offered").nth(1).unwrap();
+            assert!(fixes.contains("      fix: "), "{code}:\n{text}");
+        }
+        // gVisor has no device passthrough.
+        probe.kvm = facts(0o666, OpenCheck::Ok, None);
+        let mut runsc = with_kvm.clone();
+        runsc.runtime = crate::config::Runtime::Runsc;
+        let (text, _) = doctor(&probe, &runsc);
+        assert!(text.contains("  [!] job_devices_unsupported: "), "{text}");
+        // Run as another user than the agent's: the open says nothing about the agent, and doctor says so.
+        probe.kvm = facts(
+            0o666,
+            OpenCheck::NotChecked("the data dir belongs to uid 959, and this runs as uid 0".into()),
+            None,
+        );
+        let (text, ready) = doctor(&probe, &with_kvm);
+        assert!(ready, "{text}");
+        assert!(
+            text.contains("  - kvm: the open check was not checked (the data dir belongs to uid 959"),
+            "{text}"
+        );
+        assert!(!text.contains("kvm: offered"), "{text}");
+
+        // A `devices` default in containers.conf: blocking, with the file and the fix.
+        probe.kvm = facts(0o666, OpenCheck::Ok, None);
+        probe.problems = containers_conf_problems(&[ConfDevices {
+            file: "/etc/containers/containers.conf".into(),
+            devices: vec!["/dev/kvm".into()],
+            unreadable: None,
+        }]);
+        for cfg in [config(), with_kvm.clone()] {
+            let (text, ready) = doctor(&probe, &cfg);
+            assert!(!ready, "{text}");
+            assert!(
+                text.contains("[x] containers_conf_devices: /etc/containers/containers.conf sets a `devices` default"),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "      fix: in /etc/containers/containers.conf: {CONTAINERS_CONF_DEVICES_FIX}"
+                )),
+                "{text}"
+            );
+            assert!(text.contains("Result: NOT READY"), "{text}");
+        }
     }
 
     fn render_probe(probe: &Probe) -> String {

@@ -30,6 +30,10 @@ pub struct Host {
     flights: Arc<SingleFlight>,
     /// What is left of the process's wait for a fresh WSL2 boot status ([`crate::inventory::boot`]).
     boot_wait: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// The syscalls of the job-device check (H2 §11.6): the real ones, unless a test scripts them.
+    devices: Arc<dyn crate::devices::DeviceAccess>,
+    /// Where Podman looks for `containers.conf`: from the agent's own environment, which Podman inherits.
+    containers_conf_env: crate::devices::ContainersConfEnv,
 }
 
 /// One guard per kind of blocking work (T07b review, carry-over 2).
@@ -111,6 +115,8 @@ impl Host {
             path_env: std::env::var("PATH").ok(),
             flights: Arc::default(),
             boot_wait: Arc::default(),
+            devices: Arc::new(crate::devices::SystemDevices),
+            containers_conf_env: crate::devices::ContainersConfEnv::system(),
         }
     }
 
@@ -124,7 +130,36 @@ impl Host {
             path_env: None,
             flights: Arc::default(),
             boot_wait: Arc::default(),
+            // The real syscalls, on paths under `root`; and no `containers.conf` location from an environment.
+            devices: Arc::new(crate::devices::SystemDevices),
+            containers_conf_env: crate::devices::ContainersConfEnv::default(),
         }
+    }
+
+    /// The syscalls of the job-device check.
+    #[must_use]
+    pub fn devices(&self) -> &Arc<dyn crate::devices::DeviceAccess> {
+        &self.devices
+    }
+
+    /// Scripts the syscalls of the job-device check (tests: a test cannot make a character device).
+    #[must_use]
+    pub fn with_devices(mut self, devices: Arc<dyn crate::devices::DeviceAccess>) -> Self {
+        self.devices = devices;
+        self
+    }
+
+    /// Where Podman looks for `containers.conf`.
+    #[must_use]
+    pub fn containers_conf_env(&self) -> &crate::devices::ContainersConfEnv {
+        &self.containers_conf_env
+    }
+
+    /// Sets the environment Podman would read its `containers.conf` location from (tests).
+    #[must_use]
+    pub fn with_containers_conf_env(mut self, env: crate::devices::ContainersConfEnv) -> Self {
+        self.containers_conf_env = env;
+        self
     }
 
     /// The single-flight guards of this host's blocking work.

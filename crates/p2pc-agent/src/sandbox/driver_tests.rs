@@ -539,6 +539,7 @@ fn job() -> JobSpec {
             memory_mb: 512,
             gpu: 0,
             disk_mb: 1,
+            devices: Vec::new(),
         },
         timeout_s: 5,
         egress: JobEgress::default(),
@@ -701,6 +702,192 @@ fn gpu_selection_per_profile() {
                 .unwrap()
                 .contains(&"--device".to_string())
         );
+    });
+}
+
+/// SI-H2-23 (H2 §11.6 "What a job gets", "Lease acceptance"): a lease gets `/dev/kvm` only when its job asks for it,
+/// the owner turned it on and the check passes at that moment; then exactly the one fixed argument, and nothing else
+/// that widens the sandbox. A job that does not ask gets no device on the same node. When the check fails, or the
+/// owner turned the device off since the last inventory, the lease is `device_unavailable` and nothing is started.
+#[test]
+fn si_h2_23_a_lease_gets_the_device_only_when_it_asks_and_the_check_passes() {
+    use p2pc_proto::api::JobDevice;
+
+    use crate::config::Share;
+    use crate::devices::{DeviceGate, FakeDevices, FileKind, NodeStat};
+    use crate::host::Host;
+
+    const KVM_ARG: &str = "--device=/dev/kvm:/dev/kvm:rw";
+    guarded(Clock::Real, || async {
+        let fx = Fx::new();
+        let kvm = FakeDevices::usable();
+        let host = Host::with_root(fx.data.path()).with_devices(Arc::new(kvm.clone()));
+        let on = Share {
+            devices: vec![JobDevice::Kvm],
+            ..Share::default()
+        };
+        let (share, share_rx) = tokio::sync::watch::channel(on.clone());
+        let with_gate = |platform: Platform| {
+            let mut cfg = fx.cfg(platform);
+            cfg.devices = Some(DeviceGate::new(share_rx.clone(), host.clone(), cfg.runtime, platform));
+            cfg
+        };
+        let asks = |devices: &[&str]| {
+            let mut lease = fx.lease();
+            lease.job.resources.devices = devices.iter().map(ToString::to_string).collect();
+            lease
+        };
+        let created = |engine: &MockEngine| engine.0.lock().unwrap().create_argv.clone().unwrap();
+        let about_devices = |argv: &[String]| -> Vec<String> {
+            argv.iter()
+                .filter(|a| {
+                    a.contains("kvm")
+                        || a.starts_with("--device")
+                        || a.starts_with("--group-add")
+                        || a.starts_with("--cap-add")
+                        || a.starts_with("--privileged")
+                })
+                .cloned()
+                .collect()
+        };
+
+        for platform in [Platform::Linux, Platform::Wsl2] {
+            // The job asks, the node offers: one argument, the fixed one.
+            let engine = MockEngine::with(|s| s.exit_now = Some(0));
+            let d = fx.driver_with(with_gate(platform), engine.clone());
+            assert_eq!(d.admit(&asks(&["kvm"])), Ok(()));
+            finished(run(&d, &fx, asks(&["kvm"])).await.0);
+            let with_kvm = created(&engine);
+            assert_eq!(about_devices(&with_kvm), [KVM_ARG], "{platform:?}");
+            // The next job on the same node does not ask: its container is the one of a node that offers nothing.
+            let engine = MockEngine::with(|s| s.exit_now = Some(0));
+            let d = fx.driver_with(with_gate(platform), engine.clone());
+            let lease = fx.lease();
+            let lease_id = lease.lease_id;
+            assert_eq!(d.admit(&lease), Ok(()));
+            finished(run(&d, &fx, lease).await.0);
+            let without = created(&engine);
+            assert!(about_devices(&without).is_empty(), "{platform:?}: {without:?}");
+            let plain_engine = MockEngine::with(|s| s.exit_now = Some(0));
+            let plain = fx.driver_with(fx.cfg(platform), plain_engine.clone());
+            let mut same = fx.lease();
+            same.lease_id = lease_id;
+            finished(run(&plain, &fx, same).await.0);
+            assert_eq!(without, created(&plain_engine), "{platform:?}: byte for byte");
+            // The only difference a device makes is its one argument.
+            let rest: Vec<&String> = with_kvm.iter().filter(|a| *a != KVM_ARG).collect();
+            assert_eq!(rest.len(), without.len(), "{platform:?}");
+        }
+
+        let refused =
+            |d: PodmanDriver<MockEngine, FsCgroups>, engine: MockEngine, lease: LeaseContext, why: &'static str| {
+                let fx = &fx;
+                async move {
+                    let before = fx.data_entries();
+                    assert_eq!(d.admit(&lease), Err(LeaseRejectReason::DeviceUnavailable), "{why}");
+                    // And once more in `prepare`, for a lease that did not come through the executor.
+                    assert_eq!(
+                        run(&d, fx, lease).await.0,
+                        LeaseReport::Rejected(LeaseRejectReason::DeviceUnavailable),
+                        "{why}"
+                    );
+                    assert!(engine.calls().is_empty(), "{why}: {:?}", engine.calls());
+                    assert_eq!(fx.data_entries(), before, "{why}: nothing was made for it");
+                }
+            };
+        // The check fails now, whatever the last inventory said.
+        type Break = Box<dyn Fn(&FakeDevices)>;
+        let broken: [(&str, Break); 6] = [
+            ("gone", Box::new(|k| k.set_node(NodeStat::Missing))),
+            (
+                "a symbolic link",
+                Box::new(|k| {
+                    let mut node = FakeDevices::kvm_node(0o777);
+                    node.kind = FileKind::Symlink;
+                    k.set_node(NodeStat::Found(node));
+                }),
+            ),
+            (
+                // `lstat` reports a block device as "not a character device", with the same numbers or not.
+                "a block device",
+                Box::new(|k| {
+                    let mut node = FakeDevices::kvm_node(0o666);
+                    node.kind = FileKind::Other;
+                    k.set_node(NodeStat::Found(node));
+                }),
+            ),
+            (
+                "group only",
+                Box::new(|k| k.set_node(NodeStat::Found(FakeDevices::kvm_node(0o660)))),
+            ),
+            (
+                "another device",
+                Box::new(|k| {
+                    let mut node = FakeDevices::kvm_node(0o666);
+                    node.major = 1;
+                    k.set_node(NodeStat::Found(node));
+                }),
+            ),
+            ("cannot open", Box::new(|k| k.set_open(Err("Permission denied".into())))),
+        ];
+        for (why, break_it) in broken {
+            break_it(&kvm);
+            let engine = MockEngine::default();
+            let d = fx.driver_with(with_gate(Platform::Linux), engine.clone());
+            refused(d, engine, asks(&["kvm"]), why).await;
+            kvm.set_node(NodeStat::Found(FakeDevices::kvm_node(0o666)));
+            kvm.set_open(Ok(()));
+        }
+        // The owner turned it off after the inventory that offered it.
+        share.send_replace(Share::default());
+        let engine = MockEngine::default();
+        let d = fx.driver_with(with_gate(Platform::Linux), engine.clone());
+        refused(d, engine, asks(&["kvm"]), "turned off").await;
+        share.send_replace(on);
+        // gVisor: no device, ever.
+        let engine = MockEngine::default();
+        let mut cfg = fx.cfg(Platform::Linux);
+        cfg.runtime = Runtime::Runsc;
+        cfg.devices = Some(DeviceGate::new(
+            share_rx.clone(),
+            host.clone(),
+            Runtime::Runsc,
+            Platform::Linux,
+        ));
+        refused(fx.driver_with(cfg, engine.clone()), engine, asks(&["kvm"]), "runsc").await;
+        // A driver that was given no gate offers nothing.
+        let engine = MockEngine::default();
+        refused(
+            fx.driver_with(fx.cfg(Platform::Linux), engine.clone()),
+            engine,
+            asks(&["kvm"]),
+            "no gate",
+        )
+        .await;
+
+        // A name outside the closed list is `invalid_job`: no string of a job chooses a host path.
+        for bad in [
+            &["fuse"][..],
+            &["/dev/kvm"],
+            &["kvm", "/dev/sda"],
+            &["kvm", "kvm"],
+            &["../kvm"],
+        ] {
+            let engine = MockEngine::default();
+            let d = fx.driver_with(with_gate(Platform::Linux), engine.clone());
+            assert_eq!(
+                run(&d, &fx, asks(bad)).await.0,
+                LeaseReport::Rejected(LeaseRejectReason::InvalidJob),
+                "{bad:?}"
+            );
+            assert!(engine.calls().is_empty(), "{bad:?}");
+        }
+        // The check ran for the leases that asked, and never for the ones that did not.
+        let opens = kvm.opens();
+        let engine = MockEngine::with(|s| s.exit_now = Some(0));
+        let d = fx.driver_with(with_gate(Platform::Linux), engine.clone());
+        finished(run(&d, &fx, fx.lease()).await.0);
+        assert_eq!(kvm.opens(), opens, "a job that does not ask checks nothing");
     });
 }
 

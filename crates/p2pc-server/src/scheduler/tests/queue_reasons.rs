@@ -89,3 +89,53 @@ mt_test!(a_job_says_why_no_node_takes_it, async {
     fx.sched.tick().await.clean();
     assert_eq!(fx.code(job).await.as_deref(), Some(reason_code::NO_NODE_ONLINE));
 });
+
+/// SI-H2-23 (H2 §11.6 "Scheduler", §7.2): a job that asks for `kvm` is never offered to a node whose agent did not
+/// declare `job_devices`, nor to one that does not offer the device. Among nodes that only lack the device it waits
+/// with `device_not_offered` and the §11.6 `reason`; a list from an agent without the capability is not believed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_job_says_no_node_offers_its_device() {
+    let fx = Fx::new().await;
+    let node = fx.node(4.0, 8192, 0).await;
+    let job = fx
+        .job_with(serde_json::json!({
+            "image": "docker.io/library/alpine:3", "command": ["true"],
+            "resources": {"cpu": 1, "memory_mb": 512, "devices": ["kvm"]},
+        }))
+        .await;
+    // An older agent: the capability comes first (H2 §7.2).
+    assert_eq!(fx.sched.tick().await.clean().offered, 0);
+    assert_eq!(fx.code(job).await.as_deref(), Some(reason_code::MISSING_CAPABILITY));
+    // A list from an agent that never declared the capability is ignored.
+    fx.set_devices(node, false, &["kvm"]).await;
+    assert_eq!(fx.sched.tick().await.clean().offered, 0);
+    assert_eq!(fx.code(job).await.as_deref(), Some(reason_code::MISSING_CAPABILITY));
+    // The agent declares it, and its owner has not turned `kvm` on.
+    fx.set_devices(node, true, &[]).await;
+    assert_eq!(fx.sched.tick().await.clean().offered, 0);
+    let row = fx.row(job).await;
+    assert_eq!(row.reason_code.as_deref(), Some(reason_code::DEVICE_NOT_OFFERED));
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("no node offers device `kvm`: turn it on for a node with `p2pc-agent share set --devices kvm`")
+    );
+    assert_eq!(
+        row.to_job().reason_code,
+        row.reason_code,
+        "GET /v1/jobs/{{id}} shows it"
+    );
+    assert!(fx.sent().leases.is_empty(), "nothing was offered");
+    // A name the hub does not know does not stand in for the one asked for.
+    fx.set_devices(node, true, &["fuse"]).await;
+    assert_eq!(fx.sched.tick().await.clean().offered, 0);
+    assert_eq!(fx.code(job).await.as_deref(), Some(reason_code::DEVICE_NOT_OFFERED));
+    // A job that asks for no device runs on that node all the while.
+    let plain = fx.job(1.0, 512, 0).await;
+    assert_eq!(fx.sched.tick().await.clean().offered, 1);
+    assert_eq!(fx.code(plain).await, None);
+    // The owner turns it on: the job is offered, and the code and the text are gone.
+    fx.set_devices(node, true, &["kvm"]).await;
+    assert_eq!(fx.sched.tick().await.clean().offered, 1);
+    let row = fx.row(job).await;
+    assert_eq!((row.reason_code, row.reason), (None, None));
+}

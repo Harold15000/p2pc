@@ -278,6 +278,89 @@ inventory is re-checked every 10 minutes, but it does not make the driver ready.
 `CPUWeight=100` was added, re-run `install-node.sh` (or copy the new unit and run `systemctl --user -M p2pc@
 daemon-reload`) so that `podman info` agrees too.
 
+### Job devices: letting jobs use `/dev/kvm`
+
+A job can ask for hardware virtualization by name (`p2pc run --device kvm`, for example for an Android emulator). A
+node gives `/dev/kvm` to such a job only after its owner turned the device on, and never to a job that did not ask.
+It is **off by default**, and it is your decision for each machine: a job with `/dev/kvm` reaches the host kernel's
+KVM interface ([residual risk R-22](../docs/security/residual-risks.md)).
+
+**Turn it on** (and off again with `--devices none`), on the node:
+
+```bash
+# Linux
+sudo runuser -u p2pc -- sh -c 'cd / && exec p2pc-agent share set --devices kvm'
+```
+
+```powershell
+# Windows, from PowerShell
+wsl -d p2pc-node -u root --exec /usr/bin/env P2PC_AGENT_CONFIG=/var/lib/p2pc/agent.toml /usr/local/bin/p2pc-agent share set --devices kvm
+```
+
+It writes `devices = ["kvm"]` under `[share]` in `agent.toml`. A running agent takes it up within seconds, with no
+restart, and `p2pc machines` then shows `kvm` in the node's `DEVICES` column. Who may send such a job is a separate
+setting, on the key: `p2pc keys create --device kvm` ([docs/cli.md](../docs/cli.md)).
+
+**The node offers `kvm` only while its own check passes.** The check is the same on Linux and on WSL2, and
+`p2pc-agent doctor` shows its result under "Devices", with the fix of the check that failed. A device that is not
+offered never makes the node "not ready": the node keeps running every job that does not ask for it.
+
+| Doctor says | What it means | What to do |
+|---|---|---|
+| `job_devices_unsupported` | The runtime is `runsc` (gVisor). | Use `runtime = "crun"`, or do not offer the device. |
+| `kvm_missing` | There is no `/dev/kvm`. | Turn on virtualization in the firmware (Intel VT-x, AMD-V), load the module (`sudo modprobe kvm_intel` or `kvm_amd`), or turn on nested virtualization (in a virtual machine, and on WSL2). |
+| `kvm_not_device` | `/dev/kvm` is not the KVM device (character device 10:232): a link, a file, another device. | Something replaced the node: remove it and load the module again, or restart. |
+| `kvm_group_only` | The mode has no read and write for "others" (usually `crw-rw---- root kvm`). | See "The mode `/dev/kvm` needs" below. |
+| `kvm_not_openable` | The agent's own user cannot open it read-write. | Look for a security policy (SELinux, AppArmor) that refuses it. |
+
+**The mode `/dev/kvm` needs: `crw-rw-rw-` (0666).** A job's process is neither the owner of the device nor in its
+group: in a rootless container it runs under a sub-id of the user `p2pc`, and in the WSL2 distro under a uid of
+`--userns=auto`. Adding `p2pc` to the group `kvm` does not help a job, so the agent asks for read and write for
+"others", checks it, and **never changes the mode itself**. Check it with `ls -l /dev/kvm`.
+
+- **Linux.** Some distributions already create it as `crw-rw-rw-`. Where it is `crw-rw---- root kvm`, a udev rule
+  sets the mode at every boot. It gives KVM to **every local user** of that machine, not only to jobs:
+
+  ```bash
+  echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-p2pc-kvm.rules
+  sudo udevadm control --reload
+  sudo udevadm trigger /dev/kvm
+  ls -l /dev/kvm                    # crw-rw-rw-
+  ```
+
+- **Windows (WSL2).** `/dev/kvm` exists in the distro only when WSL has nested virtualization (Windows 11, on a
+  processor that supports it). The mode must be set again at every start of the distro, by a boot step in the node
+  distro that runs `chmod 0666 /dev/kvm`. The installer and the image do not add that step, and the agent does not
+  either. Two warnings: the WSL2 VM's `/dev` may be shared by every distro of that Windows user, so the change would
+  reach all of them (not verified); and job devices have not been run on a real WSL2 node yet (the spec's open item
+  O-18), so on Windows treat this as experimental.
+
+After the change the node offers the device at the agent's next detection (at most 10 minutes, or at once after a
+restart of the agent).
+
+**Remove a `devices` default from `containers.conf`.** Before job devices existed, the only way to give a job
+`/dev/kvm` was a default for every container, such as:
+
+```toml
+[containers]
+devices = ["/dev/kvm:/dev/kvm:rwm"]
+```
+
+That hands the device to **every** job on the node, whether it asked or not. An agent with job devices refuses to run
+jobs while such a line is in any `containers.conf` that Podman reads for its user: the node is "not ready", and
+`p2pc-agent doctor` shows `containers_conf_devices` with the name of each file. The files it reads are
+`/usr/share/containers/containers.conf`, `/etc/containers/containers.conf`, the user's own
+(`~/.config/containers/containers.conf`; for the Linux node's user, `/var/lib/p2pc/.config/containers/containers.conf`),
+their `containers.conf.d` drop-ins, and the files named by `CONTAINERS_CONF` and `CONTAINERS_CONF_OVERRIDE` in the
+agent's environment. A file it cannot read or parse counts as one that sets a default. The fix:
+
+1. delete the `devices` line from each file doctor names;
+2. turn the device on for the jobs that ask: `p2pc-agent share set --devices kvm` (the commands above);
+3. run `p2pc-agent doctor` again, then restart the agent (Linux: `sudo systemctl --user -M p2pc@ restart p2pc-agent`;
+   Windows: `.\install.ps1 -Stop`, then `.\install.ps1 -Start`).
+   A running agent reports the node ready again at its next detection (at most 10 minutes), but one that started
+   while the line was there runs jobs again only after a restart: it builds its sandbox driver once, when it starts.
+
 ### How to remove it
 
 Linux:

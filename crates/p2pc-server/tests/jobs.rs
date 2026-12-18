@@ -1217,6 +1217,7 @@ impl p2pc_server::node_directory::NodeDirectory for FakeDirectory {
             p2pc_server::node_directory::NodeMatch {
                 matching_nodes: self.matching,
                 free_nodes: self.free,
+                ..Default::default()
             }
         })
     }

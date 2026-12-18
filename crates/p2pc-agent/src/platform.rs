@@ -207,6 +207,9 @@ pub struct SandboxFacts {
     pub runtime: Runtime,
     /// Whether that runtime's binary ran.
     pub runtime_tool: Tool,
+    /// Every `containers.conf` Podman reads that sets a `devices` default, or that could not be checked for one
+    /// (H2 §11.6, [`crate::devices::containers_conf_devices`]). Empty on a node that passes.
+    pub containers_conf: Vec<crate::devices::ConfDevices>,
 }
 
 /// One unmet requirement, with how to fix it.
@@ -255,6 +258,9 @@ pub fn check(platform: Platform, f: &SandboxFacts) -> Vec<Problem> {
     }
     check_podman(platform, f, &mut problems);
     check_runtime(f, &mut problems);
+    // H2 §11.6: a `devices` default in a `containers.conf` reaches every container, so no job may start while one is
+    // set. The same on both profiles.
+    problems.extend(crate::devices::containers_conf_problems(&f.containers_conf));
     problems
 }
 
@@ -549,6 +555,7 @@ mod tests {
             runtime_tool: Tool::Available {
                 version: Some("1.14.1".into()),
             },
+            containers_conf: Vec::new(),
         }
     }
 
@@ -899,6 +906,53 @@ mod tests {
         });
         assert_eq!(problems.len(), 8, "{problems:?}");
         assert!(problems.iter().all(|p| !p.hint.is_empty()));
+    }
+
+    /// SI-H2-23 (H2 §11.6 "`containers_conf_devices`"): each `containers.conf` that sets a `devices` default, or
+    /// that cannot be checked for one, is a blocking problem of both profiles, naming the file.
+    #[test]
+    fn a_containers_conf_devices_default_is_a_problem_of_every_profile() {
+        use crate::devices::ConfDevices;
+        let found = vec![
+            ConfDevices {
+                file: "/etc/containers/containers.conf".into(),
+                devices: vec!["/dev/kvm".into()],
+                unreadable: None,
+            },
+            ConfDevices {
+                file: "/etc/containers/containers.conf.d/10-site.conf".into(),
+                devices: Vec::new(),
+                unreadable: Some("invalid TOML".into()),
+            },
+        ];
+        for (platform, good) in [(Platform::Linux, good_linux()), (Platform::Wsl2, good_wsl2())] {
+            assert!(check(platform, &good).is_empty(), "{platform:?}");
+            let facts = SandboxFacts {
+                containers_conf: found.clone(),
+                ..good
+            };
+            let problems = check(platform, &facts);
+            assert_eq!(
+                problems.iter().map(|p| p.code).collect::<Vec<_>>(),
+                ["containers_conf_devices", "containers_conf_devices"],
+                "{platform:?}"
+            );
+            assert!(
+                problems[0]
+                    .detail
+                    .starts_with("/etc/containers/containers.conf sets a `devices` default (/dev/kvm)")
+            );
+            assert!(
+                problems[0].hint.contains("p2pc-agent share set --devices kvm"),
+                "{}",
+                problems[0].hint
+            );
+            assert!(
+                problems[1].detail.contains("10-site.conf cannot be checked"),
+                "{}",
+                problems[1].detail
+            );
+        }
     }
 
     #[test]

@@ -52,6 +52,11 @@
 //! - a share change re-detects the inventory at once, so a new offer, or the pause itself, goes out as
 //!   `InventoryUpdate` in seconds.
 //!
+//! **Job devices** (H2 §6.1, §11.6). Every session declares `job_devices`, whether or not the owner turned a device
+//! on: what the node offers is `Inventory.devices`, which each detection fills from the share in force and the check
+//! of [`crate::devices`]. A lease refused with `device_unavailable` re-detects the inventory at once, so the hub
+//! learns what changed without waiting for the 10-minute tick.
+//!
 //! [`leave`] is `p2pc-agent leave`'s own short connection: `Hello`, `Welcome`, `Leave`, and the hub's close.
 //!
 //! **Control frames first** (T10a review, P2-1). Job messages (`JobStarted`, `LogChunk`, `JobFinished`) have their
@@ -238,6 +243,9 @@ impl Shared {
             features.push(capability::SHARE_UPDATE.to_string());
             features.push(capability::APPROVAL.to_string());
         }
+        // H2 §6.1, §11.6: every agent of this version, whether or not its owner turned a device on. What it offers
+        // is `Inventory.devices`; a lease for a device it does not offer is `device_unavailable`.
+        features.push(capability::JOB_DEVICES.to_string());
         features
     }
 
@@ -608,7 +616,7 @@ pub async fn run(
 async fn drive(
     shared: &Shared,
     io: &mut Io,
-    decisions: &mut JoinSet<()>,
+    decisions: &mut JoinSet<bool>,
     inventory: Inventory,
     shutdown: &mut watch::Receiver<bool>,
     network: &mut NetworkEvents,
@@ -771,7 +779,18 @@ async fn drive(
                 }
             }
             // Reap the answered decisions, so the set stays as small as the decisions in progress.
-            Some(_) = decisions.join_next(), if !decisions.is_empty() => {}
+            Some(decided) = decisions.join_next(), if !decisions.is_empty() => {
+                // H2 §11.6 "Lease acceptance": a lease was refused with `device_unavailable`, so what the node
+                // offers is not what the hub believes. Detect now: the `InventoryUpdate` goes out at once.
+                if matches!(decided, Ok(true)) {
+                    tracing::info!("a device check failed at lease acceptance; detecting the inventory again");
+                    if detection.is_none() {
+                        detection = Some(spawn_detection(shared));
+                    } else {
+                        detect_again = true;
+                    }
+                }
+            }
             () = tokio::time::sleep_until(last_heard + silence) => {
                 tracing::warn!(silent_s = silence.as_secs(), "no message from the server; reconnecting");
                 return SessionEnd::Lost { welcomed: true };
@@ -869,7 +888,7 @@ async fn send_heartbeat(shared: &Shared, io: &Io, seq: &mut u64) -> Option<Sessi
 }
 
 /// Routes one message. `Some` ends the session.
-async fn route(shared: &Shared, io: &Io, decisions: &mut JoinSet<()>, msg: ServerMsg) -> Option<SessionEnd> {
+async fn route(shared: &Shared, io: &Io, decisions: &mut JoinSet<bool>, msg: ServerMsg) -> Option<SessionEnd> {
     match msg {
         ServerMsg::HeartbeatAck { seq } => {
             tracing::trace!(seq, "heartbeat acknowledged");
@@ -932,6 +951,8 @@ async fn route(shared: &Shared, io: &Io, decisions: &mut JoinSet<()>, msg: Serve
                 };
                 let _ = outbox.send(answer).await;
                 drop(permit);
+                // Whether the session must detect the inventory again at once (H2 §11.6).
+                matches!(decision, LeaseDecision::Reject(LeaseRejectReason::DeviceUnavailable))
             });
         }
         // Bounded: a slow implementation must never stall the connection's reads (T05b review, P3-1).

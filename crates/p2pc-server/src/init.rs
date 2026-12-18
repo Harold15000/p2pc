@@ -353,6 +353,7 @@ async fn create_database(
         scopes: vec![Scope::Admin],
         daily_unit_cap: None,
         allowed_images: None,
+        allowed_devices: Vec::new(),
         label: Some("admin (init)".to_string()),
         expires_at: None,
     };

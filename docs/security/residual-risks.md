@@ -630,3 +630,56 @@ security test, P3 is an improvement. The review found no P1.
     app runs one binding test and none of the other web checks (`scripts/build-web.sh:138-143`,
     `.github/workflows/release.yml:134-135`) (P3).
 - **What would close it.** An advisory check of the lockfile in CI. An SBOM of the npm packages in the release.
+
+## R-22 · A job with `kvm` reaches the host kernel's KVM interface (H2 §11.5, §11.6)
+
+Added with job devices, after the review that wrote R-3 to R-21. Its code is named by file and function, without line
+numbers. Nothing was run against real Podman or a real `/dev/kvm` for this entry: the tests that do are `#[ignore]`d
+(`crates/p2pc-agent/tests/podman_real.rs`) and need a test node.
+
+- **Risk.** A job that asks for the device `kvm` gets the host's `/dev/kvm` in its container, read-write. KVM's
+  ioctls are a much larger kernel surface than a plain container reaches, and a KVM bug can give the job the host.
+- **Who is exposed.** The provider whose machine offers `kvm`, and through an escape the owner (R-3, when that
+  machine is the hub PC). No other machine: a node that did not turn the device on never gives it to any job.
+- **Mitigation in the code.**
+  - Off by default. A node offers a device only after its owner listed it in `[share] devices`
+    (`p2pc-agent share set --devices kvm`; `Share::devices` in `crates/p2pc-agent/src/config.rs`), and only while the
+    agent's check passes (`check_kvm` in `crates/p2pc-agent/src/devices.rs`): the runtime is not `runsc`, `lstat`
+    finds the character device 10:232 and not a link, its mode has read and write for others, and the agent opens it
+    as its own user. The agent never changes the mode.
+  - Only the job that asked gets it. The argument is one fixed string per name of a closed list in the code,
+    `--device=/dev/kvm:/dev/kvm:rw` (`device_arg` and `create_argv` in `crates/p2pc-agent/src/sandbox/argv.rs`): no
+    string of a job reaches the argv, there is no `m` permission, no `--group-add`, no capability and no
+    `--privileged`, and a job that did not ask has the argv it had before, byte for byte (the golden tests there).
+    Every other restriction of the sandbox stays (R-3).
+  - The check runs again when a lease is accepted (`DeviceGate::admit`), against the share in force at that moment. A
+    lease for a device that is not offered gets `device_unavailable`, and nothing is started.
+  - A `devices` default in a `containers.conf` that Podman reads would give the device to every container. While one
+    is there the sandbox is not ready and the node gets no job (`containers_conf_devices` in
+    `crates/p2pc-agent/src/devices.rs` and `crates/p2pc-agent/src/platform.rs`); a file that cannot be read or parsed
+    counts as one.
+  - Who may ask: a key with the `admin` scope, or a key whose `allowed_devices` names the device; a paired device
+    never, whatever its scopes (`PrincipalLimits::may_ask_for_device` in `crates/p2pc-proto/src/validate/h2_api.rs`, checked by
+    `POST /v1/jobs`, `POST /v1/estimate` and a template launch). A key grants only devices its creator may ask for
+    (`check_limits_no_escalation`).
+  - The hub places a device job only on a node that declared `job_devices` and offers every requested name
+    (`crates/p2pc-server/src/scheduler/fit.rs`), and reads `Inventory.devices` only from such an agent.
+  - Owner's jobs only (SI-1), in pool `mine`: the one pool that may carry `resources.devices`.
+- **What is left.**
+  - The whole kernel surface of KVM, for the jobs that ask on the nodes that offer it. Nothing narrows the ioctls a
+    job may call. **(H)** Podman's default seccomp profile does not filter them by request; this was not checked.
+  - The mode the check asks for, `crw-rw-rw-`, is a property of the machine and not of the job. On Linux a udev rule
+    that sets it gives KVM to every local user of that machine. On WSL2 it must be set at every start of the distro,
+    and **(H)** the WSL2 VM's `/dev` may be shared by every distro of that Windows user, so the change would reach all
+    of them (not verified). Job devices have not been run on a real WSL2 node (the spec's open item O-18).
+  - Devices are shared: any number of jobs that asked may hold `/dev/kvm` on a node at once, within its CPU, memory
+    and disk. One job's virtual machines are not isolated from another's by anything but KVM itself.
+  - The agent builds its sandbox driver once, at start. A `devices` default added to `containers.conf` while the
+    agent runs is reported at the next detection (at most 10 minutes), and the hub then places no job there; a lease
+    accepted before that still runs with Podman's default (P3).
+  - A paired device with the `admin` scope cannot ask for a device, but it can create an `admin` key, which can
+    (the scopes rule of H1 §5). The spec's rules, read literally, give this; whether it is intended is an open
+    question for the spec.
+- **What would close it.** A VM-class sandbox that gives the job a KVM device inside its own guest, never the host's
+  (H2 §11.6 "Security", hard rule 1). Short of that: read `containers.conf` again at lease acceptance; a seccomp
+  profile for device jobs that allows only the KVM ioctls an emulator needs **(H)**.

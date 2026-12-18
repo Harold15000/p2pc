@@ -1070,6 +1070,7 @@ mod tests {
             scopes: vec![crate::api::Scope::Admin],
             daily_unit_cap: None,
             allowed_images: None,
+            allowed_devices: Vec::new(),
             created_at: datetime!(2026-11-05 10:00:00 UTC),
             expires_at: None,
             last_used_at: None,

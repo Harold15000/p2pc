@@ -86,6 +86,9 @@ impl DeviceRow {
             allowed_images: self.allowed_images.clone(),
             expires_at: self.expires_at,
             blobs_quota_mb: self.blobs_quota_mb,
+            // H2 §11.6: a device has no `allowed_devices`, and never asks for a job device.
+            allowed_devices: Vec::new(),
+            device_principal: true,
         }
     }
 

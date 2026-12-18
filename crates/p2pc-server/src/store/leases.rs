@@ -745,6 +745,7 @@ struct RawQueued {
     kind: String,
     volumes: Option<String>,
     blob_inputs: Option<i64>,
+    devices: Option<String>,
     reason: Option<String>,
     reason_code: Option<String>,
     queued_at: Option<i64>,
@@ -779,7 +780,8 @@ macro_rules! select_queued {
              json_extract(spec_view, '$.placement') AS placement, \
              json_extract(spec_view, '$.timeout_s') AS timeout_s, created_at, kind, \
              json_extract(spec_view, '$.volumes') AS volumes, \
-             json_array_length(spec_view, '$.inputs') AS blob_inputs, reason, reason_code, \
+             json_array_length(spec_view, '$.inputs') AS blob_inputs, \
+             json_extract(spec_view, '$.resources.devices') AS devices, reason, reason_code, \
              (SELECT MAX(e.at) FROM job_events e WHERE e.job_id = jobs.job_id AND e.to_status = 'queued') \
                  AS queued_at \
              FROM jobs WHERE status = 'queued' AND offer_count < ?1 \
@@ -798,6 +800,9 @@ fn decode_queued(raw: RawQueued) -> Result<QueuedJob, StoreError> {
         .map_err(|_| StoreError::Corrupt("jobs.spec_view.volumes"))?;
     let has_volumes = !volumes.is_empty();
     let has_blob_inputs = raw.blob_inputs.unwrap_or(0) > 0;
+    // H2 §11.6: the names the job asks for, left out of the view while empty.
+    let devices: Vec<String> = serde_json::from_str(raw.devices.as_deref().unwrap_or("[]"))
+        .map_err(|_| StoreError::Corrupt("jobs.spec_view.resources.devices"))?;
     Ok(QueuedJob {
         job_id: parse_col(&raw.job_id, "jobs.job_id")?,
         account_id: parse_col(&raw.account_id, "jobs.account_id")?,
@@ -817,7 +822,7 @@ fn decode_queued(raw: RawQueued) -> Result<QueuedJob, StoreError> {
             pools: placement.pools,
             labels: placement.labels,
             node_id: placement.node_id,
-            needs: crate::scheduler::fit::needs(kind, has_volumes, has_blob_inputs),
+            needs: crate::scheduler::fit::needs(kind, has_volumes, has_blob_inputs, !devices.is_empty()),
             volumes: volumes
                 .into_iter()
                 .map(|v| crate::scheduler::fit::VolumeNeed {
@@ -825,6 +830,7 @@ fn decode_queued(raw: RawQueued) -> Result<QueuedJob, StoreError> {
                     max_mb: v.max_mb,
                 })
                 .collect(),
+            devices,
         },
         timeout_s: u32_col(raw.timeout_s.unwrap_or(0), "jobs.spec_view.timeout_s")?,
         kind,

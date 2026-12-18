@@ -28,6 +28,7 @@ use p2pc_agent::connection::state::{StateFile, render_node, render_status, statu
 use p2pc_agent::connection::token::{self, TokenText};
 use p2pc_agent::connection::watchdog::Watchdog;
 use p2pc_agent::connection::{Connector as _, DetectInventory, Uplink};
+use p2pc_agent::devices::{DeviceGate, ShareDevices};
 use p2pc_agent::doctor::{self, Findings, IdentityState};
 use p2pc_agent::executor::SystemClock;
 use p2pc_agent::executor::status::{LeasesFile, render_leases};
@@ -132,6 +133,10 @@ enum ShareAction {
         /// Pause sharing (`true`: new work is refused, running work continues) or resume it (`false`).
         #[arg(long, value_name = "true|false")]
         paused: Option<bool>,
+        /// Host devices that jobs may ask for: `kvm` (this machine's /dev/kvm), or `none`. Off by default. Only a job
+        /// that asks for a device gets it, and only while `p2pc-agent doctor` shows it as offered.
+        #[arg(long, value_name = "none|NAMES")]
+        devices: Option<ShareDevices>,
     },
 }
 
@@ -234,6 +239,7 @@ fn doctor_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         &SystemRunner::default(),
         config.runtime,
         &config.data_dir,
+        &config.share.devices,
         config.detect_timeout(),
     ))?;
     let report = probe.clone().report(&config);
@@ -381,7 +387,16 @@ fn run_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         // The lease executor (T10a): the sandbox driver as this node can build it now, the executor on top of it, the
         // leftovers of an earlier process swept before the first Hello (no checkpointing in v0.1, §9).
         let uplink = Uplink::new();
-        let facts = NodeFacts::detect(&host, &config).await;
+        let mut facts = NodeFacts::detect(&host, &config).await;
+        // `p2pc-agent share set` runs as another process: the share in force follows agent.toml (H2 §8.4).
+        let (share, _share_watcher) = ShareWatcher::new(source, env, config.share.clone()).spawn();
+        // Job devices (H2 §11.6): each lease that asks for one is checked against the share in force at that moment.
+        facts.devices = Some(DeviceGate::new(
+            share.clone(),
+            host.clone(),
+            config.runtime,
+            facts.platform,
+        ));
         let Node {
             executor,
             offers,
@@ -400,8 +415,6 @@ fn run_cmd(cli: &Cli, env: &Env) -> anyhow::Result<ExitCode> {
         executor.startup().await;
         let _leases = executor.spawn_status_writer(LeasesFile::in_dir(&config.data_dir));
         let executor = Arc::new(executor);
-        // `p2pc-agent share set` runs as another process: the share in force follows agent.toml (H2 §8.4).
-        let (share, _share_watcher) = ShareWatcher::new(source, env, config.share.clone()).spawn();
         // Volume upkeep (H2 §11.3): retries the removal of containers that still hold a volume, and expires unused
         // volumes.
         tokio::spawn(node::keep_volumes(executor.clone()));
@@ -554,7 +567,8 @@ fn status_cmd(cli: &Cli, env: &Env, json: bool) -> anyhow::Result<ExitCode> {
 fn share_set_cmd(cli: &Cli, env: &Env, update: &ShareUpdate) -> anyhow::Result<ExitCode> {
     if update.is_empty() {
         eprintln!(
-            "error: nothing to change: give at least one of --cpu, --memory-mb, --gpu, --disk-mb, --volumes-mb, --paused"
+            "error: nothing to change: give at least one of --cpu, --memory-mb, --gpu, --disk-mb, --volumes-mb, --paused, \
+             --devices"
         );
         return Ok(ExitCode::from(exit::FAILURE));
     }
@@ -595,6 +609,18 @@ fn share_set_cmd(cli: &Cli, env: &Env, update: &ShareUpdate) -> anyhow::Result<E
     );
     for warning in &share.warnings {
         println!("warning: {warning}");
+    }
+    // H2 §11.6: the opt-in is kept even when the check fails now (the warning above says why, with doctor's fix): the
+    // device is offered as soon as the check passes.
+    if update.devices.is_some() {
+        match report.inventory.devices.as_slice() {
+            [] if config.share.devices.is_empty() => println!("Devices: none. No job gets a host device."),
+            [] => println!("Devices: none offered yet (see the warning above; `p2pc-agent doctor` shows the fix)."),
+            offered => println!(
+                "Devices: {} offered to the jobs that ask for it, and to no other job.",
+                offered.join(", ")
+            ),
+        }
     }
     // What a running agent cannot take up live: its sandbox driver serves the GPUs it was started with, and it
     // declares `volumes` at start (review P2 and P3 of T2-23, round 2).
@@ -715,6 +741,7 @@ fn main() -> ExitCode {
                     disk_mb,
                     volumes_mb,
                     paused,
+                    devices,
                 },
         } => share_set_cmd(
             &cli,
@@ -726,6 +753,7 @@ fn main() -> ExitCode {
                 disk_mb: *disk_mb,
                 volumes_mb: *volumes_mb,
                 paused: *paused,
+                devices: devices.clone().map(|d| d.0),
             },
         ),
         Command::Leave { reason } => leave_cmd(&cli, &env, reason),
@@ -835,6 +863,7 @@ mod tests {
                     disk_mb,
                     volumes_mb,
                     paused,
+                    devices,
                 },
         }) = parse(&[
             "p2pc-agent",
@@ -862,6 +891,7 @@ mod tests {
         assert_eq!(disk_mb, Some(10_240));
         assert_eq!(volumes_mb, Some(20_480));
         assert_eq!(paused, Some(true));
+        assert_eq!(devices, None, "left out: the devices in force are kept");
         assert!(matches!(
             parse(&["p2pc-agent", "share", "set", "--paused", "false"]),
             Ok(Command::Share {
@@ -880,5 +910,37 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// SI-H2-23 (H2 §11.6 "Opt-in per node"): `share set --devices` takes `kvm` or `none`, and refuses a name it does
+    /// not know, a path included, before anything is read or written.
+    #[test]
+    fn share_set_devices_takes_names_of_the_closed_list() {
+        let devices = |value: &str| {
+            Cli::try_parse_from(["p2pc-agent", "share", "set", "--devices", value]).map(|c| match c.command {
+                Command::Share {
+                    action: ShareAction::Set { devices, .. },
+                } => devices,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(
+            devices("kvm").unwrap(),
+            Some(ShareDevices(vec![p2pc_proto::api::JobDevice::Kvm]))
+        );
+        assert_eq!(devices("none").unwrap(), Some(ShareDevices(Vec::new())));
+        for bad in [
+            "fuse",
+            "/dev/kvm",
+            "/dev/kvm:/dev/kvm:rwm",
+            "kvm,fuse",
+            "kvm,kvm",
+            "all",
+            "",
+        ] {
+            let e = devices(bad).unwrap_err().to_string();
+            assert!(e.contains("--devices"), "{bad:?}: {e}");
+        }
+        assert!(Cli::try_parse_from(["p2pc-agent", "share", "set", "--devices"]).is_err());
     }
 }

@@ -1168,6 +1168,7 @@ fn new_key_response(request: &Value) -> (NewApiKey, ApiKey) {
         scopes: serde_json::from_value(request["scopes"].clone()).unwrap(),
         daily_unit_cap: serde_json::from_value(request["daily_unit_cap"].clone()).unwrap(),
         allowed_images: serde_json::from_value(request["allowed_images"].clone()).unwrap(),
+        allowed_devices: Vec::new(),
         created_at: fixtures::t0(),
         expires_at: None,
         last_used_at: None,

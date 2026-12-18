@@ -98,6 +98,14 @@ fn job_details(job: &Job, now: OffsetDateTime) -> String {
         ("attempt", format!("{} of {}", job.attempt, job.spec.retry.max_attempts)),
         ("node", or_dash(job.node_id.map(|n| n.to_string()))),
     ];
+    // H2 §11.6: the host devices the job asked for, when it asked for any.
+    if !r.devices.is_empty() {
+        rows.insert(6, ("devices", crate::job_devices::fmt_offered(&r.devices, "none")));
+    }
+    // Why the hub holds the job (a queued job that no machine can take says what its owner can do about it).
+    if let Some(reason) = &job.reason {
+        rows.push(("reason", reason.clone()));
+    }
     if let Some(code) = job.exit_code {
         rows.push(("exit code", code.to_string()));
     }

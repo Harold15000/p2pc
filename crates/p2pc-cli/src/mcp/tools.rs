@@ -81,7 +81,9 @@ impl ToolError {
                     "kind": "api", "status": api.status, "code": api.code, "title": api.title,
                     "detail": api.detail, "errors": api.errors,
                 });
-                if let Some(hint) = hint(api.status, scope) {
+                // A refusal about job devices (H2 §11.6) has its own way out; the status alone would say "scope".
+                let device_hint = crate::job_devices::Refusal::of(api).map(|r| r.agent_hint());
+                if let Some(hint) = device_hint.or_else(|| hint(api.status, scope)) {
                     body["hint"] = Value::String(hint);
                 }
                 body
@@ -234,6 +236,10 @@ struct JobInput {
     disk_mb: u64,
     #[serde(default = "default_timeout")]
     timeout_s: u32,
+    /// Job devices by name (H2 §11.6). Checked against the closed list of `p2pc-proto` when the job is built: a name
+    /// outside it, a path included, is refused before anything is sent.
+    #[serde(default)]
+    devices: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
@@ -348,6 +354,7 @@ impl JobInput {
                 memory_mb: self.memory_mb,
                 gpu: self.gpu,
                 disk_mb: self.disk_mb,
+                devices: self.devices,
             },
             timeout_s: self.timeout_s,
             egress: Egress {
@@ -902,6 +909,7 @@ fn machine(node: &Node) -> Value {
         "cpu_cores": node.inventory.cpu.cores,
         "memory_mb": node.inventory.memory_mb,
         "gpus": node.inventory.gpus.iter().map(|g| &g.name).collect::<Vec<_>>(),
+        "devices": node.inventory.devices,
         "offered": node.inventory.offered,
         "free": node.free,
         "last_seen": node.last_seen.map(|t| t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()),

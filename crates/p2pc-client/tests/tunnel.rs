@@ -53,6 +53,7 @@ fn spec() -> JobSpec {
             memory_mb: 512,
             gpu: 0,
             disk_mb: 10_240,
+            devices: Vec::new(),
         },
         timeout_s: 60,
         egress: Default::default(),

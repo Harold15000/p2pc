@@ -28,6 +28,10 @@
 //! A second property test (SI-H2-20, [`the_ledger_and_the_caps_stay_exact`]) drives well-behaved agents over batch
 //! and service jobs of key and device principals with daily caps, across midnights.
 //!
+//! A third one (SI-H2-23, [`a_device_job_is_leased_only_where_its_device_is_offered`]) mixes jobs that ask for `kvm`
+//! with jobs that do not, on nodes whose agents declare `job_devices` or not and offer the device or not, and change
+//! their minds.
+//!
 //! 256 cases run by default. More locally: `PROPTEST_CASES=5000 cargo test -p p2pc-server --lib scheduler::tests::props`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1450,4 +1454,229 @@ proptest! {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(run_caps(key_cap, device_cap, ops));
     }
+}
+
+// --- SI-H2-23: a device job is leased only where its device is offered ---------------------------------------------
+
+/// What one step of the job-device property test does.
+#[derive(Debug, Clone)]
+enum DeviceOp {
+    /// A job of 1 vCPU; `device` asks for `kvm`.
+    Create {
+        device: bool,
+    },
+    /// Node `n % 3` changes what it says: whether its agent declares `job_devices`, and whether its inventory lists
+    /// `kvm` (an agent without the capability may still send a list: the hub must not believe it).
+    Node {
+        n: u8,
+        declared: bool,
+        kvm: bool,
+    },
+    Tick,
+    Accept(u8),
+    /// The node's check failed at lease acceptance: `LeaseRejected{device_unavailable}`.
+    Reject(u8),
+    Finish(u8),
+    Advance(u8),
+}
+
+fn device_op() -> impl Strategy<Value = DeviceOp> {
+    prop_oneof![
+        4 => any::<bool>().prop_map(|device| DeviceOp::Create { device }),
+        3 => (any::<u8>(), prop::bool::weighted(0.85), any::<bool>()).prop_map(|(n, declared, kvm)| DeviceOp::Node { n, declared, kvm }),
+        5 => Just(DeviceOp::Tick),
+        3 => any::<u8>().prop_map(DeviceOp::Accept),
+        2 => any::<u8>().prop_map(DeviceOp::Reject),
+        2 => any::<u8>().prop_map(DeviceOp::Finish),
+        2 => (1u8..=90).prop_map(DeviceOp::Advance),
+    ]
+}
+
+/// What a device sequence reached: device jobs offered, jobs without a device offered to a node that does not offer
+/// one, and passes that left a device job waiting for each reason.
+#[derive(Debug, Default)]
+struct DeviceCoverage {
+    device_offers: u64,
+    plain_offers_without_device: u64,
+    waiting_for_capability: u64,
+    waiting_for_device: u64,
+    rejected: u64,
+}
+
+async fn run_devices(ops: Vec<DeviceOp>) -> DeviceCoverage {
+    let fx = Fx::new().await;
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes.push(fx.node(2.0, 2048, 0).await);
+    }
+    // What each node says now: (declares `job_devices`, lists `kvm`). One starts as an older agent, two as agents
+    // whose owner has not turned the device on.
+    let mut says: HashMap<NodeId, (bool, bool)> = HashMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        fx.set_devices(*node, i > 0, &[]).await;
+        says.insert(*node, (i > 0, false));
+    }
+    let mut device_jobs: HashSet<JobId> = HashSet::new();
+    let mut jobs: Vec<JobId> = Vec::new();
+    let mut leases: Vec<(NodeId, LeaseId, u64)> = Vec::new();
+    let mut seen = DeviceCoverage::default();
+    for op in &ops {
+        match *op {
+            DeviceOp::Create { device } => {
+                let devices: &[&str] = if device { &["kvm"] } else { &[] };
+                let job = fx
+                    .job_with(serde_json::json!({
+                        "image": "docker.io/library/alpine:3", "command": ["true"],
+                        "resources": {"cpu": 1, "memory_mb": 512, "devices": devices},
+                        "timeout_s": 3600,
+                    }))
+                    .await;
+                if device {
+                    device_jobs.insert(job);
+                }
+                jobs.push(job);
+            }
+            DeviceOp::Node { n, declared, kvm } => {
+                let node = nodes[usize::from(n) % nodes.len()];
+                fx.set_devices(node, declared, if kvm { &["kvm"] } else { &[] }).await;
+                says.insert(node, (declared, kvm));
+            }
+            DeviceOp::Tick => {
+                fx.sched.tick().await.clean();
+                // The property: every offer of a device job went to a node that, at that moment, declared the
+                // capability and offered the device.
+                for (node, lease_id, epoch) in fx.sent().leases {
+                    let job = fx.lease(lease_id).await.job_id;
+                    if device_jobs.contains(&job) {
+                        assert_eq!(
+                            says[&node],
+                            (true, true),
+                            "the device job {job} was offered to {node}, which does not offer `kvm`"
+                        );
+                        seen.device_offers += 1;
+                    } else if says[&node] != (true, true) {
+                        seen.plain_offers_without_device += 1;
+                    }
+                    leases.push((node, lease_id, epoch));
+                }
+                // And while no node offers it, a queued device job says why (unless it is held by the offer cap).
+                let offering = says.values().any(|s| *s == (true, true));
+                for job in &jobs {
+                    let row = fx.row(*job).await;
+                    if row.status != JobStatus::Queued || !device_jobs.contains(job) || offering {
+                        continue;
+                    }
+                    if fx.offer_count(*job).await >= i64::from(OFFER_CAP) {
+                        continue;
+                    }
+                    // An offer made while a node still offered the device waits for the node's answer: the agent
+                    // checks again and refuses it (`device_unavailable`).
+                    let open: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE job_id = ? AND state = 'offered'")
+                            .bind(job.to_string())
+                            .fetch_one(&fx.db)
+                            .await
+                            .unwrap();
+                    if open > 0 {
+                        continue;
+                    }
+                    // H2 §7.2: the capability comes first while any node lacks it.
+                    let want = if says.values().any(|(declared, _)| !declared) {
+                        seen.waiting_for_capability += 1;
+                        reason_code::MISSING_CAPABILITY
+                    } else {
+                        seen.waiting_for_device += 1;
+                        reason_code::DEVICE_NOT_OFFERED
+                    };
+                    assert_eq!(row.reason_code.as_deref(), Some(want), "job {job}, nodes {says:?}");
+                    assert_eq!(row.attempt, 1, "a job that never ran is on its first attempt");
+                }
+            }
+            DeviceOp::Accept(i) | DeviceOp::Reject(i) | DeviceOp::Finish(i) => {
+                if leases.is_empty() {
+                    continue;
+                }
+                let (node, lease_id, epoch) = leases[usize::from(i) % leases.len()];
+                let before = fx.lease(lease_id).await;
+                let attempt = fx.row(before.job_id).await.attempt;
+                match *op {
+                    DeviceOp::Accept(_) => fx.accept(node, lease_id, epoch).await,
+                    DeviceOp::Reject(_) => {
+                        fx.msg(
+                            node,
+                            AgentMsg::LeaseRejected {
+                                lease_id,
+                                epoch,
+                                reason: LeaseRejectReason::DeviceUnavailable,
+                            },
+                        )
+                        .await;
+                        if before.state == LeaseState::Offered {
+                            seen.rejected += 1;
+                            // A rejected offer is never an attempt.
+                            let row = fx.row(before.job_id).await;
+                            assert_eq!(row.status, JobStatus::Queued);
+                            assert_eq!(row.attempt, attempt, "`device_unavailable` consumed an attempt");
+                        }
+                    }
+                    _ => {
+                        if before.state == LeaseState::Accepted {
+                            fx.start(node, lease_id, epoch).await;
+                        }
+                        fx.finish(node, lease_id, epoch, Outcome::Exited, Some(0)).await;
+                    }
+                }
+            }
+            DeviceOp::Advance(s) => fx.advance(i64::from(s)),
+        }
+    }
+    seen
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: cases() / 4,
+        failure_persistence: None,
+        max_shrink_iters: 256,
+        ..ProptestConfig::default()
+    })]
+
+    /// SI-H2-23: with device jobs and nodes that declare the capability or not, and offer `kvm` or not, the scheduler
+    /// never offers a device job to a node that does not offer the device, and a refused offer is never an attempt.
+    #[test]
+    fn a_device_job_is_leased_only_where_its_device_is_offered(ops in prop::collection::vec(device_op(), 16..64)) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(run_devices(ops));
+    }
+}
+
+/// SI-H2-23: the generator above is not vacuous. Sequences drawn from it offer device jobs, offer other jobs to nodes
+/// without the device, leave device jobs waiting for each reason, and refuse offers with `device_unavailable`.
+#[test]
+fn the_device_sequences_reach_every_case() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut total = DeviceCoverage::default();
+    for _ in 0..64 {
+        let ops = prop::collection::vec(device_op(), 40..48)
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        let seen = rt.block_on(run_devices(ops));
+        total.device_offers += seen.device_offers;
+        total.plain_offers_without_device += seen.plain_offers_without_device;
+        total.waiting_for_capability += seen.waiting_for_capability;
+        total.waiting_for_device += seen.waiting_for_device;
+        total.rejected += seen.rejected;
+    }
+    assert!(total.device_offers > 0, "{total:?}");
+    assert!(total.plain_offers_without_device > 0, "{total:?}");
+    assert!(total.waiting_for_capability > 0, "{total:?}");
+    assert!(total.waiting_for_device > 0, "{total:?}");
+    assert!(total.rejected > 0, "{total:?}");
 }

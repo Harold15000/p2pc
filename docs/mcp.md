@@ -50,6 +50,7 @@ p2pc keys create --label agent \
 | `--scope nodes:read` | Optional. Without it, `p2pc_machines` answers with a clear error and everything else works. |
 | `--cap 5` | **Required.** The most the key may spend per UTC day: 5 units = 5 vCPU-hours reserved (1 GPU-hour = 10 units). The server counts a job's cost up front (CPU × timeout) and answers `402 cap_exceeded` beyond it. |
 | `--image PATTERN` | Recommended. Only images that match may run. Without it the key may run any image from an allowed registry. |
+| `--device kvm` | Only if the agent's jobs need hardware virtualization (`/dev/kvm`). Without it the key may ask for no device, and a job with `devices` gets `403 job_device_not_allowed`. |
 | `--expires 30d` | Recommended. A forgotten key stops working by itself. |
 
 The key is printed once, on stdout. Store it as its own profile (`p2pc login --profile agent`, with the key on a hidden
@@ -104,7 +105,7 @@ crash of the server.
 | `p2pc_logs` | Up to 64 KiB of log lines from `since_seq`, with `next_seq` and `done`. |
 | `p2pc_results` | The job's output files with their sha256. |
 | `p2pc_cancel` | Cancels a job. Cancelling a job that has ended, or was already cancelled, is not an error. |
-| `p2pc_machines` | Your machines: online or offline, draining, and free vCPUs, memory and GPUs. Needs `nodes:read`. |
+| `p2pc_machines` | Your machines: online or offline, draining, free vCPUs, memory and GPUs, and the job devices each one offers now (`devices`). Needs `nodes:read`. |
 
 ### `p2pc_run` and `p2pc_estimate`
 
@@ -114,6 +115,7 @@ The input follows the job spec of the API:
 |---|---|
 | `image`, `command` | **Required.** The OCI image and the argv (there is no shell unless the argv starts one). |
 | `cpu` (1), `memory_mb` (2048), `gpu` (0), `disk_mb` (2048), `timeout_s` (3600) | Resources and wall-clock limit. The cap is charged for `cpu × timeout_s`: keep the timeout short. `disk_mb` is both the most the job may write and what it holds on the machine. A job that writes more ends with `error: disk_limit`, and the answer carries a `hint`: run it again with a larger `disk_mb`. |
+| `devices` | `["kvm"]`: host devices the job asks for, by name. The schema is a closed list (`enum: ["kvm"]`, at most 4, no repeats); a name is never a path. See *Job devices* below. Default: none. |
 | `env` | Environment variables. Their values are never shown again by any tool. |
 | `files` | `[{path, content}]` or `[{path, content_b64}]`: input files under `/inputs/`, at most 512 KiB in all. |
 | `egress` | `{"allow": ["pypi.org"]}`: the domains the job may reach. Without it the job has **no network**. |
@@ -123,6 +125,15 @@ The input follows the job spec of the API:
 
 The job is validated locally with the same rules as the server before anything is sent, so a bad job comes back at once
 with the field names (`resources.cpu`, `env.lowercase`, …) and costs nothing.
+
+**Job devices.** A job gets no host device unless it asks for one. `devices: ["kvm"]` asks for hardware virtualization:
+the job gets `/dev/kvm`. It then runs only on a machine whose owner turned the device on
+(`p2pc-agent share set --devices kvm`, on that machine); `p2pc_machines` shows which machines offer it, and while none
+does the job stays queued and `p2pc_estimate` answers `feasible: false` with a `reason` that says so. Only a key with
+the `admin` scope (which `p2pc mcp` refuses by default) or a key created with `p2pc keys create --device kvm` may ask;
+a paired device never may. A key that may not ask gets a `403 job_device_not_allowed` tool error whose `hint` tells the
+agent that only the owner can change that. A name outside the list, a path included, is refused locally and nothing is
+sent.
 
 **No duplicate jobs.** `p2pc_run` takes an optional `idempotency_key`: 1 to 128 characters of `[A-Za-z0-9._:-]`. Set one,
 and send the same one when you retry the call. The server sends it to the API as `mcp:<key>`: the same key with the same
@@ -238,4 +249,7 @@ p2pc mcp [--profile NAME] [--server URL] [--allow-admin] [--allow-uncapped] [--r
 | Tool error `403` on `p2pc_machines` | The key has no `nodes:read` scope. Add it to a new key (a key's scopes cannot be changed). |
 | Tool error `402 cap_exceeded` | The day's cap is used up (the day is UTC). Use a smaller job or wait. |
 | Tool error `403` on `p2pc_run` | The image is not on the key's `--image` list, or the key lacks `jobs:write`. |
+| Tool error `403 job_device_not_allowed` | The job asked for `devices` and the key may not. Create the agent's key with `--device kvm`. |
+| Tool error `422 invalid_body` that names `devices` | The hub is older than job devices. Update it. |
+| A job with `devices` stays `queued` | No machine offers the device. On the machine that should: `p2pc-agent share set --devices kvm`, then `p2pc-agent doctor` if it still does not. |
 | The client shows the server as failed | Run `p2pc mcp --profile agent < /dev/null` in a terminal: a refusal or a bad profile is printed on stderr. |

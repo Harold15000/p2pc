@@ -259,21 +259,22 @@ class LocalHub:
             raise HubError(f"the hub did not start: {why}: {h2core.last_line(self.log.text())}")
         self.sockets, self.node_id = found["sockets"], found["node_id"]
 
-    def api(self, method: str, path: str, body: Any = None, timeout: float = 10) -> tuple[int, Any]:
-        """One REST call with the admin key, straight to loopback (proxies bypassed)."""
+    def api(self, method: str, path: str, body: Any = None, timeout: float = 10, *, key: str | None = None) -> tuple[int, Any]:
+        """One REST call, straight to loopback (proxies bypassed), with the admin key unless ``key`` is another."""
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(
             self.url + path,
             method=method,
             data=data,
-            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {key or self.key}", "Content-Type": "application/json"},
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(req, timeout=timeout) as resp:
                 return resp.status, _json_or_text(resp.read())
         except urllib.error.HTTPError as e:
-            return e.code, _json_or_text(e.read())
+            with e:  # the refusals a check asks for on purpose (403, 422) must not leave their responses open
+                return e.code, _json_or_text(e.read())
 
     def pairing_ticket(self, label: str, scopes: list[str] | None = None) -> str:
         body: dict[str, Any] = {"label": label}
