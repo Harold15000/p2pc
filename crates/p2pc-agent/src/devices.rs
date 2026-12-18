@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use p2pc_proto::api::{JobDevice, Platform};
-use p2pc_proto::protocol::LeaseRejectReason;
+use p2pc_proto::protocol::{LeaseRejectReason, MAX_SANDBOX_PROBLEMS};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -219,6 +219,12 @@ impl KvmFacts {
 /// user than the agent's (doctor run with `sudo`); they are then left unchecked.
 #[must_use]
 pub fn kvm_facts(host: &Host, not_the_agent: Option<&str>) -> KvmFacts {
+    read_kvm_facts(host, not_the_agent, true)
+}
+
+/// [`kvm_facts`]; `group_name`: whether to look the device's group up in `/etc/group`. Only doctor's text uses the
+/// name, so the check at lease acceptance skips that read (FL-01 review P3 3): it does only the `lstat` and the open.
+fn read_kvm_facts(host: &Host, not_the_agent: Option<&str>, group_name: bool) -> KvmFacts {
     let access = host.devices();
     let path = host.path(JobDevice::Kvm.host_path());
     let node = access.lstat(&path);
@@ -230,10 +236,13 @@ pub fn kvm_facts(host: &Host, not_the_agent: Option<&str>) -> KvmFacts {
             in_group: None,
         };
     };
-    let group = host
-        .read("/etc/group")
-        .ok()
-        .and_then(|text| group_name(&text, found.gid));
+    let group = if group_name {
+        host.read("/etc/group")
+            .ok()
+            .and_then(|text| self::group_name(&text, found.gid))
+    } else {
+        None
+    };
     let is_kvm = found.kind == FileKind::CharDevice && (found.major, found.minor) == (KVM_MAJOR, KVM_MINOR);
     let (open, in_group) = match not_the_agent {
         Some(why) => (OpenCheck::NotChecked(why.to_string()), None),
@@ -402,11 +411,12 @@ pub fn check_kvm(runtime: Runtime, platform: Platform, facts: &KvmFacts) -> Devi
     }
 }
 
-/// Reads the facts of `device` on `host` and checks them: the whole check, as the agent's own user.
+/// Reads the facts of `device` on `host` and checks them: the whole check, as the agent's own user. It does not look
+/// the device's group up in `/etc/group` (a failure names it by gid): this runs at lease acceptance, on the runtime.
 #[must_use]
 pub fn check_device(host: &Host, runtime: Runtime, platform: Platform, device: JobDevice) -> DeviceState {
     match device {
-        JobDevice::Kvm => check_kvm(runtime, platform, &kvm_facts(host, None)),
+        JobDevice::Kvm => check_kvm(runtime, platform, &read_kvm_facts(host, None, false)),
     }
 }
 
@@ -652,13 +662,21 @@ pub fn containers_conf_devices(host: &Host, env: &ContainersConfEnv) -> Vec<Conf
     for path in containers_conf_paths(env) {
         match path {
             ConfPath::File(file) => found.extend(read_conf(host, &file)),
-            ConfPath::DropIns(dir) => {
-                for name in host.list_dir(&dir, MAX_DROP_INS) {
-                    if name.ends_with(".conf") {
-                        found.extend(read_conf(host, &dir.join(name)));
+            // A directory that cannot be listed completely fails closed: a `*.conf` file it hides could set a default.
+            ConfPath::DropIns(dir) => match host.list_dir_complete(&dir, MAX_DROP_INS) {
+                Ok(names) => {
+                    for name in names {
+                        if name.ends_with(".conf") {
+                            found.extend(read_conf(host, &dir.join(name)));
+                        }
                     }
                 }
-            }
+                Err(why) => found.push(ConfDevices {
+                    file: dir.display().to_string(),
+                    devices: Vec::new(),
+                    unreadable: Some(why),
+                }),
+            },
         }
     }
     found
@@ -684,16 +702,30 @@ fn read_conf(host: &Host, path: &Path) -> Option<ConfDevices> {
         // The parse error could quote the file's lines: say only that it is not valid.
         Err(_) => return unreadable("it is not valid TOML".into()),
     };
-    let devices = match doc.get("containers").and_then(|c| c.get("devices")) {
-        None => return None,
-        Some(toml::Value::Array(entries)) => entries
+    // Podman's TOML decoder matches table and key names without regard to case (FL-01 review P3 1): so does this, and
+    // every spelling found counts.
+    fn named<'t>(table: &'t toml::Table, name: &str) -> Vec<&'t toml::Value> {
+        table
             .iter()
-            // The other form of an entry is an option table (`{append = true}`): not a device.
-            .filter_map(|e| e.as_str())
-            .map(crate::inventory::clean)
-            .collect::<Vec<String>>(),
-        Some(_) => return unreadable("its `devices` is not a list".into()),
-    };
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+            .collect()
+    }
+    let mut devices = Vec::new();
+    for containers in named(&doc, "containers").into_iter().filter_map(toml::Value::as_table) {
+        for value in named(containers, "devices") {
+            let toml::Value::Array(entries) = value else {
+                return unreadable("its `devices` is not a list".into());
+            };
+            devices.extend(
+                entries
+                    .iter()
+                    // The other form of an entry is an option table (`{append = true}`): not a device.
+                    .filter_map(|e| e.as_str())
+                    .map(crate::inventory::clean),
+            );
+        }
+    }
     (!devices.is_empty()).then_some(ConfDevices {
         file,
         devices,
@@ -701,10 +733,23 @@ fn read_conf(host: &Host, path: &Path) -> Option<ConfDevices> {
     })
 }
 
-/// The §9.0 problem of each file in `found`: blocking, so the sandbox is not ready while one is there.
+/// Most `containers_conf_devices` problems reported, the last one counting the files past the others (FL-01 review
+/// P3 2): the inventory refuses more than [`MAX_SANDBOX_PROBLEMS`] problems in all, and a refused inventory keeps the
+/// last one, which could say ready.
+pub const MAX_CONF_PROBLEMS: usize = 8;
+// Room for every other §9.0 problem next to them.
+const _: () = assert!(MAX_CONF_PROBLEMS < MAX_SANDBOX_PROBLEMS / 2);
+
+/// The §9.0 problem of each file in `found`: blocking, so the sandbox is not ready while one is there. Past
+/// [`MAX_CONF_PROBLEMS`] files, the first ones are named and one more problem counts the rest.
 #[must_use]
 pub fn containers_conf_problems(found: &[ConfDevices]) -> Vec<Problem> {
-    found
+    let named = if found.len() > MAX_CONF_PROBLEMS {
+        MAX_CONF_PROBLEMS - 1
+    } else {
+        found.len()
+    };
+    let mut problems: Vec<Problem> = found[..named]
         .iter()
         .map(|conf| {
             let detail = match &conf.unreadable {
@@ -723,14 +768,27 @@ pub fn containers_conf_problems(found: &[ConfDevices]) -> Vec<Problem> {
             let hint = match &conf.unreadable {
                 None => format!("in {}: {CONTAINERS_CONF_DEVICES_FIX}", conf.file),
                 Some(_) => format!(
-                    "make {} a valid file that the agent's user can read, with no `devices` line; for KVM use \
-                     `p2pc-agent share set --devices kvm` instead",
+                    "make {} a valid file (or a drop-in directory of at most {MAX_DROP_INS} entries) that the agent's \
+                     user can read, with no `devices` line; for KVM use `p2pc-agent share set --devices kvm` instead",
                     conf.file
                 ),
             };
             Problem::new("containers_conf_devices", detail, hint)
         })
-        .collect()
+        .collect();
+    let more = found.len() - named;
+    if more > 0 {
+        problems.push(Problem::new(
+            "containers_conf_devices",
+            format!(
+                "and {more} more files set a `devices` default or cannot be checked (the first ones are listed above)"
+            ),
+            format!(
+                "fix the files above, then run `p2pc-agent doctor` again to see the rest; {CONTAINERS_CONF_DEVICES_FIX}"
+            ),
+        ));
+    }
+    problems
 }
 
 /// A [`Host`] wired to a scripted [`DeviceAccess`], for the tests of this crate and its integration tests.
@@ -1248,6 +1306,26 @@ mod tests {
         assert_eq!(runsc.admit(&names(&["kvm"])), Err(DeviceUnavailable));
     }
 
+    /// FL-01 review P3 3: the check at lease acceptance does only the `lstat` and the open. It never reads
+    /// `/etc/group`, which can be large and is only for doctor's text: its `kvm_group_only` names the group by gid.
+    /// Doctor and the detection still name it.
+    #[test]
+    fn the_check_at_lease_acceptance_does_not_read_etc_group() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("etc")).unwrap();
+        fs::write(dir.path().join("etc/group"), "kvm:x:993:\n").unwrap();
+        let fake = FakeDevices::new(found(FakeDevices::kvm_node(0o660)));
+        let host = Host::with_root(dir.path()).with_devices(Arc::new(fake.clone()));
+        let state = check_device(&host, Runtime::Crun, Platform::Linux, JobDevice::Kvm);
+        let problem = state.problem().unwrap();
+        assert_eq!(problem.code, "kvm_group_only");
+        assert!(problem.detail.contains("(group gid 993)"), "{}", problem.detail);
+        assert!(!problem.detail.contains("`kvm`"), "{}", problem.detail);
+        assert_eq!(fake.lstats(), 1);
+        // Doctor and the detection read the facts with the group's name.
+        assert_eq!(kvm_facts(&host, None).group.as_deref(), Some("kvm"));
+    }
+
     fn conf_host() -> (tempfile::TempDir, Host) {
         let dir = tempfile::tempdir().unwrap();
         let host = Host::with_root(dir.path());
@@ -1412,6 +1490,114 @@ mod tests {
             );
             // The file's text is never quoted.
             assert!(!problems[0].detail.contains("devices = ["), "{}", problems[0].detail);
+        }
+
+        // FL-01 review P3 1: Podman's TOML decoder matches table and key names without regard to case, so this check
+        // does too. Every spelling counts, and a second spelling of the table next to a harmless one is found.
+        for text in [
+            "[Containers]\nDevices = [\"/dev/fuse\"]\n",
+            "[CONTAINERS]\ndevices = [\"/dev/fuse\"]\n",
+            "[containers]\nDEVICES = [\"/dev/fuse\"]\n",
+            "[containers]\npids_limit = 1\n[Containers]\ndevices = [\"/dev/fuse\"]\n",
+        ] {
+            write(dir.path(), "/home/agent/.config/containers/containers.conf", text);
+            let found = containers_conf_devices(&host, &user_env());
+            assert_eq!(found.len(), 1, "{text:?}");
+            assert_eq!(found[0].devices, ["/dev/fuse"], "{text:?}");
+        }
+        write(
+            dir.path(),
+            "/home/agent/.config/containers/containers.conf",
+            "[Containers]\nDevices = 1\n",
+        );
+        let found = containers_conf_devices(&host, &user_env());
+        assert!(found.len() == 1 && found[0].unreadable.is_some(), "{found:?}");
+        fs::remove_file(dir.path().join("home/agent/.config/containers/containers.conf")).unwrap();
+        assert_eq!(containers_conf_devices(&host, &user_env()), []);
+    }
+
+    /// FL-01 review P3 1: a drop-in directory that cannot be listed completely fails closed, as an unreadable file
+    /// does: a `*.conf` file hidden from the listing could hold a `devices` default. The directory is named.
+    #[test]
+    fn a_drop_in_directory_that_cannot_be_listed_completely_fails_closed() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let drop_ins = "/etc/containers/containers.conf.d";
+        let is_unreadable_dir = |found: &[ConfDevices]| {
+            found.len() == 1
+                && found[0].file == drop_ins
+                && found[0].devices.is_empty()
+                && found[0].unreadable.is_some()
+        };
+        // Not a directory.
+        let (dir, host) = conf_host();
+        write(dir.path(), drop_ins, "");
+        let found = containers_conf_devices(&host, &user_env());
+        assert!(is_unreadable_dir(&found), "{found:?}");
+        let problems = containers_conf_problems(&found);
+        assert!(problems[0].detail.contains(drop_ins), "{}", problems[0].detail);
+        assert!(
+            problems[0].detail.contains("cannot be checked"),
+            "{}",
+            problems[0].detail
+        );
+        // A name that is not UTF-8.
+        let (dir, host) = conf_host();
+        write(dir.path(), &format!("{drop_ins}/a.conf"), "");
+        fs::write(
+            dir.path()
+                .join(&drop_ins[1..])
+                .join(std::ffi::OsStr::from_bytes(b"\xff.conf")),
+            PILOT,
+        )
+        .unwrap();
+        let found = containers_conf_devices(&host, &user_env());
+        assert!(is_unreadable_dir(&found), "{found:?}");
+        // More entries than are read: exactly the limit is read in full, one more is not.
+        let (dir, host) = conf_host();
+        for i in 0..MAX_DROP_INS {
+            write(dir.path(), &format!("{drop_ins}/{i:03}.conf"), "");
+        }
+        assert_eq!(containers_conf_devices(&host, &user_env()), []);
+        // The last file in name order, which a listing cut before sorting could miss.
+        write(dir.path(), &format!("{drop_ins}/zzz.conf"), PILOT);
+        let found = containers_conf_devices(&host, &user_env());
+        assert!(is_unreadable_dir(&found), "{found:?}");
+        // A missing directory is still nothing at all.
+        let (_dir, host) = conf_host();
+        assert_eq!(containers_conf_devices(&host, &user_env()), []);
+    }
+
+    /// FL-01 review P3 2: however many files set a default, the problems stay within the inventory's limit, so the
+    /// node is reported not ready instead of the inventory being refused (and the last one kept). Up to the cap each
+    /// file is its own problem; past it, the first files are named and one more problem counts the rest.
+    #[test]
+    fn the_containers_conf_problems_are_capped() {
+        let conf = |i: usize| ConfDevices {
+            file: format!("/etc/containers/containers.conf.d/{i:03}.conf"),
+            devices: vec!["/dev/fuse".into()],
+            unreadable: None,
+        };
+        let files = |n: usize| (0..n).map(conf).collect::<Vec<_>>();
+        let at_cap = containers_conf_problems(&files(MAX_CONF_PROBLEMS));
+        assert_eq!(at_cap.len(), MAX_CONF_PROBLEMS);
+        assert!(at_cap.iter().all(|p| p.code == "containers_conf_devices"));
+        assert!(at_cap.iter().all(|p| !p.detail.contains("more files")));
+        for n in [MAX_CONF_PROBLEMS + 1, 300] {
+            let problems = containers_conf_problems(&files(n));
+            assert_eq!(problems.len(), MAX_CONF_PROBLEMS, "{n}");
+            assert!(problems.iter().all(|p| p.code == "containers_conf_devices"));
+            let last = problems.last().unwrap();
+            let more = n - (MAX_CONF_PROBLEMS - 1);
+            assert!(
+                last.detail.contains(&format!("and {more} more files")),
+                "{}",
+                last.detail
+            );
+            assert!(
+                problems[MAX_CONF_PROBLEMS - 2]
+                    .detail
+                    .contains(&conf(MAX_CONF_PROBLEMS - 2).file)
+            );
         }
     }
 }

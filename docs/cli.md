@@ -160,6 +160,13 @@ Docker Hub limits anonymous pulls per public IP address, and every node of a hom
 `latest`, or on an image no node has yet, can reach the limit and fail with `image_pull_failed`. Pin a tag or a digest
 so each node pulls the image once.
 
+**Local images.** A job can run an image that exists only on the node, such as one built there with `podman build` as
+the agent's user. Add `localhost` to `allowed_registries` in the hub's `server.toml`; the list replaces the default
+one, so keep the registries you still use (`allowed_registries = ["docker.io", "ghcr.io", "quay.io", "nvcr.io",
+"registry.gitlab.com", "localhost"]`). Then name the image with a tag other than `latest`, for example
+`localhost/<name>:<tag>`: the node uses its own copy and does not pull. With `latest` the node tries to pull it, and
+there is no registry to pull from.
+
 **`--env-file`** holds `KEY=VALUE` lines. Blank lines and lines starting with `#` are ignored, `export ` is accepted, and
 one pair of single or double quotes around a value is removed. There are no escapes, no multi-line values and no
 comments after a value. Errors name the line number and never quote the line.
@@ -289,7 +296,8 @@ asked for devices has a `devices` line. `cancel` is idempotent on the server.
 
 ### `p2pc machines`
 
-Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`), approval, platform, CPU, RAM and GPU
+Lists the machines: name, ID, state (`online`, `offline`, plus `(draining)`, and `(paused)` while the machine's owner
+has paused sharing with `p2pc-agent share set --paused true`), approval, platform, CPU, RAM and GPU
 **free/offered**, the job devices the machine offers now (`DEVICES`: `kvm`, or `-` for none) and when the machine was
 last seen. `p2pc machines show` has the same in its `devices` line. A machine offers a device only while its owner has
 it turned on (`p2pc-agent share set --devices kvm`) and the machine's own check of the device passes; see
@@ -436,7 +444,7 @@ Creates an API key and prints it **once, on stdout**, with a warning on stderr t
 
 A key can never be more powerful than the key that creates it: the server answers `escalation_denied` otherwise. That
 covers `--device` too: you can give a key only a device you may ask for yourself, and the same rule decides who may
-revoke such a key. A key with the `admin` scope may ask for every device, so it takes no `--device` (the command
+revoke such a key, except that any caller with the `admin` scope may revoke it. A key with the `admin` scope may ask for every device, so it takes no `--device` (the command
 refuses the combination).
 `p2pc keys list` shows the keys, with the devices each one may ask for (`DEVICES`: `any` for an admin key, the names,
 or `none`), and `p2pc keys revoke ID` revokes one (the ID is the 12 characters after `p2pc_sk_`).

@@ -56,15 +56,17 @@ async fn list(ctx: &mut Ctx<'_, '_>) -> Result<u8, CliError> {
     Ok(0)
 }
 
+/// `online` or `offline`, then `(draining)`, `(paused)` (the owner paused sharing: `inventory.owner_paused`) or both.
 fn node_state(node: &Node) -> String {
     let state = match node.state {
         NodeState::Online => "online",
         NodeState::Offline => "offline",
     };
-    if node.draining {
-        format!("{state} (draining)")
-    } else {
-        state.to_string()
+    match (node.draining, node.inventory.is_owner_paused()) {
+        (false, false) => state.to_string(),
+        (true, false) => format!("{state} (draining)"),
+        (false, true) => format!("{state} (paused)"),
+        (true, true) => format!("{state} (draining, paused)"),
     }
 }
 

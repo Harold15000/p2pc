@@ -6,7 +6,7 @@
 //! - the API refuses a name outside the closed list, a path, a name twice and five names (`422`), and creates nothing;
 //! - only a key with `admin`, or one whose `allowed_devices` names the device, may ask (`403 job_device_not_allowed`
 //!   otherwise, on create and on estimate); a paired device never may, an `admin` one included;
-//! - a key grants and revokes only devices its creator may ask for (`403 escalation_denied`);
+//! - a key grants only devices its creator may ask for (`403 escalation_denied`); any `admin` caller may revoke it;
 //! - the scheduler places a device job only on a node that declared `job_devices` and offers the device, and says
 //!   `device_not_offered` when only other nodes exist;
 //! - `device_unavailable` is a rejected offer, never an attempt, and an `InventoryUpdate` that adds the device is a
@@ -52,6 +52,18 @@ fn job(devices: Value) -> Value {
 
 fn plain_job() -> Value {
     json!({"image": "docker.io/library/alpine:3", "command": ["true"], "resources": {"cpu": 1, "memory_mb": 256}})
+}
+
+/// The `revoked_at` of key `id`, as `GET /v1/keys` shows it to the `admin` key.
+async fn revoked_at(app: &TestApp, id: &str) -> Value {
+    let keys = app.get("/v1/keys", &app.admin).await.json();
+    keys["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["id"] == id)
+        .unwrap()["revoked_at"]
+        .clone()
 }
 
 async fn post(app: &TestApp, path: &str, key: &str, body: Value) -> common::Resp {
@@ -278,11 +290,12 @@ async fn a_keys_allowed_devices_are_stored_shown_and_validated() {
     assert_problem(&r, StatusCode::UNPROCESSABLE_ENTITY, "invalid_body");
 }
 
-/// SI-H2-23 (H1 §5 "No escalation", "Revoking"): creating or revoking a key whose `allowed_devices` name a device
-/// the caller may not ask for gets `403 escalation_denied`. An `admin` key may ask for every device, so it may do
-/// both; an `admin` device never asks, so it can do neither.
+/// SI-H2-23 (H1 §5 "No escalation", "Revoking"): creating a key whose `allowed_devices` name a device the caller may
+/// not ask for gets `403 escalation_denied`. An `admin` key may ask for every device, so it may create one; an
+/// `admin` device never asks, so it cannot. Revoking only removes power, so any `admin` caller passes the devices
+/// part of the check when revoking (FL-04); the other parts still apply.
 #[tokio::test]
-async fn a_key_is_granted_and_revoked_only_by_a_caller_that_may_ask() {
+async fn a_key_is_granted_only_by_a_caller_that_may_ask_and_revoked_by_any_admin() {
     let app = TestApp::new().await;
     let admin_device = app.add_device(&[Scope::Admin], DeviceLimits::default()).await;
     let grant = json!({"scopes": ["jobs:write"], "allowed_devices": ["kvm"]});
@@ -305,36 +318,51 @@ async fn a_key_is_granted_and_revoked_only_by_a_caller_that_may_ask() {
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     let plain_id = r.json()["id"].as_str().unwrap().to_string();
 
-    // An `admin` key grants it.
-    let (_, created) = app.create_key(grant).await;
+    // An `admin` key grants it, twice.
+    let (_, created) = app.create_key(grant.clone()).await;
     let listing_id = created["id"].as_str().unwrap().to_string();
+    let (_, created) = app.create_key(grant).await;
+    let second_id = created["id"].as_str().unwrap().to_string();
 
-    // Revoking follows the same rule: the device could not have created the listing key.
+    // A non-`admin` caller may not revoke at all: `403 forbidden`, before any escalation check.
+    let (weak, _) = app.create_key(json!({"scopes": ["jobs:write"]})).await;
+    let r = app
+        .call(Method::DELETE, &format!("/v1/keys/{listing_id}"), Some(&weak), None)
+        .await;
+    assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+    assert!(revoked_at(&app, &listing_id).await.is_null());
+
+    // An `admin` device with a cap passes the devices part, but not the cap: the target has none.
+    let capped_device = app
+        .add_device(
+            &[Scope::Admin],
+            DeviceLimits {
+                daily_unit_cap: Some(p2pc_proto::units::Units::from_units(5)),
+                ..DeviceLimits::default()
+            },
+        )
+        .await;
+    let r = app
+        .device_call(capped_device, Method::DELETE, &format!("/v1/keys/{listing_id}"), None)
+        .await;
+    let v = assert_problem(&r, StatusCode::FORBIDDEN, "escalation_denied");
+    let fields: Vec<&Value> = v["errors"].as_array().unwrap().iter().map(|e| &e["field"]).collect();
+    assert_eq!(fields, [&json!("daily_unit_cap")], "{v}");
+    assert!(revoked_at(&app, &listing_id).await.is_null());
+
+    // The unrestricted `admin` device revokes the listing key: revoking only removes power.
     let r = app
         .device_call(admin_device, Method::DELETE, &format!("/v1/keys/{listing_id}"), None)
         .await;
-    let v = assert_problem(&r, StatusCode::FORBIDDEN, "escalation_denied");
-    assert_eq!(v["errors"][0]["field"], "allowed_devices", "{v}");
-    let keys = app.get("/v1/keys", &app.admin).await.json();
-    let still = keys["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|k| k["id"] == listing_id.as_str())
-        .unwrap();
-    assert!(still["revoked_at"].is_null(), "{still}");
-    // It revokes the key without a list, and the `admin` key revokes the listing one.
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
+    assert!(!revoked_at(&app, &listing_id).await.is_null());
+    // It revokes the key without a list too, and the `admin` key revokes the other listing one.
     let r = app
         .device_call(admin_device, Method::DELETE, &format!("/v1/keys/{plain_id}"), None)
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
     let r = app
-        .call(
-            Method::DELETE,
-            &format!("/v1/keys/{listing_id}"),
-            Some(&app.admin),
-            None,
-        )
+        .call(Method::DELETE, &format!("/v1/keys/{second_id}"), Some(&app.admin), None)
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.body);
 }

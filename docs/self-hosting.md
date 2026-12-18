@@ -48,6 +48,29 @@ Follow [`deploy/relay/README.md`](../deploy/relay/README.md). In short:
 Relay addresses end up in pairing tickets, configs and the web app's CSP. Use your own domain, not the platform's
 generated one, and keep an old relay running for one release after you move to a new one.
 
+### Only on my private network
+
+You can keep the relay inside your own Tailscale network (your tailnet), so that only your machines can reach it.
+
+P2PC never connects over Tailscale addresses: it drops them on purpose (H1 §10). So a hub and a node on different
+networks always meet through a relay, and this one is it:
+
+1. On a machine of the tailnet, run `iroh-relay` (built as [`deploy/relay/README.md`](../deploy/relay/README.md)
+   says) in plain HTTP on loopback only:
+   `http_bind_addr = "127.0.0.1:3340"` and `enable_quic_addr_discovery = false` in its `relay.toml`.
+2. Put Tailscale's HTTPS in front of it: `tailscale serve --bg --https=8443 http://127.0.0.1:3340`.
+3. The relay's address is then `https://<machine>.<tailnet>.ts.net:8443/`. It is a DNS name with a valid certificate,
+   so P2PC's relay check accepts it.
+4. Put that address in the hub's `[iroh] relays` (in `server.toml`) before the nodes join: a node takes the hub's
+   relays with its join. A node that joined before needs it in its own `agent.toml` (`[iroh] relays`).
+
+The hub and every node must be in the tailnet. A phone must be too, and it also needs a web app that allows the relay:
+the official one allows only n0's relays, so build your own (see below).
+
+**Known cost:** this relay does not offer QUIC address discovery. A node then never learns its public address, and
+its egress gate stays closed: `p2pc-agent doctor` shows `relay_no_address_discovery`, and every job with internet
+access (`p2pc run --egress …`) fails with `egress_unavailable`. Jobs without network run as usual.
+
 ## 2. Your own copy of the web app
 
 Build it from a release's tag, with your relays, following [`apps/web/README.md`](../apps/web/README.md) for the

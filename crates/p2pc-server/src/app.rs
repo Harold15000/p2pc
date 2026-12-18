@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post};
 use axum::{Json, Router};
 use p2pc_proto::api::{
-    ApiKeyInfo, AuditEvent, AuditKind, CreateApiKey, Health, MAX_PAGE_LIMIT, NewApiKey, Page, Problem, WhoAmI,
+    ApiKeyInfo, AuditEvent, AuditKind, CreateApiKey, Health, MAX_PAGE_LIMIT, NewApiKey, Page, Problem, Scope, WhoAmI,
 };
 use p2pc_proto::auth::{ApiKey, Secret, SecretHash, hash_secret};
 use p2pc_proto::ids::{AccountId, KeyId};
@@ -651,7 +651,15 @@ pub async fn revoke_key(
         .await?
         .ok_or_else(ApiError::not_found)?;
     if p.key_id() != Some(target.key_id) {
-        ensure_limits_no_escalation(&caller.limits(), &PrincipalLimits::from(&as_request(&target)))?;
+        let caller = caller.limits();
+        let mut target = PrincipalLimits::from(&as_request(&target));
+        // FL-04: revoking only removes power, and an `admin` caller (a paired device included) could create an `admin`
+        // key, which may ask for every device. So an `admin` caller passes the devices part of the check here; the
+        // scopes, cap, images and expiry still apply. Creation keeps the whole rule.
+        if caller.scopes.contains(&Scope::Admin) {
+            target.allowed_devices.clear();
+        }
+        ensure_limits_no_escalation(&caller, &target)?;
     }
     match store::keys::revoke(&mut tx, p.account_id, key_id, now).await? {
         Revoke::Revoked => {

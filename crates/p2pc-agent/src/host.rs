@@ -256,6 +256,31 @@ impl Host {
         names
     }
 
+    /// Names of the entries of a directory, sorted, for a check that must see every one of them (fail closed): a
+    /// missing directory is empty, and anything less than the complete list is an error saying why: the directory
+    /// cannot be listed, an entry cannot be read, a name is not UTF-8, or there are more than `limit` entries.
+    pub fn list_dir_complete(&self, abs: impl AsRef<Path>, limit: usize) -> Result<Vec<String>, String> {
+        let entries = match fs::read_dir(self.path(abs)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("the directory cannot be listed: {e}")),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            if names.len() == limit {
+                return Err(format!("it has more than {limit} entries"));
+            }
+            let entry = entry.map_err(|e| format!("an entry cannot be read: {e}"))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "an entry's name is not UTF-8".to_string())?;
+            names.push(name);
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// The process's effective UID, from `/proc/self/status`.
     #[must_use]
     pub fn euid(&self) -> Option<u32> {
