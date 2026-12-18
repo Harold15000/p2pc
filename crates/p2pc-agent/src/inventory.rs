@@ -274,6 +274,8 @@ struct HostFacts {
     kvm: KvmFacts,
     /// The `containers.conf` files with a `devices` default (H2 §11.6).
     containers_conf: Vec<ConfDevices>,
+    /// Why this process is not the agent's user, so `containers_conf` is about another user's files (FL-04).
+    not_the_agent: Option<String>,
 }
 
 impl HostFacts {
@@ -304,6 +306,7 @@ impl HostFacts {
                 devices: Vec::new(),
                 unreadable: Some(UNREAD.into()),
             }],
+            not_the_agent: None,
         }
     }
 }
@@ -335,6 +338,7 @@ fn not_the_agent(data_dir: &Path) -> Option<String> {
 fn read_host_facts(host: &Host, data_dir: &Path, kvm_on: bool) -> HostFacts {
     let cpu = host.read("/proc/cpuinfo").map(|t| parse::cpuinfo(&t)).ok();
     let platform = platform::detect(host);
+    let not_the_agent = not_the_agent(data_dir);
     HostFacts {
         platform,
         hostname: hostname(host),
@@ -366,11 +370,12 @@ fn read_host_facts(host: &Host, data_dir: &Path, kvm_on: bool) -> HostFacts {
         windows_path: host.path_var().map(parse::windows_path_entries).unwrap_or_default(),
         binfmt_interop: platform::binfmt_interop_visible(host),
         kvm: if kvm_on {
-            devices::kvm_facts(host, not_the_agent(data_dir).as_deref())
+            devices::kvm_facts(host, not_the_agent.as_deref())
         } else {
             KvmFacts::unknown(NOT_TURNED_ON)
         },
         containers_conf: devices::containers_conf_devices(host, host.containers_conf_env()),
+        not_the_agent,
     }
 }
 
@@ -468,6 +473,12 @@ pub async fn probe(
         .or_note("reading /proc and /etc", timeout, &mut notes)
         .unwrap_or_else(HostFacts::unknown)
     };
+    // `sudo p2pc-agent doctor`: the `containers.conf` files read were this user's, not the agent user's (FL-04).
+    if let Some(why) = &facts.not_the_agent {
+        notes.push(format!(
+            "the agent user's `containers.conf` was not checked: run doctor as the agent's user ({why})"
+        ));
+    }
     let platform = facts.platform;
     let wsl = platform == Platform::Wsl2;
     let disk_path = host.path(data_dir);

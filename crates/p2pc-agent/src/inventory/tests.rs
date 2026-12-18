@@ -1410,6 +1410,58 @@ async fn a_device_is_offered_only_when_turned_on_and_usable() {
     }
 }
 
+/// FL-01 review P3 5: doctor run as another user than the agent's (`sudo p2pc-agent doctor` with the agent's config)
+/// reads the `containers.conf` files of the user it runs as. It says that the agent user's were not checked, and how
+/// to check them, instead of a silent "ready". Run as the data dir's owner, as the agent always is, it says nothing.
+#[tokio::test]
+async fn doctor_as_another_user_says_the_agent_users_containers_conf_was_not_checked() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("SKIPPED: the test runs as root, so it has no data dir of another user to point at");
+        return;
+    }
+    let m = machine(Platform::Linux, 1001);
+    let host = Host::with_root(m.path());
+    let run = |data_dir: &'static str| {
+        let host = host.clone();
+        async move {
+            probe(
+                &host,
+                &base_runner(Platform::Linux),
+                Runtime::Crun,
+                Path::new(data_dir),
+                &[],
+                Duration::from_secs(15),
+            )
+            .await
+        }
+    };
+    let note = "the agent user's `containers.conf` was not checked";
+    // The data dir is this test's own: no note.
+    fs::create_dir_all(m.path().join("var/lib/p2pc")).unwrap();
+    let own = run("/var/lib/p2pc").await;
+    assert!(!own.notes.iter().any(|n| n.contains(note)), "{:?}", own.notes);
+    // A data dir that belongs to root (a link to `/`, followed as doctor's other checks follow it).
+    std::os::unix::fs::symlink("/", m.path().join("var/lib/rootdir")).unwrap();
+    let other = run("/var/lib/rootdir").await;
+    let found = other.notes.iter().find(|n| n.contains(note));
+    let found = found.unwrap_or_else(|| panic!("{:?}", other.notes));
+    assert!(found.contains("run doctor as the agent's user"), "{found}");
+    assert!(found.contains("sudo -u p2pc p2pc-agent doctor"), "{found}");
+    // Doctor prints it, and it is not a problem of the node.
+    let report = other.clone().report(&config(Path::new("/var/lib/rootdir"))).unwrap();
+    let (text, _) = crate::doctor::render(&crate::doctor::Findings {
+        config_source: "x".into(),
+        config_error: None,
+        identity: crate::doctor::IdentityState::Ok("d75a98".into()),
+        probe: &other,
+        report: &Ok(report),
+        egress_socket: crate::doctor::EgressSocketState::Ok,
+        relays: crate::doctor::RelayState::NotEnrolled,
+    });
+    assert!(text.contains(note), "{text}");
+    assert_eq!(other.problems, own.problems);
+}
+
 /// SI-H2-23 (H2 §11.6 "`containers_conf_devices`"): a `devices` default in a `containers.conf` Podman reads would
 /// hand the device to every container, so the node is not ready while one is there, whether or not the owner turned
 /// a device on. The problem names the file and says the fix. Without the line the node is ready again.
