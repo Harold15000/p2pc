@@ -50,7 +50,7 @@ use crate::autostart::{self, AutostartError};
 use crate::bridge::Bridge;
 use crate::bridge::glue as bridge;
 use crate::capabilities::MAIN_WINDOW;
-use crate::core::{CommandError, ControlError, Core, NodeControl, NodeSeen, StatusView, run_reserved};
+use crate::core::{CommandError, ControlError, Core, NodeControl, StatusView, change_then_read, run_reserved};
 use crate::host_report::{HaltBeforeStop, HostReporter, Reporter, SystemReading, WslSpawn};
 use crate::invite::failure::JoinFailure;
 use crate::invite::listener::Listener;
@@ -844,19 +844,24 @@ async fn share_change(app: AppHandle, request: ShareRequest) -> Result<ShareReco
     // The switches of §8.10 go only to an agent whose status has live capacity now (its image may be older or newer
     // than first run's).
     let live_capacity = app.state::<Shared>().core()?.live().is_some();
-    let changed = reserved(&app, node_runs, None, move |s| s.change_share(request, live_capacity)).await?;
-    // The window shows the switches as the agent has them: its status is read again at once, not at the next poll.
     let app2 = app.clone();
-    let _ = blocking(move || {
+    let changed = blocking(move || {
         let shared = app2.state::<Shared>();
-        if let Some(status) = agent::read_status(shared.node.host()) {
-            shared.core()?.set_node_seen(NodeSeen::Read(status.live));
-        }
-        Ok(())
+        // The window shows the switches as the agent has them: its status is read again at once, not at the next
+        // poll, and with the slot still held, so that no stop comes between `share set` and the read.
+        change_then_read(
+            &shared.core,
+            node_runs,
+            || {
+                shared.reporter.halt();
+                shared.setup.change_share(request, live_capacity)
+            },
+            || agent::read_status(shared.node.host()).map(|status| status.live),
+        )?
     })
     .await;
     refresh_tray(&app);
-    Ok(changed)
+    changed
 }
 
 /// Settings on the hub PC: the web app's address that pairing QR codes point to, and the hub's relays (§9.6 item 3).

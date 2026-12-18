@@ -448,6 +448,28 @@ pub fn run_reserved<T>(
     Ok(result)
 }
 
+/// A share change (§8.4), then the agent's status read again at once, both with the app's slot held: `change` runs
+/// `share set`, and only once it succeeded (the distro is known to run) does `read` read the status; no stop can come
+/// between them. `read` gives the status' live capacity, or `None` when it could not read it (the last look stays).
+/// Its outer `Err` is the slot's: the state does not permit it, or another action runs.
+pub fn change_then_read<T>(
+    core: &std::sync::Mutex<Core>,
+    permitted: impl FnOnce(&Machine) -> bool,
+    change: impl FnOnce() -> Result<T, CommandError>,
+    read: impl FnOnce() -> Option<Option<LiveCapacity>>,
+) -> Result<Result<T, CommandError>, CommandError> {
+    run_reserved(core, permitted, || {
+        let changed = change();
+        if changed.is_ok()
+            && let Some(live) = read()
+            && let Ok(mut core) = core.lock()
+        {
+            core.set_node_seen(NodeSeen::Read(live));
+        }
+        (changed, None)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1026,5 +1048,72 @@ mod tests {
             assert!(!core.status_read(), "{what}");
             assert_eq!(core.status().live, None, "{what}");
         }
+    }
+
+    #[test]
+    fn a_share_change_reads_the_status_again_with_the_slot_held() {
+        let core = Mutex::new(sharing(Role::Joined));
+        let reads = std::cell::Cell::new(0);
+        let changed = change_then_read(
+            &core,
+            |_| true,
+            || {
+                assert!(core.lock().expect("lock").busy(), "the change runs with the slot held");
+                Ok("changed")
+            },
+            || {
+                reads.set(reads.get() + 1);
+                let mut core = core.lock().expect("lock");
+                assert!(
+                    core.busy(),
+                    "the read too: no stop can come between the change and the read"
+                );
+                assert_eq!(core.begin("stop_sharing").err(), Some(CommandError::Busy));
+                Some(Some(live(false)))
+            },
+        );
+        assert_eq!(changed, Ok(Ok("changed")));
+        assert_eq!(reads.get(), 1);
+        let mut core = core.into_inner().expect("lock");
+        assert!(!core.busy() && core.status_read() && core.live().is_some());
+        // A stop that lands after the share change: the status is not read again, and nothing says it was.
+        let ticket = core.begin("stop_sharing").expect("offered");
+        core.finish(ticket, Ok(())).expect("stopped");
+        assert_eq!(reads.get(), 1);
+        assert!(!core.status_read() && core.status().live.is_none());
+    }
+
+    #[test]
+    fn a_failed_share_change_reads_nothing_and_an_unreadable_status_keeps_the_last_look() {
+        let core = Mutex::new(sharing(Role::Joined));
+        let failed = change_then_read(
+            &core,
+            |_| true,
+            || Err::<(), _>(CommandError::Failed),
+            || unreachable!(),
+        );
+        assert_eq!(failed, Ok(Err(CommandError::Failed)));
+        core.lock()
+            .expect("lock")
+            .set_node_seen(NodeSeen::Read(Some(live(false))));
+        let unread = change_then_read(&core, |_| true, || Ok(()), || None);
+        assert_eq!(unread, Ok(Ok(())));
+        let core = core.into_inner().expect("lock");
+        assert!(!core.busy() && core.status_read() && core.live().is_some());
+    }
+
+    #[test]
+    fn a_share_change_the_state_does_not_permit_runs_and_reads_nothing() {
+        let mut stopped = sharing(Role::Joined);
+        let ticket = stopped.begin("stop_sharing").expect("offered");
+        stopped.finish(ticket, Ok(())).expect("stopped");
+        let core = Mutex::new(stopped);
+        let refused = change_then_read(
+            &core,
+            |m| matches!(m.state(), State::Sharing | State::Paused),
+            || -> Result<(), CommandError> { unreachable!() },
+            || unreachable!(),
+        );
+        assert_eq!(refused, Err(CommandError::NotAllowed));
     }
 }
