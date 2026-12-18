@@ -20,8 +20,9 @@
 //!   and the UUID from `nvidia-smi -L`. Without them the GPU test fails with a message saying what to set;
 //! - `P2PC_TEST_KVM_IMAGE`: the image of the job-device tests (default `docker.io/library/python:3.12-slim`; it needs
 //!   `python3`). Those tests (H2 §11.6, AC-H2-15) need a node with hardware virtualization whose `/dev/kvm` passes
-//!   the agent's check: the character device 10:232, mode `crw-rw-rw-`, which the test's user can open. They fail
-//!   with the failed check and its fix when it does not. Run only them with:
+//!   the agent's check: the character device 10:232, mode `crw-rw-rw-`, which the test's user can open. On a node
+//!   with no `/dev/kvm` at all they print `SKIPPED` and its reason, and return; when `/dev/kvm` exists but fails
+//!   the check, they fail with the failed check and its fix. Run only them with:
 //!
 //!   ```text
 //!   cargo test -p p2pc-agent --test podman_real -- --ignored --test-threads=1 si_h2_23
@@ -757,12 +758,21 @@ fn kvm_job() -> JobSpec {
     spec
 }
 
-/// A driver whose owner turned `kvm` on. The node must pass the agent's own check: the test says which one fails,
-/// with doctor's fix, instead of failing later inside the container.
-fn kvm_driver(data: &Path) -> RealDriver {
+/// A driver whose owner turned `kvm` on, or `None` (the test prints why and returns) on a test node with no
+/// `/dev/kvm` at all: KVM is simply not there, as on a machine without virtualization, and the test cannot run.
+///
+/// Only that case skips (FL-04). When `/dev/kvm` exists but the agent's check fails (the wrong mode, a node that is
+/// not the KVM device, an open refused), the test fails, naming the check: that is a misconfigured test node, and a
+/// silent pass would hide it. Rust's harness has no runtime skip, so a skipped test is reported as passed; read its
+/// printed line (`--nocapture`).
+fn kvm_driver(data: &Path) -> Option<RealDriver> {
     let host = Host::system();
     let platform = platform::detect(&host);
     let state = check_device(&host, Runtime::Crun, platform, JobDevice::Kvm);
+    if state.problem().is_some_and(|p| p.code == "kvm_missing") {
+        eprintln!("SKIPPED: this test node has no /dev/kvm, so no job device can be tested here");
+        return None;
+    }
     assert_eq!(
         state,
         DeviceState::Offered,
@@ -773,9 +783,9 @@ fn kvm_driver(data: &Path) -> RealDriver {
         ..Share::default()
     };
     let (_keep, share) = tokio::sync::watch::channel(share);
-    driver_with(data, Vec::new(), |cfg| {
+    Some(driver_with(data, Vec::new(), |cfg| {
         cfg.devices = Some(DeviceGate::new(share, host, cfg.runtime, platform));
-    })
+    }))
 }
 
 /// SI-H2-23, AC-H2-15 (H2 §11.6 "What a job gets"): on a node that offers `kvm`, the job that asked for it opens
@@ -785,7 +795,9 @@ fn kvm_driver(data: &Path) -> RealDriver {
 #[ignore = "needs real Podman and a usable /dev/kvm on a test node; see the module docs"]
 async fn si_h2_23_a_job_that_asks_for_kvm_opens_it_and_reads_api_version_12() {
     let data = tempfile::tempdir().unwrap();
-    let d = kvm_driver(data.path());
+    let Some(d) = kvm_driver(data.path()) else {
+        return;
+    };
     let mut spec = kvm_job();
     spec.resources.devices = vec!["kvm".into()];
     let ran = run(&d, spec, None).await;
@@ -805,7 +817,9 @@ async fn si_h2_23_a_job_that_asks_for_kvm_opens_it_and_reads_api_version_12() {
 #[ignore = "needs real Podman and a usable /dev/kvm on a test node; see the module docs"]
 async fn si_h2_23_a_job_that_does_not_ask_finds_no_kvm() {
     let data = tempfile::tempdir().unwrap();
-    let d = kvm_driver(data.path());
+    let Some(d) = kvm_driver(data.path()) else {
+        return;
+    };
     let ran = run(&d, kvm_job(), None).await;
     assert_eq!(ran.finished.outcome, Outcome::Exited, "{:?}", ran.finished);
     assert_ne!(
