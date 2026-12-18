@@ -291,7 +291,10 @@ Install the distro (it checks the image against its `.sha256` first), then join 
 
 `-Join` registers and starts the scheduled task **"P2PC node"**, which keeps the agent running, and ends with
 `Joined: <node> on <server NodeId>`. `.\install.ps1 -Status` shows the node later; `-Stop` and `-Start` take it offline
-and back. Everything else (upgrade, uninstall, logs) is in [`deploy/README.md`](deploy/README.md#windows-wsl2).
+and back. The task runs while you are signed in; on a PC nobody signs in to (a tower, a lab box), join it from an
+elevated PowerShell with `.\install.ps1 -Join -Unattended` and it runs after every reboot with nobody signed in (no
+password stored). Everything else (upgrade, uninstall, logs, `-Unattended`) is in
+[`deploy/README.md`](deploy/README.md#windows-wsl2).
 
 ### 6. Check your machines
 

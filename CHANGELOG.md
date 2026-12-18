@@ -127,6 +127,14 @@ changes; they are listed under **Changed** or **Removed**.
 - Security docs: `docs/security/residual-risks.md` covers the risks that H2 adds (R-3 to R-21);
   `docs/security/model-loader-check.md` records the check that the template images run no code from model files, pinned
   by a `templates-bundle` test; `SECURITY.md` lists the H2 surfaces in scope.
+- Windows node: `install.ps1 -Unattended` (with `-Join`, or alone on a joined PC) runs the "P2PC node" task whether the
+  user is signed in or not, for a PC nobody signs in to (a tower, a lab box), so a reboot after a Windows Update no
+  longer leaves the node down. The task is the same one, as the user with `LogonType S4U` and `RunLevel Limited` (no
+  password stored, never elevated), started at boot and by the 5-minute watchdog, with no sign-in trigger. Registering
+  it needs an elevated PowerShell: without one it stops with the new exit 39 before anything is touched. `-Join`,
+  `-Join -Force` and `-Upgrade` keep the mode the task has, `-Unattended:$false` switches back, and `-Status` adds
+  `Runs when nobody is signed in: yes|no`. It signs nobody in, and the desktop app (which keeps the interactive mode)
+  does not run then, so the agent follows the WSL VM's memory alone (H2 §8.10).
 
 ### Changed
 
