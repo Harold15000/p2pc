@@ -160,6 +160,13 @@ Docker Hub limits anonymous pulls per public IP address, and every node of a hom
 `latest`, or on an image no node has yet, can reach the limit and fail with `image_pull_failed`. Pin a tag or a digest
 so each node pulls the image once.
 
+**Local images.** A job can run an image that exists only on the node, such as one built there with `podman build` as
+the agent's user. Add `localhost` to `allowed_registries` in the hub's `server.toml`; the list replaces the default
+one, so keep the registries you still use (`allowed_registries = ["docker.io", "ghcr.io", "quay.io", "nvcr.io",
+"registry.gitlab.com", "localhost"]`). Then name the image with a tag other than `latest`, for example
+`localhost/<name>:<tag>`: the node uses its own copy and does not pull. With `latest` the node tries to pull it, and
+there is no registry to pull from.
+
 **`--env-file`** holds `KEY=VALUE` lines. Blank lines and lines starting with `#` are ignored, `export ` is accepted, and
 one pair of single or double quotes around a value is removed. There are no escapes, no multi-line values and no
 comments after a value. Errors name the line number and never quote the line.
