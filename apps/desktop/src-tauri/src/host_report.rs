@@ -31,6 +31,7 @@
 
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -317,13 +318,17 @@ enum Message {
     Wake,
     /// Kill and reap the child, then answer.
     Halt(Sender<()>),
+    /// Kill and reap the child, answer, and end the thread: the app quits.
+    Quit(Sender<()>),
 }
 
-/// The reporter's own thread, and the way to tell it things. Dropping it kills and reaps the child and ends the thread.
+/// The reporter's own thread, and the way to tell it things. [`Self::shutdown`], or dropping it, kills and reaps the
+/// child and ends the thread.
 #[derive(Debug)]
 pub struct HostReporter {
     inbox: Option<Sender<Message>>,
-    thread: Option<JoinHandle<()>>,
+    /// Taken by the first of [`Self::shutdown`] and `Drop`, which joins it.
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HostReporter {
@@ -346,6 +351,11 @@ impl HostReporter {
                             reporter.halt("an action on the node");
                             let _ = done.send(());
                         }
+                        Ok(Message::Quit(done)) => {
+                            reporter.halt("the app quits");
+                            let _ = done.send(());
+                            return;
+                        }
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
@@ -355,7 +365,7 @@ impl HostReporter {
         Self {
             // Without a thread nothing is reported: the agent follows the VM alone, as when the app is closed.
             inbox: thread.as_ref().map(|_| inbox),
-            thread,
+            thread: Mutex::new(thread),
         }
     }
 
@@ -379,13 +389,37 @@ impl HostReporter {
         }
         answer.recv_timeout(HALT_PATIENCE).is_ok()
     }
+
+    /// Kills and reaps the child and ends the thread, for good: called when the app quits and once the uninstaller
+    /// has started. Unlike [`Self::halt`], nothing is started again afterwards, even with the gate open. Returns once
+    /// the thread has ended (or after [`HALT_PATIENCE`]: `false`). Later calls, and [`Self::wake`] or
+    /// [`Self::halt`], do nothing.
+    pub fn shutdown(&self) -> bool {
+        let Some(inbox) = &self.inbox else {
+            return true;
+        };
+        let (done, answer) = mpsc::channel();
+        if inbox.send(Message::Quit(done)).is_ok() && answer.recv_timeout(HALT_PATIENCE).is_err() {
+            return false;
+        }
+        // The thread has answered and ends at once (or had ended before): joining does not wait.
+        let thread = self.thread.lock().ok().and_then(|mut thread| thread.take());
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        true
+    }
 }
 
 impl Drop for HostReporter {
     fn drop(&mut self) {
         // Closing the channel ends the thread, which kills and reaps the child before it goes.
         self.inbox = None;
-        if let Some(thread) = self.thread.take() {
+        let thread = match self.thread.get_mut() {
+            Ok(thread) => thread.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(thread) = thread {
             let _ = thread.join();
         }
     }
@@ -1090,6 +1124,23 @@ mod tests {
         drop(thread);
         let seen = seen.lock().expect("lock");
         assert_eq!((seen.killed, seen.alive), (1, 0));
+    }
+
+    #[test]
+    fn after_shutdown_no_child_is_started_again_even_with_the_gate_open() {
+        // Quitting, or starting the uninstaller: the gate may still be open (the app is sharing).
+        let (thread, seen, starts) = thread_rig(Arc::new(AtomicBool::new(true)));
+        starts.recv_timeout(PATIENCE).expect("a child started");
+        assert!(thread.shutdown());
+        assert_eq!(seen.lock().expect("lock").alive, 0, "reaped before shutdown returned");
+        // The thread is gone: what comes after asks nothing of it, and does not wait.
+        thread.wake();
+        assert!(thread.halt());
+        assert!(thread.shutdown());
+        drop(thread);
+        assert!(starts.try_recv().is_err(), "a child started after shutdown");
+        let seen = seen.lock().expect("lock");
+        assert_eq!((seen.spawned, seen.killed, seen.alive), (1, 1, 0));
     }
 
     #[test]

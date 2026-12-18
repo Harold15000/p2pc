@@ -205,8 +205,9 @@ pub fn run() -> ExitCode {
             if let Some(shared) = app.try_state::<Shared>() {
                 shared.joining.cancel();
                 let _ = shared.setup.close_pairing();
-                // The host reporter's child is killed and reaped: none is left behind in the distro.
-                shared.reporter.halt();
+                // The host reporter's child is killed and reaped, and its thread ends: no child is left behind in
+                // the distro, and none starts while the process exits.
+                shared.reporter.shutdown();
             }
         }
         _ => {}
@@ -1067,6 +1068,11 @@ fn start_uninstaller(app: AppHandle, shared: State<'_, Shared>) -> Result<(), Co
             .map_err(|_| RemoveFailure::NotStarted)
             .and_then(|exe| removal::start_uninstaller(&exe))
             .map(|_process| ());
+        // Started: the app quits, and the reporter ends for good while the slot still keeps its gate closed. Not
+        // started: the app goes on, with its reporter.
+        if started.is_ok() {
+            shared.reporter.shutdown();
+        }
         (started, None)
     })?;
     match started {
