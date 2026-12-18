@@ -259,8 +259,11 @@ pub fn tool_definitions() -> Vec<Tool> {
             "p2pc_machines",
             description(
                 "List the owner's machines with their state (online or offline, draining), free capacity (vCPUs, \
-                 memory, GPUs) and the job devices each one offers now (`devices`). Needs a key with the nodes:read \
-                 scope.",
+                 memory, GPUs) and the job devices each one offers now (`devices`). A machine that offers only the \
+                 memory that is free right now also has `memory_cap_mb` (the most it offers) and `memory_limited_by` \
+                 (why `offered.memory_mb` is what it is now: share, free_memory, windows_free_memory or \
+                 memory_pressure). `battery_paused` true: it takes no new job while it runs on battery; jobs that \
+                 already run there continue. Needs a key with the nodes:read scope.",
             ),
             object(json!({"type": "object", "additionalProperties": false, "properties": {}})),
         )
