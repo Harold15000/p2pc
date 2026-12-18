@@ -1519,9 +1519,8 @@ and its limits, and is never stopped, throttled or killed because of this sectio
     only the part it has not touched yet is subtracted from what is free.
 
   The desktop app sets `available` at first run on every PC (§8.2 step 3), so it is the default of the personal PC
-  profile; a Linux node opts in with `p2pc-agent share set --memory available`. `--memory fixed` goes back;
-  `--memory <MiB>` is `--memory fixed --memory-mb <MiB>`, and giving `--memory <MiB>` with `--memory-mb` is an error.
-  In `available` mode `--memory-mb` sets the cap. A share change applies within 10 s, as in §8.4.
+  profile; a Linux node opts in with `p2pc-agent share set --memory available`. `--memory fixed` goes back
+  (there is no `--memory <MiB>` shortcut; an unknown value is an error). In `available` mode `--memory-mb` sets the cap. A share change applies within 10 s, as in §8.4.
 - **Sampling.** Every 5 s the agent reads, through the same seams as its detection (so tests run on a fake `/proc`
   and `/sys`), the power state (below) and, in `available` mode, `/proc/meminfo`, the lease cgroups and, when it
   exists, `/proc/pressure/memory`. A failed read keeps the last sample for at most 15 s; after that the offer is 0 (fail
