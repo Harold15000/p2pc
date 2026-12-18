@@ -21,9 +21,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NodeMatch {
     /// Enrolled nodes of the account that could ever run the job: right pool, labels, hardware, sandbox driver and
-    /// offered capacity large enough, whether or not they are busy or online at the moment.
+    /// offered capacity large enough, whether or not they are busy or online at the moment. Memory goes by the
+    /// node's cap (`Inventory.memory_cap_mb`, H2 §8.10) when it sent one: `feasible` never depends on what the
+    /// node's owner uses right now.
     pub matching_nodes: u32,
-    /// Of those, the nodes online and not draining that have room for the job right now.
+    /// Of those, the nodes online, not draining and not paused that have room for the job right now, by what they
+    /// offer now (`offered.memory_mb`).
     pub free_nodes: u32,
 }
 

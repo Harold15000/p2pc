@@ -933,9 +933,9 @@ pub struct Job {
     pub reason: Option<String>,
     /// Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of
     /// `no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,
-    /// `no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or
-    /// `not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a
-    /// client shows one it does not know as "waiting".
+    /// `no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`, `node_busy`,
+    /// `node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub has looked
+    /// at it. A newer hub may add codes: a client shows one it does not know as "waiting".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     /// When a cancel was requested for a job that was already `assigned` or `running` (the scheduler delivers it to
@@ -1564,8 +1564,9 @@ pub struct SandboxCapability {
     pub problems: Vec<String>,
 }
 
-/// What sets a node's `offered.memory_mb` now, in the `available` memory mode (H2 §8.10). A closed list on the wire,
-/// read leniently: [`Inventory::memory_limited_by`] reads a value this version does not know as absent.
+/// What sets a node's `offered.memory_mb` now, in the `available` memory mode (H2 §8.10): the owner's cap (`share`),
+/// the node's free memory, Windows' free memory (a WSL2 node) or memory pressure. A closed list on the wire, read
+/// leniently: in `Inventory.memory_limited_by`, a value this version does not know reads as absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]

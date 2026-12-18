@@ -182,6 +182,19 @@ pub async fn node_changed(db: &Db, kick: &Kick, account_id: AccountId) {
     kick.kick();
 }
 
+/// What a stored `InventoryUpdate` means for the queue (§6, §8 "Offer cap", H2 §8.10 "Scheduler"). An update that
+/// offers more on a node that is not draining (an offered figure rose, or a pause ended) is an eligible node
+/// changing: it re-arms the offer cap ([`node_changed`]). Any other change (a fall, a pause starting,
+/// `memory_limited_by` alone) only wakes the scheduler, so a node that reports its free memory every few seconds
+/// never starts an offer storm. An update that changed nothing does nothing.
+pub async fn inventory_updated(db: &Db, kick: &Kick, account_id: AccountId, update: nodes::InventoryUpdate) {
+    if update.re_arms() {
+        node_changed(db, kick, account_id).await;
+    } else if update.changed {
+        kick.kick();
+    }
+}
+
 /// The `reason` text of a job held at the offer cap (§8), from the last rejection reason. A capacity refusal says so in
 /// words, because that is the case the owner can act on (a job ends, or the share grows); the others keep their code.
 fn cap_reason(why: &str) -> String {
@@ -202,13 +215,13 @@ fn cap_reason(why: &str) -> String {
 /// 60 s however many leases end.
 ///
 /// Only a lease of an eligible node frees capacity an offer can use (§8): one whose node is draining (or paused by
-/// its owner, H2 §6.1), offline or deleted does not re-arm. The node's return or resume does, through
-/// [`node_changed`].
+/// its owner, H2 §6.1, or on battery, H2 §8.10), offline or deleted does not re-arm. The node's return or resume
+/// does, through [`node_changed`].
 async fn rearm_on_lease_end(tx: &mut Conn, lease: &LeaseRow, fx: &mut Effects) -> Result<()> {
     fx.kick = true;
     let offerable = nodes::get(tx, lease.account_id, lease.node_id)
         .await?
-        .is_some_and(|n| n.state == nodes::DbState::Online && !n.draining && !n.inventory.is_owner_paused());
+        .is_some_and(|n| n.state == nodes::DbState::Online && !n.draining && !n.inventory.is_paused());
     if !offerable {
         return Ok(());
     }
@@ -421,6 +434,8 @@ impl Waiting {
                 "no node can run it: its agent does not support `{cap}` (update the agent)"
             )),
             fit::Wait::NoVolumeSpace => Some(REASON_NO_VOLUME_SPACE.to_string()),
+            fit::Wait::NodeMemoryLow => Some(REASON_NODE_MEMORY_LOW.to_string()),
+            fit::Wait::NodeOnBattery => Some(REASON_NODE_ON_BATTERY.to_string()),
             _ => None,
         };
         Self { code: why.code(), text }
@@ -433,6 +448,14 @@ pub const REASON_WAITING_FOR_APPROVAL: &str = "waiting for approval on the hub P
 /// `Job.reason` of a queued job whose volumes no node's volume share can hold (H2 §11.3 "Budget").
 pub const REASON_NO_VOLUME_SPACE: &str = "no node has enough volume space for it: give a node a volume share \
      (`volumes_mb`) of at least the sum of its volumes' `max_mb`";
+
+/// `Job.reason` of a queued job that waits for memory its nodes' owners use now (H2 §8.10, `node_memory_low`).
+pub const REASON_NODE_MEMORY_LOW: &str =
+    "the PCs that could run it are short of free memory right now; it starts when their owners free some";
+
+/// `Job.reason` of a queued job that waits for a node on battery (H2 §8.10, `node_on_battery`).
+pub const REASON_NODE_ON_BATTERY: &str =
+    "the PC that could run it is on battery; it starts about a minute after it is plugged in";
 
 /// A lease just created by placement, to be sent.
 #[derive(Debug)]
@@ -1764,8 +1787,9 @@ impl Scheduler {
     // --- Placement ------------------------------------------------------------------------------------------------
 
     /// The candidates of `account_id`: its live nodes, their held reservations, the volumes in use on them and when
-    /// they were last busy. A node whose owner paused it (`Inventory.owner_paused`, H2 §6.1, §8.4) is treated as
-    /// draining: not available, and `paused` while it is connected.
+    /// they were last busy. A node whose owner paused it (`Inventory.owner_paused`, H2 §6.1, §8.4), or that paused
+    /// itself on battery (`Inventory.battery_paused`, H2 §8.10), is treated as draining: not available, and `paused`
+    /// while it is connected.
     async fn candidates(&self, conn: &mut Conn, account_id: AccountId) -> Result<Vec<Candidate>> {
         let nodes = nodes::live_of_account(conn, account_id).await?;
         let held = leases::held_for_account(conn, account_id).await?;
@@ -1784,10 +1808,12 @@ impl Scheduler {
                 };
                 let connected =
                     matches!(n.state, DbState::Online | DbState::Draining) && self.inner.link.is_connected(n.id);
-                let paused = n.draining || n.state == DbState::Draining || n.inventory.is_owner_paused();
+                let held_back = n.draining || n.state == DbState::Draining || n.inventory.is_owner_paused();
+                let paused = held_back || n.inventory.is_battery_paused();
                 Ok(Candidate {
                     available: connected && !paused,
                     paused: connected && paused,
+                    on_battery: connected && paused && !held_back,
                     volumes_in_use: volumes.remove(&n.id).unwrap_or_default(),
                     approved: n.approval == NodeApproval::Approved,
                     features: n.features,

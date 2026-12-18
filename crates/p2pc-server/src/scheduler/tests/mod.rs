@@ -513,6 +513,7 @@ macro_rules! mt_test {
 }
 
 // After `mt_test!`, which they use.
+mod live_capacity;
 mod queue_reasons;
 mod services;
 

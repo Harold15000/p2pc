@@ -858,7 +858,7 @@
           "jobs"
         ],
         "summary": "Asks what would happen to a job, without creating it. The body, the header and the validation are those of\n`POST /v1/jobs`.",
-        "description": "`matching_nodes` counts the enrolled nodes that could ever run the job (right pool, labels, a ready sandbox\ndriver, enough offered capacity and GPUs) and `would_queue` says whether it would wait for room right now (no\nmatching node is online, connected, not draining and with enough free capacity). With no matching node,\n`feasible` is false and `would_queue` true, with a `reason`; a job submitted anyway stays queued, because nothing\nexpires in v0.1. When the request carries the idempotency key of a job this key already submitted with the same\nbody, and that job is held in the queue after 10 failed offers (§8 \"Offer cap\"), `reason` is that job's reason.\n`units_per_hour` is the job's cost per hour, in milli-units.",
+        "description": "`matching_nodes` counts the enrolled nodes that could ever run the job (right pool, labels, a ready sandbox\ndriver, enough offered capacity and GPUs; for a node that offers only the memory that is free right now, its\nmemory cap, `memory_cap_mb`) and `would_queue` says whether it would wait for room right now (no matching node is\nonline, connected, not draining or paused, and with enough free capacity). With no matching node,\n`feasible` is false and `would_queue` true, with a `reason`; a job submitted anyway stays queued, because nothing\nexpires in v0.1. When the request carries the idempotency key of a job this key already submitted with the same\nbody, and that job is held in the queue after 10 failed offers (§8 \"Offer cap\"), `reason` is that job's reason.\n`units_per_hour` is the job's cost per hour, in milli-units.",
         "operationId": "estimate",
         "parameters": [
           {
@@ -4647,6 +4647,13 @@
             "type": "string",
             "description": "CPU architecture, for example `x86_64`."
           },
+          "battery_paused": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the node paused itself for new jobs because it runs on battery (H2 §8.10): the scheduler treats it as\npaused by its owner, and the agent refuses new leases with `draining`. Sent (true or false) only by an agent\nthat declared `live_capacity`; absent otherwise, which is not paused."
+          },
           "cpu": {
             "$ref": "#/components/schemas/CpuInfo",
             "description": "CPU."
@@ -4678,6 +4685,26 @@
           "hostname": {
             "type": "string",
             "description": "The machine's hostname, as reported. The server derives the node's unique `name` from it (§5); it is never\nused for authentication."
+          },
+          "memory_cap_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The owner's memory cap in MiB (H2 §8.10): what `offered.memory_mb` can reach when the machine's memory is\nfree. At most `memory_mb`, and `offered.memory_mb` is at most it (validated). Sent only by an agent in the\n`available` memory mode that declared `live_capacity`; absent otherwise, and then `offered.memory_mb` is the\ncap.",
+            "minimum": 0
+          },
+          "memory_limited_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryLimitedBy",
+                "description": "What sets `offered.memory_mb` now (H2 §8.10). Sent with `memory_cap_mb`; a value this version does not know\nreads as absent."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "memory_mb": {
             "type": "integer",
@@ -4840,7 +4867,7 @@
               "string",
               "null"
             ],
-            "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or\n`not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a\nclient shows one it does not know as \"waiting\"."
+            "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`, `node_busy`,\n`node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub has looked\nat it. A newer hub may add codes: a client shows one it does not know as \"waiting\"."
           },
           "service": {
             "oneOf": [
@@ -5475,6 +5502,16 @@
           "stderr"
         ]
       },
+      "MemoryLimitedBy": {
+        "type": "string",
+        "description": "What sets a node's `offered.memory_mb` now, in the `available` memory mode (H2 §8.10): the owner's cap (`share`),\nthe node's free memory, Windows' free memory (a WSL2 node) or memory pressure. A closed list on the wire, read\nleniently: in `Inventory.memory_limited_by`, a value this version does not know reads as absent.",
+        "enum": [
+          "share",
+          "free_memory",
+          "windows_free_memory",
+          "memory_pressure"
+        ]
+      },
       "NewApiKey": {
         "allOf": [
           {
@@ -6074,7 +6111,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `gpu_busy`, `node_busy`, `offer_cooldown` or\n`not_accepted`. Left out unless the job is queued and the hub has looked at it. A newer hub may add codes: a\nclient shows one it does not know as \"waiting\"."
+                  "description": "Why a `queued` job waits, as a stable code beside the free-text `reason` (which stays as it was): one of\n`no_matching_node`, `pending_approval`, `missing_capability`, `no_volume_space`, `waiting_for_volume_node`,\n`no_gpu_node_online`, `no_node_online`, `node_paused`, `node_on_battery`, `gpu_busy`, `node_busy`,\n`node_memory_low`, `offer_cooldown` or `not_accepted`. Left out unless the job is queued and the hub has looked\nat it. A newer hub may add codes: a client shows one it does not know as \"waiting\"."
                 },
                 "service": {
                   "oneOf": [

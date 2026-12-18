@@ -684,8 +684,9 @@ pub async fn cancel_job(
 /// `POST /v1/jobs`.
 ///
 /// `matching_nodes` counts the enrolled nodes that could ever run the job (right pool, labels, a ready sandbox
-/// driver, enough offered capacity and GPUs) and `would_queue` says whether it would wait for room right now (no
-/// matching node is online, connected, not draining and with enough free capacity). With no matching node,
+/// driver, enough offered capacity and GPUs; for a node that offers only the memory that is free right now, its
+/// memory cap, `memory_cap_mb`) and `would_queue` says whether it would wait for room right now (no matching node is
+/// online, connected, not draining or paused, and with enough free capacity). With no matching node,
 /// `feasible` is false and `would_queue` true, with a `reason`; a job submitted anyway stays queued, because nothing
 /// expires in v0.1. When the request carries the idempotency key of a job this key already submitted with the same
 /// body, and that job is held in the queue after 10 failed offers (§8 "Offer cap"), `reason` is that job's reason.

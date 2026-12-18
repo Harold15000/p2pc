@@ -263,11 +263,12 @@ enum Online {
 }
 
 impl Online {
-    /// Whether the owner paused sharing (H2 §6.1, §8.4): the node takes no new work, as if draining.
-    fn owner_paused(&self, node: &NodeRow) -> bool {
+    /// Whether the owner paused sharing (H2 §6.1, §8.4) or the node paused itself on battery (H2 §8.10): the node
+    /// takes no new work, as if draining.
+    fn paused(&self, node: &NodeRow) -> bool {
         match self {
-            Online::Hello { inventory, .. } => inventory.is_owner_paused(),
-            Online::Joined => node.inventory.is_owner_paused(),
+            Online::Hello { inventory, .. } => inventory.is_paused(),
+            Online::Joined => node.inventory.is_paused(),
         }
     }
 
@@ -628,9 +629,9 @@ async fn session(
         }
     }
     // A node that joined, connected or reconnected is an eligible node changing, which re-arms the offer cap (§8);
-    // a draining one (or one its owner paused, H2 §8.4) is not eligible, so it re-arms nothing until it is resumed
-    // (review P3).
-    if draining || online.owner_paused(&node) {
+    // a draining one (or one its owner paused, H2 §8.4, or paused on battery, H2 §8.10) is not eligible, so it
+    // re-arms nothing until it is resumed (review P3).
+    if draining || online.paused(&node) {
         inner.state.kick.kick();
     } else {
         crate::scheduler::node_changed(&inner.state.db, &inner.state.kick, node.account_id).await;
@@ -683,15 +684,13 @@ async fn run(inner: &Inner, control: &mut Control, node: &NodeRow) {
                         None
                     }
                 };
-                // The offered capacity may have changed (§6 `InventoryUpdate`). Only a real change on a node that is
-                // not draining, nor paused by its owner (H2 §8.4), is an eligible node changing, which re-arms the
-                // offer cap (§8, review P3). A resume (`owner_paused` back to false) is such a change.
-                match update {
-                    Some(u) if u.changed && !u.draining && !inventory.is_owner_paused() => {
-                        crate::scheduler::node_changed(&inner.state.db, &inner.state.kick, node.account_id).await;
-                    }
-                    Some(u) if u.changed => inner.state.kick.kick(),
-                    _ => {}
+                // The offered capacity may have changed (§6 `InventoryUpdate`). Only an update that offers more (an
+                // offered figure rose, or a pause ended) on a node that is not draining is an eligible node changing,
+                // which re-arms the offer cap (§8, review P3; H2 §8.10: a node that follows its free memory sends
+                // these every few seconds). A fall, or a change of `memory_limited_by` alone, only stores it.
+                if let Some(update) = update {
+                    crate::scheduler::inventory_updated(&inner.state.db, &inner.state.kick, node.account_id, update)
+                        .await;
                 }
                 None
             }
