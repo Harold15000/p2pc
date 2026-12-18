@@ -129,6 +129,49 @@ runs keeps its agent, and its current connection is taken as it is.
   the node starts within 5 minutes of signing in. If even that is refused, it stops with exit 35; it never falls back
   to another way of starting the agent.
 
+**A PC nobody signs in to (`-Unattended`).** The task above runs while you are signed in. On a PC that sits on its own
+(a tower in another house, a lab box), a reboot after a Windows Update leaves nobody signed in, and the node stays down
+until somebody signs in. With `-Unattended` the same task runs whether you are signed in or not:
+
+```powershell
+# from an elevated PowerShell ("Run as administrator"), as the user the node belongs to
+.\install.ps1 -Join -Unattended        # join and run unattended
+.\install.ps1 -Unattended              # or switch a PC that is already joined
+.\install.ps1 -Unattended:$false       # back to running while you are signed in (no elevation needed)
+```
+
+- **What changes:** only the task's principal and triggers. It is the same task ("P2PC node", the same wrapper, settings
+  and rights), registered with `New-ScheduledTaskPrincipal -UserId <you> -LogonType S4U -RunLevel Limited` ("run
+  whether the user is logged on or not", "do not store password"): as you, never elevated, never SYSTEM. Its triggers
+  are **at startup** (`New-ScheduledTaskTrigger -AtStartup`) and the 5-minute watchdog. There is no sign-in trigger:
+  when somebody does sign in, the watchdog and `IgnoreNew` already cover it.
+- **Why it works:** since WSL 2.0.2, WSL runs for a regular user in session 0, where such a task runs. An S4U task has
+  no network credentials, which the node does not need: WSL's network is the VM's own, not your SMB credentials.
+- **Elevation:** Windows lets only an elevated PowerShell register an S4U task. Without one, `-Unattended` stops with
+  exit 39 and one line, before anything is touched: the token is not read, the node is not stopped, and the task stays
+  exactly as it was.
+- **The mode is kept.** A later `-Join`, `-Join -Force` or `-Upgrade` registers the task again in the mode it has now,
+  read from the registered principal (S4U or not): an upgrade never turns an unattended node back into an interactive
+  one, nor the other way round. On an unattended node, `-Join` needs an elevated PowerShell too (exit 39 otherwise), and
+  an `-Upgrade` from a PowerShell that is not elevated keeps the task's previous definition, with a warning.
+- **Switching a joined PC** (`-Unattended` alone, or `-Unattended:$false`) stops the node, registers the task in the
+  new mode and starts it again, so that it runs under the new principal at once; only a connection made since that
+  start counts. A node stopped with `-Stop`, or stopped for good, gets the new mode and stays stopped until `-Start`. If
+  Windows refuses the new registration, the task keeps its previous mode, the node is started again, and the run ends
+  with exit 35.
+- **What it does not do:** it signs nobody in (no `AutoAdminLogon`), and it stores no password. The desktop app is not
+  started, since nobody is signed in, so it sends no host report: the agent follows the WSL VM's memory alone (H2 spec
+  §8.10, "host report stale"). The desktop app keeps the interactive mode and does not offer this switch.
+- `.\install.ps1 -Status` says `Runs when nobody is signed in: yes` or `no`, read from the registered principal, and
+  warns when the task's principal or triggers do not match its mode (for example an S4U task with a sign-in trigger).
+
+From `cmd.exe` (an SSH session, for example), go through `-Command`: Windows PowerShell 5.1 does not convert
+`-Unattended:$false` to a switch when it comes through `powershell -File`.
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& .\install.ps1 -Unattended:$false"
+```
+
 **Stopping the node.** Stopping the task alone does **not** stop the node: `Stop-ScheduledTask` kills `conhost`, but
 its `wsl.exe`, `p2pc-node-run` and the agent keep running (measured), and the task then shows `Ready`. Use:
 
@@ -137,7 +180,8 @@ its `wsl.exe`, `p2pc-node-run` and the agent keep running (measured), and the ta
 .\install.ps1 -Start     # enable the task and start it
 ```
 
-`-Stop` keeps the task disabled, so neither your sign-in nor the 5-minute trigger starts the node again, and neither
+`-Stop` keeps the task disabled, so neither your sign-in (or a startup, with `-Unattended`) nor the 5-minute trigger
+starts the node again, and neither
 does `-Upgrade`: a node stopped with `-Stop` stays stopped after an upgrade, until `-Start`.
 
 **When the node stops for good** (spec §9.0, "Terminal exits stop the node for good, watchdog included"). The agent's
@@ -174,7 +218,8 @@ rights, with a warning. As a fallback in either case, `p2pc-node-run` keeps a st
 `agent.toml` and of the agent binary). At its next start it exits 64 at once, without running the agent, while that
 stamp still matches. A new enrollment or a newer agent changes the stamp.
 
-`.\install.ps1 -Status` shows the task's state, then `p2pc-agent status` and `p2pc-node-run`'s status from the distro,
+`.\install.ps1 -Status` shows the task's state and whether it runs when nobody is signed in (`-Unattended` above), then
+`p2pc-agent status` and `p2pc-node-run`'s status from the distro,
 and reports an **orphan** (the agent runs but the task does not, so nothing supervises it) with what to run:
 `.\install.ps1 -Stop`, then `.\install.ps1 -Start`. It also warns when the task does not run the wrapper (a task
 registered by an older `install.ps1`, which would never stop the node for good), and says to run `.\install.ps1 -Join`
