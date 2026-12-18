@@ -436,7 +436,7 @@ Creates an API key and prints it **once, on stdout**, with a warning on stderr t
 
 A key can never be more powerful than the key that creates it: the server answers `escalation_denied` otherwise. That
 covers `--device` too: you can give a key only a device you may ask for yourself, and the same rule decides who may
-revoke such a key. A key with the `admin` scope may ask for every device, so it takes no `--device` (the command
+revoke such a key, except that any caller with the `admin` scope may revoke it. A key with the `admin` scope may ask for every device, so it takes no `--device` (the command
 refuses the combination).
 `p2pc keys list` shows the keys, with the devices each one may ask for (`DEVICES`: `any` for an admin key, the names,
 or `none`), and `p2pc keys revoke ID` revokes one (the ID is the 12 characters after `p2pc_sk_`).
