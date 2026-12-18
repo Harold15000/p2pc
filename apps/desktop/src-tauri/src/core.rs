@@ -189,7 +189,8 @@ pub struct Core {
     epoch: u64,
     /// The node waits to be approved on the hub PC, as the status poll found it.
     join_pending: Option<JoinPending>,
-    /// Live capacity as the node last said it. Kept when a look cannot read the status, for the window.
+    /// Live capacity as the node last said it. Kept when a look cannot read the status, for the window; cleared
+    /// whenever the state leaves the ones where the node runs.
     live: Option<LiveCapacity>,
     /// The last look read the agent's status. Cleared whenever the state leaves the ones where the node runs.
     node_read: bool,
@@ -271,12 +272,17 @@ impl Core {
     /// share change, a join or a restart of the node), the last look read the agent's status, and that agent has live
     /// capacity. Never in `setup`, `stopped` or `updating`: starting `wsl.exe -d p2pc-node` starts a stopped distro.
     pub fn reporter_allowed(&self) -> bool {
-        let state_allows = match self.machine.state() {
+        self.node_runs() && self.machine.role().is_some() && !self.busy && self.node_read && self.live.is_some()
+    }
+
+    /// The state is one where the node runs: `sharing`, `paused`, or `attention` without a final error (`hub_gone`,
+    /// `node_removed`). Out of these the monitor reads no status: the live reading ends with them.
+    fn node_runs(&self) -> bool {
+        match self.machine.state() {
             State::Sharing | State::Paused => true,
             State::Attention => !self.machine.attention().is_some_and(AttentionCode::is_terminal),
             State::Setup | State::Stopped | State::Updating => false,
-        };
-        state_allows && self.machine.role().is_some() && !self.busy && self.node_read && self.live.is_some()
+        }
     }
 
     /// Records what a look of the status poll found. Returns whether that changed what the window or the tray show.
@@ -284,6 +290,8 @@ impl Core {
         let before = (self.shown_state(), self.live.as_ref().map(LiveCapacity::view));
         match seen {
             NodeSeen::NotRead => self.node_read = false,
+            // Read just before a stop, and recorded after it: dropped, as the stop forgot the last one.
+            NodeSeen::Read(_) if !self.node_runs() => {}
             NodeSeen::Read(live) => {
                 self.node_read = true;
                 self.live = live;
@@ -322,7 +330,8 @@ impl Core {
             // Only while the state still offers it (a stale request is dropped).
             ask_confirm: self.pending_confirm.filter(|c| !self.busy && m.allows(*c)),
             battery_notice: self.on_battery().then_some(ON_BATTERY_NOTICE),
-            live: self.live.as_ref().map(LiveCapacity::view),
+            // `state_changed` forgets it out of the states where the node runs; asked again here as a second guard.
+            live: self.live.as_ref().filter(|_| self.node_runs()).map(LiveCapacity::view),
         }
     }
 
@@ -378,11 +387,13 @@ impl Core {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    /// After the machine moved: a state where the node does not run forgets that the status was read, so that the
-    /// host reporter waits for a new look after the node is started again.
+    /// After the machine moved: a state where the node does not run ([`Self::node_runs`]) forgets the status and
+    /// that it was read. The window shows no offer, no follow note, no "On battery" and no "Share on battery" from a
+    /// reading of a node that no longer runs, and the host reporter waits for a new look after the node starts again.
     fn state_changed(&mut self) {
-        if !matches!(self.machine.state(), State::Sharing | State::Paused | State::Attention) {
+        if !self.node_runs() {
             self.node_read = false;
+            self.live = None;
         }
     }
 
@@ -944,5 +955,76 @@ mod tests {
         );
         core.set_node_seen(NodeSeen::Read(Some(live(false))));
         assert!(core.reporter_allowed());
+    }
+
+    /// Every way out of the states where the node runs, from `sharing` with a reading of the agent.
+    fn leave_the_running_states(role: Role) -> Vec<(&'static str, Core)> {
+        let read = |mut core: Core| {
+            core.set_node_seen(NodeSeen::Read(Some(live(true))));
+            core
+        };
+        let mut stopped = read(sharing(role));
+        // The hub PC's "Stop sharing this PC" pauses its node: "Turn off my cloud" is its stop.
+        let stop = if role == Role::Hub {
+            "turn_off_cloud"
+        } else {
+            "stop_sharing"
+        };
+        let ticket = stopped.begin(stop).expect("offered");
+        stopped.finish(ticket, Ok(())).expect("stopped");
+        let mut updating = read(sharing(role));
+        updating.apply(Event::UpdateStarted).expect("update");
+        let mut hub_gone = read(sharing(role));
+        hub_gone.apply(Event::Fault(AttentionCode::HubGone)).expect("fault");
+        let mut left = vec![("stopped", stopped), ("updating", updating), ("hub_gone", hub_gone)];
+        // On the hub PC a removed node is a mark, not a final error: the cloud keeps running, and sharing too.
+        if role == Role::Joined {
+            let mut node_removed = read(sharing(role));
+            node_removed
+                .apply(Event::Fault(AttentionCode::NodeRemoved))
+                .expect("fault");
+            left.push(("node_removed", node_removed));
+        }
+        left
+    }
+
+    #[test]
+    fn the_live_reading_ends_with_the_states_where_the_node_runs() {
+        for (what, core) in [Role::Hub, Role::Joined].into_iter().flat_map(leave_the_running_states) {
+            let view = core.status();
+            // No offer line, no follow note, no "Share on battery" in Settings: the window shows them from `live`.
+            assert_eq!(view.live, None, "{what}");
+            assert_eq!(core.live(), None, "{what}");
+            assert!(!core.on_battery() && view.battery_notice.is_none(), "{what}");
+            assert!(!core.status_read() && !core.reporter_allowed(), "{what}");
+        }
+    }
+
+    #[test]
+    fn stop_then_start_does_not_show_on_battery_from_the_old_reading() {
+        let mut core = sharing(Role::Joined);
+        core.set_node_seen(NodeSeen::Read(Some(live(true))));
+        assert!(core.on_battery());
+        let ticket = core.begin("stop_sharing").expect("offered");
+        core.finish(ticket, Ok(())).expect("stopped");
+        let ticket = core.begin("start").expect("offered");
+        let view = core.finish(ticket, Ok(())).expect("started");
+        assert_eq!(
+            (view.state, view.label, view.battery_notice),
+            (State::Sharing, "Sharing", None)
+        );
+        assert_eq!(view.live, None, "the first look after the start says it again");
+        assert!(core.set_node_seen(NodeSeen::Read(Some(live(true)))));
+        assert!(core.on_battery());
+    }
+
+    #[test]
+    fn a_reading_that_lands_after_the_node_stopped_is_dropped() {
+        for (what, mut core) in [Role::Hub, Role::Joined].into_iter().flat_map(leave_the_running_states) {
+            // A status read just before the stop, and recorded just after it.
+            assert!(!core.set_node_seen(NodeSeen::Read(Some(live(true)))), "{what}");
+            assert!(!core.status_read(), "{what}");
+            assert_eq!(core.status().live, None, "{what}");
+        }
     }
 }
