@@ -867,6 +867,40 @@ def test_a_node_without_its_required_members_is_an_invalid_response(
         client.nodes.get("node_1")
 
 
+def test_node_inventory_reads_the_live_memory_offer_and_the_battery_pause(
+    client: Client, server: FakeServer
+) -> None:
+    """H2 spec §8.10 (SI-H2-24): a node that offers only the memory that is free right now sends
+    its cap, what limits the offer and whether it is paused on battery. A node that sends none of
+    it (the ``fixed`` mode, an older agent) reads as ``None``, and a reason a newer hub adds still
+    parses."""
+    body = node_json()
+    body["inventory"]["offered"]["memory_mb"] = 6656
+    body["inventory"].update(
+        memory_cap_mb=12288, memory_limited_by="free_memory", battery_paused=True
+    )
+    server.on("GET", "/v1/nodes/node_1", body)
+    inv = client.nodes.get("node_1").inventory
+    assert (inv.offered.memory_mb, inv.memory_cap_mb) == (6656, 12288)
+    assert inv.memory_limited_by == "free_memory"
+    assert inv.memory_limited_by in p2pc.MEMORY_LIMITED_BY
+    assert inv.battery_paused is True
+
+    server.on("GET", "/v1/nodes/node_2", node_json("node_2"))
+    old = client.nodes.get("node_2").inventory
+    assert (old.memory_cap_mb, old.memory_limited_by, old.battery_paused) == (None, None, None)
+
+    body["inventory"]["memory_limited_by"] = "a_future_reason"
+    server.on("GET", "/v1/nodes/node_1", body)
+    assert client.nodes.get("node_1").inventory.memory_limited_by == "a_future_reason"
+    assert sorted(p2pc.MEMORY_LIMITED_BY) == [
+        "free_memory",
+        "memory_pressure",
+        "share",
+        "windows_free_memory",
+    ]
+
+
 def test_node_inventory_tolerates_a_gpuless_wsl2_node_and_unknown_members(
     client: Client, server: FakeServer
 ) -> None:

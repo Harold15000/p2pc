@@ -54,6 +54,7 @@ __all__ = [
     "JOB_DEVICES",
     "JOB_KINDS",
     "LOG_STREAMS",
+    "MEMORY_LIMITED_BY",
     "NODE_APPROVALS",
     "NODE_STATES",
     "PLATFORMS",
@@ -197,6 +198,8 @@ SERVICE_HEALTHS = frozenset({"starting", "healthy", "unhealthy"})
 SETUP_STATES = frozenset({"pulling", "done", "failed"})
 SETUP_FAILURES = frozenset({"error_line", "bad_line", "eof", "stream_broken", "deadline"})
 NODE_APPROVALS = frozenset({"approved", "pending_approval"})
+# Live capacity (spec §8.10): what sets the memory a node offers now.
+MEMORY_LIMITED_BY = frozenset({"share", "free_memory", "windows_free_memory", "memory_pressure"})
 # Templates (spec §7.6): the UI a template gets, what it needs from a GPU, and its parameter types.
 TEMPLATE_UIS = frozenset({"chat", "transcribe", "none"})
 GPU_REQUIREMENTS = frozenset({"required", "preferred", "none"})
@@ -1366,6 +1369,12 @@ class Inventory(_Response):
 
     ``devices`` lists the job devices the node offers now (H2 spec §11.6): the ones its owner
     turned on whose check passes. Empty for a node that offers none and for an older agent.
+
+    A node that offers only the memory that is free right now (H2 spec §8.10) also sends
+    ``memory_cap_mb``, the most ``offered.memory_mb`` can reach, and ``memory_limited_by``, what
+    sets the offer now (one of :data:`MEMORY_LIMITED_BY`). ``battery_paused`` is true while a node
+    takes no new job because it runs on battery; running jobs are not touched. All three are
+    ``None`` for a node that does not send them.
     """
 
     agent_version: str
@@ -1377,10 +1386,13 @@ class Inventory(_Response):
     offered: Capacity
     os: str
     platform: str
+    battery_paused: bool | None = None
     devices: list[str] = Field(default_factory=list)
     disk_total_mb: int | None = None
     dxg: bool = False
     gpus: list[GpuInfo] = Field(default_factory=list)
+    memory_cap_mb: int | None = None
+    memory_limited_by: str | None = None
     # Reported only by an agent with `share_update` (H2 §6.1): the disk share for volumes,
     # and the owner's pause.
     owner_paused: bool | None = None
