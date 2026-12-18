@@ -56,6 +56,7 @@ use crate::invite::listener::Listener;
 use crate::invite::place::{self as join_rules, Place, Start};
 use crate::invite::remove::{self as removal, RemoveFailure};
 use crate::invite::session::{self as join_screen, Invitation, JoinView, Joining, Offer, Settled};
+use crate::host_report::{HaltBeforeStop, HostReporter, Reporter, SystemReading, WslSpawn};
 use crate::keep_awake::{KeepAwake, Wish};
 use crate::launch::{self, Launch, SecondInstance};
 use crate::navigation::{self, Navigation};
@@ -98,6 +99,9 @@ struct Shared {
     keep_awake: KeepAwake,
     /// "Join my cloud" (§5.4): the screen, and the one invite it serves.
     joining: Arc<Joining>,
+    /// The host reporter (§8.10 "WSL2"): Windows' free memory and power for the agent. Halted before every action
+    /// that stops, upgrades, terminates, unregisters or uninstalls the distro, and on quit.
+    reporter: Arc<HostReporter>,
 }
 
 impl Shared {
@@ -199,6 +203,8 @@ pub fn run() -> ExitCode {
             if let Some(shared) = app.try_state::<Shared>() {
                 shared.joining.cancel();
                 let _ = shared.setup.close_pairing();
+                // The host reporter's child is killed and reaped: none is left behind in the distro.
+                shared.reporter.halt();
             }
         }
         _ => {}
@@ -237,6 +243,7 @@ fn setup(app: &mut tauri::App, launch: Launch) -> Result<(), Box<dyn Error>> {
         setup: Arc::clone(&first_run),
         keep_awake: KeepAwake::start_for_this_os(),
         joining: Arc::new(Joining::default()),
+        reporter: Arc::new(start_host_reporter(app.handle(), Arc::clone(&node))),
     });
     app.manage(Updates::new(app.handle(), hub, first_run));
     app.manage(Bridge::new(link));
@@ -286,16 +293,39 @@ fn build_setup(layout: Option<Layout>, hub: &Arc<AppHub>) -> Setup {
 
 // --- The node's status (§8.4, §8.8) ---
 
+/// The host reporter's thread (§8.10 "WSL2"). It asks the app's state at every step whether it may run
+/// ([`Core::reporter_allowed`]): before `Shared` is managed, and with a poisoned lock, it may not.
+fn start_host_reporter(app: &AppHandle, node: Arc<AppNode>) -> HostReporter {
+    let reporter = Reporter::new(
+        WslSpawn,
+        SystemReading,
+        move || node.distro_running(),
+        |line: &str| eprintln!("p2pc: {line}"),
+    );
+    let app = app.clone();
+    let gate = move || {
+        app.try_state::<Shared>()
+            .and_then(|shared| shared.core.lock().ok().map(|core| core.reporter_allowed()))
+            .unwrap_or(false)
+    };
+    HostReporter::start(reporter, gate, || ThreadPause.now())
+}
+
 /// The status poll: every ten seconds, what the node reports enters the state machine ([`crate::node::monitor`]).
 /// The tray (and with it keep-awake) follows when something changed; the window sees it in its next `status`.
 fn spawn_status_poll(app: AppHandle, node: Arc<AppNode>, timer_file: Option<PathBuf>) {
     std::thread::spawn(move || {
         let mut monitor = Monitor::new(timer_file);
         loop {
-            if let Some(shared) = app.try_state::<Shared>()
-                && monitor.tick(&shared.core, node.as_ref(), ThreadPause.now())
-            {
-                refresh_tray(&app);
+            if let Some(shared) = app.try_state::<Shared>() {
+                // The monitor stops the node itself when the cloud is gone: the host reporter's child goes first.
+                let probe = HaltBeforeStop {
+                    probe: node.as_ref(),
+                    reporter: shared.reporter.as_ref(),
+                };
+                if monitor.tick(&shared.core, &probe, ThreadPause.now()) {
+                    refresh_tray(&app);
+                }
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -482,6 +512,10 @@ fn sync_keep_awake(app: &AppHandle) {
 
 fn refresh_tray(app: &AppHandle) {
     sync_keep_awake(app);
+    // The host reporter looks at the state again now, rather than at its next sample.
+    if let Some(shared) = app.try_state::<Shared>() {
+        shared.reporter.wake();
+    }
     let view = current_tray(app);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -526,7 +560,13 @@ async fn run_control(app: &AppHandle, name: &str) -> Result<StatusView, CommandE
     let ticket = shared.core()?.begin(name)?;
     let (control, role) = (ticket.control(), ticket.role());
     let node = Arc::clone(&shared.node);
-    let outcome = tauri::async_runtime::spawn_blocking(move || node.run(control, role))
+    let reporter = Arc::clone(&shared.reporter);
+    // The slot is held now (the reporter's gate is closed): its child is killed and reaped before the node is
+    // stopped, paused or started, and none starts again before the control has finished.
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        reporter.halt();
+        node.run(control, role)
+    })
         .await
         .unwrap_or(Err(ControlError::Failed));
     let view = shared.core()?.finish(ticket, outcome);
@@ -729,6 +769,9 @@ async fn reserved<T: Send + 'static>(
         let shared = app2.state::<Shared>();
         let setup = Arc::clone(&shared.setup);
         run_reserved(&shared.core, permitted, || {
+            // A share change, the web app's address (it restarts the node) and "Join again" (it restarts it too):
+            // no host reporter while they run.
+            shared.reporter.halt();
             let result = work(&setup);
             let event = result.is_ok().then_some(done).flatten();
             (result, event)
@@ -809,6 +852,7 @@ async fn join_with(app: &AppHandle, place: Place, token: JoinToken) -> Result<()
             let outcome = tauri::async_runtime::spawn_blocking(move || {
                 let shared = app2.state::<Shared>();
                 run_reserved(&shared.core, join_rules::joins_again, || {
+                    shared.reporter.halt();
                     let joined = setup.rejoin_cloud(&token);
                     let event = joined.is_ok().then_some(Event::FaultCleared);
                     (joined, event)
@@ -948,6 +992,8 @@ async fn join_start_sharing(app: AppHandle) -> Result<JoinView, CommandError> {
 #[tauri::command]
 fn start_uninstaller(app: AppHandle, shared: State<'_, Shared>) -> Result<(), CommandError> {
     let started = run_reserved(&shared.core, join_rules::removes, || {
+        // The uninstaller stops and unregisters the distro: the host reporter's child is gone before it starts.
+        shared.reporter.halt();
         let started = std::env::current_exe()
             .map_err(|_| RemoveFailure::NotStarted)
             .and_then(|exe| removal::start_uninstaller(&exe))
@@ -995,6 +1041,9 @@ async fn upgrade_distro(app: &AppHandle) -> Result<(), CommandError> {
             .map_err(|_| CommandError::NotAllowed)?;
     }
     refresh_tray(app);
+    // `updating` closes the host reporter's gate; its child is killed and reaped before the distro is touched.
+    let reporter = Arc::clone(&app.state::<Shared>().reporter);
+    let _ = tauri::async_runtime::spawn_blocking(move || reporter.halt()).await;
     let outcome = updates::run_distro_upgrade(app).await;
     {
         let shared = app.state::<Shared>();

@@ -12,6 +12,8 @@
 //! - [`autostart`]: the `HKCU\…\Run` entry behind a trait;
 //! - [`launch`]: start in the window or in the tray, and what a second start does (single instance);
 //! - [`keep_awake`]: "Keep this PC awake while sharing" (§8.6), `SetThreadExecutionState` behind a trait;
+//! - [`host_report`]: the host reporter (§8.10 "WSL2"): Windows' free memory and power, one line every 5 s to the
+//!   agent's `host-report` in the distro;
 //! - [`live`]: live capacity (§8.10): the two share switches and what the agent's status says about them;
 //! - [`keystore`]: the device key, DPAPI-protected in `%LOCALAPPDATA%\P2PC\device.key`;
 //! - [`device`]: the app's own device connection to its hub (`p2pc/device/1`, §6.3) and the REST calls it makes;
@@ -39,6 +41,7 @@ pub mod capabilities;
 pub mod commands;
 pub mod core;
 pub mod device;
+pub mod host_report;
 pub mod invite;
 pub mod keep_awake;
 pub mod keystore;
