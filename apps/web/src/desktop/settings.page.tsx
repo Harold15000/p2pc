@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The desktop app's settings: starting at sign-in, the web app's address and the relays on the hub PC (H2 §9.6 item 3),
-// and updates (§14, §9.6). Nothing here contacts the network by itself: "Check for updates" and "Verify web app" ask
+// The desktop app's settings: starting at sign-in, "Share on battery" (H2 §8.10), the web app's address and the relays
+// on the hub PC (§9.6 item 3), and updates (§14, §9.6). Nothing here contacts the network by itself: "Check for updates" and "Verify web app" ask
 // the app, which does it in Rust.
 
 import type { JSX } from "preact";
 import { useEffect, useState } from "preact/hooks";
 
 import type { DesktopContext, DesktopPageDef, DesktopPageProps } from "./context";
+import { BatterySwitch } from "./live";
 import {
   DISTRO_PLANS,
+  ON_BATTERY_SAVING,
   WEB_ACCESS_OFFICIAL,
   WEB_ACCESS_ORIGIN_LABEL,
   WEB_ACCESS_RELAYS_LABEL,
@@ -21,7 +23,7 @@ import {
   lastCheck,
 } from "./messages";
 import { type DistroChoice, commandErrorOf } from "./native";
-import type { UpdateView, WebAccessView } from "./views";
+import type { ShareRecord, UpdateView, WebAccessView } from "./views";
 
 export const page: DesktopPageDef = { path: "/settings", title: "Settings", nav: 2, component: SettingsPage };
 
@@ -34,6 +36,7 @@ function SettingsPage({ desktop }: DesktopPageProps): JSX.Element {
     <section class="settings">
       <h1>Settings</h1>
       <Autostart desktop={desktop} />
+      {desktop.status.live !== null && <ShareOnBattery desktop={desktop} />}
       {desktop.status.role === "hub" && <WebAccess desktop={desktop} />}
       <Updates desktop={desktop} />
     </section>
@@ -84,6 +87,65 @@ function Autostart({ desktop }: { desktop: DesktopContext }): JSX.Element {
           Start P2PC when I sign in
         </label>
       </p>
+      {error !== null && (
+        <p class="error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * "Share on battery" (§8.10), on every PC whose agent has live capacity: a share change with the share in force and
+ * only `--on-battery` changed. The box shows what the agent's status says is in force.
+ */
+function ShareOnBattery({ desktop }: { desktop: DesktopContext }): JSX.Element | null {
+  const [chosen, setChosen] = useState<ShareRecord | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let current = true;
+    desktop.native.setupStatus().then(
+      (view) => {
+        if (current) setChosen(view.share?.chosen ?? null);
+      },
+      () => {
+        if (current) setChosen(null);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [desktop.native]);
+
+  async function change(on: boolean): Promise<void> {
+    if (chosen === null) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const { cpu, memory_mb, gpu, share_gib } = chosen;
+      setChosen(await desktop.native.shareChange({ cpu, memory_mb, gpu, share_gib, on_battery: on ? "run" : "pause" }));
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      // The box follows the status the app read again after the change.
+      await desktop.refresh();
+      setSaving(false);
+    }
+  }
+
+  const live = desktop.status.live;
+  if (live === null || chosen === null) return null;
+  return (
+    <section>
+      <BatterySwitch checked={live.on_battery === "run"} disabled={saving} onChange={(on) => void change(on)} />
+      {saving && (
+        <p class="muted" role="status">
+          {ON_BATTERY_SAVING}
+        </p>
+      )}
       {error !== null && (
         <p class="error" role="alert">
           {error}

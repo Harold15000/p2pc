@@ -20,8 +20,9 @@ import {
   commandMessage,
   joinPending,
 } from "./messages";
+import { MemorySwitch, memoryLabel } from "./live";
 import { type ShareRequest, commandErrorOf } from "./native";
-import type { ControlView, ShareRecord, ShareView, StatusView } from "./views";
+import type { ControlView, LiveView, ShareRecord, ShareView, StatusView } from "./views";
 
 const MIB_PER_GIB = 1024;
 
@@ -83,6 +84,11 @@ function ThisPc({ desktop }: DesktopPageProps): JSX.Element {
       )}
       {status.hub_notice !== null && <p>{status.hub_notice}</p>}
       {status.node_notice !== null && <p>{status.node_notice}</p>}
+      {status.battery_notice !== null && (
+        <p class="warning" role="status">
+          {status.battery_notice}
+        </p>
+      )}
       {attention !== null && (
         <div class="warning" role="alert">
           <p>{ATTENTION[attention]}</p>
@@ -152,6 +158,8 @@ function ThisPc({ desktop }: DesktopPageProps): JSX.Element {
           {error}
         </p>
       )}
+      {status.live !== null && status.live.offer !== null && <p>{status.live.offer}</p>}
+      {status.live !== null && status.live.follow_note !== null && <p class="muted">{status.live.follow_note}</p>}
       <ShareSection desktop={desktop} />
     </section>
   );
@@ -186,6 +194,8 @@ function ShareSection({ desktop }: { desktop: DesktopContext }): JSX.Element | n
     setNote({ text: SHARE_APPLYING, error: false });
     try {
       await desktop.native.shareChange(request);
+      // The app read the agent's status again: the new form starts from the switches in force.
+      await desktop.refresh();
       setLoads((n) => n + 1);
       setNote({ text: SHARE_APPLIED, error: false });
     } catch (reason) {
@@ -199,7 +209,13 @@ function ShareSection({ desktop }: { desktop: DesktopContext }): JSX.Element | n
   return (
     <section>
       <h2>What this PC shares</h2>
-      <ShareForm key={version} share={share} chosen={chosen} onApply={(request) => void apply(request)} />
+      <ShareForm
+        key={version}
+        share={share}
+        chosen={chosen}
+        live={desktop.status.live}
+        onApply={(request) => void apply(request)}
+      />
       {note !== null && (
         <p class={note.error ? "error" : "muted"} role={note.error ? "alert" : "status"}>
           {note.text}
@@ -212,9 +228,14 @@ function ShareSection({ desktop }: { desktop: DesktopContext }): JSX.Element | n
 function ShareForm(props: {
   share: ShareView;
   chosen: ShareRecord;
+  /** What the node's agent says is in force; `null` on an agent without live capacity (no switch, no flag). */
+  live: LiveView | null;
   onApply(request: ShareRequest): void;
 }): JSX.Element {
-  const { share, chosen } = props;
+  const { share, chosen, live } = props;
+  // Taken from the status when the form opens: the values in force, not the ones last sent.
+  const [memoryAvailable, setMemoryAvailable] = useState(live?.memory_mode === "available");
+  const capped = live !== null && memoryAvailable;
   const memoryMax = Math.floor(share.memory_mb_max / MIB_PER_GIB);
   const [cpu, setCpu] = useState(String(chosen.cpu));
   const [memory, setMemory] = useState(String(Math.min(memoryMax, Math.floor(chosen.memory_mb / MIB_PER_GIB))));
@@ -223,7 +244,8 @@ function ShareForm(props: {
   return (
     <div>
       <NumberField label="CPU cores" min={1} max={share.cpu_max} value={cpu} onValue={setCpu} />
-      <NumberField label="RAM in GiB" min={1} max={memoryMax} value={memory} onValue={setMemory} />
+      {live !== null && <MemorySwitch checked={memoryAvailable} onChange={setMemoryAvailable} />}
+      <NumberField label={`${memoryLabel(capped)} in GiB`} min={1} max={memoryMax} value={memory} onValue={setMemory} />
       {share.gpu_offerable && (
         <p>
           <label class="pc-check">
@@ -242,6 +264,8 @@ function ShareForm(props: {
               memory_mb: Number(memory) * MIB_PER_GIB,
               gpu: share.gpu_offerable && gpu,
               share_gib: Number(disk),
+              // "Share on battery" is Settings': it is left as it is.
+              ...(live !== null ? { memory_mode: memoryAvailable ? "available" : "fixed" } : {}),
             })
           }
         >

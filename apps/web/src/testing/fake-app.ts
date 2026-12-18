@@ -9,6 +9,7 @@ import type { Invoke } from "../transport/tauri";
 import type {
   ControlView,
   JoinView,
+  LiveView,
   Settings,
   SetupView,
   ShareView,
@@ -39,6 +40,19 @@ export function statusView(overrides: Partial<StatusView> = {}): StatusView {
     join_pending: null,
     busy: false,
     ask_confirm: null,
+    battery_notice: null,
+    live: null,
+    ...overrides,
+  };
+}
+
+/** Live capacity as an agent with it says it: `available` memory, paused on battery, no offer line yet. */
+export function liveView(overrides: Partial<LiveView> = {}): LiveView {
+  return {
+    memory_mode: "available",
+    on_battery: "pause",
+    offer: null,
+    follow_note: null,
     ...overrides,
   };
 }
@@ -57,6 +71,7 @@ export function shareView(overrides: Partial<ShareView> = {}): ShareView {
     disk_default_gib: 80,
     templates_gib: 50,
     chosen: null,
+    live_capacity: false,
     ...overrides,
   };
 }
