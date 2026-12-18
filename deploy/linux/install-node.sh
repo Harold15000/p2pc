@@ -80,6 +80,9 @@ ASSUME_YES=0
 WORKDIR=""
 CHANGED=0
 JOINED_NOW=0
+# The node and server of the enrollment that join --force replaces (empty without --force or when not enrolled).
+OLD_NODE=""
+OLD_SERVER=""
 LOG_READY=0
 AGENT_UID=""
 # 1 while join --force has stopped a running unit and nothing has started it again yet: a signal then starts it first.
@@ -148,7 +151,9 @@ Usage:
   --version V      the version to install (default: the only one listed in SHA256SUMS); rerun with a newer one to
                    upgrade
   --force          enroll again even if this machine is already enrolled: re-enrolls this machine, as the same
-                   node (spec 5). To retire a machine instead, remove it on the server with p2pc machines rm
+                   node with a token of the same server (spec 5), as a new node with a token of another server
+                   (the old node stays on the old one). To retire a machine instead, remove it on the server with
+                   p2pc machines rm
   --uninstall      stop and remove the agent's unit and binary; keep its identity and enrollment
   --purge          with --uninstall: also delete the agent's config and identity (it must join again)
   --yes            with --purge: do not ask for confirmation
@@ -453,7 +458,11 @@ join() {
         say "    already enrolled $(status_field "$status" Enrolled | sed 's/^yes //') (rerun with --force to re-enroll this machine, the same node)"
         NEED_JOIN=0
       else
-        say "    already enrolled; --force: re-enrolling this machine (the same node)"
+        # Which node and server, so the end of the join can say whether the token was of the same server (the same
+        # node) or of another one (a new node there; the old one stays on the old server). Pilot of 0.2.0-beta.1.
+        OLD_NODE="$(status_field "$status" Enrolled | sed -n 's/^yes (node \([^,)]*\).*/\1/p')"
+        OLD_SERVER="$(status_field "$status" 'Server NodeId')"
+        say "    already enrolled; --force: enrolling this machine again with the new token"
       fi
     fi
     # A running agent must not keep the old enrollment while the new one is written (review 4 P3-2, as on Windows): it
@@ -498,6 +507,16 @@ join() {
       6) die "the server refuses this agent version (exit 6): install a newer release" ;;
       *) die "p2pc-agent join failed (exit $rc, see the message above). With no terminal, give the token on stdin; on a terminal, paste it when asked" ;;
     esac
+    if [ -n "$OLD_SERVER" ]; then
+      status="$(agent_status)"
+      new_node="$(status_field "$status" Enrolled | sed -n 's/^yes (node \([^,)]*\).*/\1/p')"
+      new_server="$(status_field "$status" 'Server NodeId')"
+      if [ "$new_server" = "$OLD_SERVER" ] && [ "$new_node" = "$OLD_NODE" ]; then
+        say "    re-enrolled on the same server: the same node"
+      else
+        say "    a new node on ${new_server:-?}; the node on $OLD_SERVER stays there, remove it with \`p2pc machines rm\` on that hub"
+      fi
+    fi
   } 3<&-
   JOINED_NOW=1
   log_line "p2pc-agent join done"

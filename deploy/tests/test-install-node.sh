@@ -172,14 +172,17 @@ case "\$1" in
     printf '%s' "\$token" | sha256sum | cut -d ' ' -f 1 >"\$state/token-sha"
     if [ "\$token" != "$FAKE_TOKEN" ]; then echo "error: the server refused the token" >&2; exit 4; fi
     mkdir -p "\$(dirname "\$conf")" "\$data"
-    printf '[server]\nnode_id = "%s"\nagent_node_id = "%s"\n' "$FAKE_SERVER" "$FAKE_NODE" >"\$conf"
+    # The server of the token and the node it makes: the defaults, or another server's (join-server, join-node).
+    server="\$(cat "\$state/join-server" 2>/dev/null || echo "$FAKE_SERVER")"
+    node="\$(cat "\$state/join-node" 2>/dev/null || echo "$FAKE_NODE")"
+    printf '[server]\nnode_id = "%s"\nagent_node_id = "%s"\n' "\$server" "\$node" >"\$conf"
     echo "fake identity key" >"\$data/identity.key"
-    echo "Enrolled: node $FAKE_NODE (hostname test)."
+    echo "Enrolled: node \$node (hostname test)."
     ;;
   status)
     if [ -e "\$conf" ]; then
-      echo "Enrolled:      yes (node $FAKE_NODE, account acc_testonly)"
-      echo "Server NodeId: $FAKE_SERVER"
+      echo "Enrolled:      yes (node \$(sed -n 's/^agent_node_id = "\\(.*\\)"\$/\\1/p' "\$conf"), account acc_testonly)"
+      echo "Server NodeId: \$(sed -n 's/^node_id = "\\(.*\\)"\$/\\1/p' "\$conf")"
       echo "Connection:    \$(cat "\$state/connection" 2>/dev/null || echo 'connected (since 2026-11-06T10:00:00Z)')"
     else
       echo "Enrolled:      no (run \\\`p2pc-agent join\\\` with a join token)"
@@ -389,9 +392,26 @@ no_token_anywhere "--force"
 # The running agent is stopped before join --force (review 4 P3-2, as on Windows): it must not keep the old enrollment
 # while the new one is written.
 assert_true "--force: the unit is stopped before the join" before 'p2pc@ stop p2pc-agent' 'runuser .* join'
-assert_contains "$OUT" "re-enrolling this machine (the same node)" "--force re-enrolls the same node (spec 5)"
+assert_contains "$OUT" "--force: enrolling this machine again with the new token" "--force says it enrolls again"
+assert_contains "$OUT" "re-enrolled on the same server: the same node" "a token of the same server: the same node (spec 5)"
 assert_false "no more talk of a new node" grep -q 'new node' "$SCRATCH/out"
 fd3_clean "--force"
+# --force with a token of another server (pilot of 0.2.0-beta.1): a new node there, and the old one stays on the old
+# server. It never says "the same node".
+: >"$FAKE_STATE/calls"
+echo "testonlyotherservernodeid" >"$FAKE_STATE/join-server"
+echo "nod_testonlyothernode" >"$FAKE_STATE/join-node"
+STDIN="$token_file" run_installer --from "$rel2" --version 0.1.1 --force
+assert_eq "0" "$STATUS" "--force to another server succeeds (stderr: $ERR)"
+assert_contains "$OUT" "a new node on testonlyotherservernodeid; the node on $FAKE_SERVER stays there, remove it with \`p2pc machines rm\` on that hub" "another server: a new node, and the old one to remove"
+assert_false "another server: not the same node" grep -q 'same node' "$SCRATCH/out"
+assert_eq "Joined: nod_testonlyothernode on testonlyotherservernodeid" "$(tail -n 1 "$SCRATCH/out")" "it ends with the new node and server"
+# Back to the first server, which is again another server than the one enrolled.
+rm -f "$FAKE_STATE/join-server" "$FAKE_STATE/join-node"
+STDIN="$token_file" run_installer --from "$rel2" --version 0.1.1 --force
+assert_eq "0" "$STATUS" "--force back to the first server succeeds (stderr: $ERR)"
+assert_contains "$OUT" "a new node on $FAKE_SERVER; the node on testonlyotherservernodeid stays there" "and back: a new node again"
+fd3_clean "--force to another server"
 # --force with a refused token: the unit is started again, on the old enrollment
 : >"$FAKE_STATE/calls"
 STDIN="$SCRATCH/wrong-token" run_installer --from "$rel2" --version 0.1.1 --force
