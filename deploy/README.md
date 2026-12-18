@@ -361,6 +361,63 @@ agent's environment. A file it cannot read or parse counts as one that sets a de
    A running agent reports the node ready again at its next detection (at most 10 minutes), but one that started
    while the line was there runs jobs again only after a restart: it builds its sandbox driver once, when it starts.
 
+### Live capacity: sharing only the memory that is free
+
+A node offers memory in one of two ways (`memory_mode` under `[share]` in `agent.toml`):
+
+| Mode | What the node offers | When to use it |
+|---|---|---|
+| `fixed` (the default) | Its memory share (`memory_mb`, 75 % of the RAM unless you set it), whatever the machine is doing. | A machine set aside for P2PC. |
+| `available` | The memory that is free right now, minus a margin for you (2 GiB, or 10 % of the RAM if that is more), and never above the share, which becomes the cap. | A PC you also work or play on. The desktop app turns it on. |
+
+```bash
+# Linux
+sudo runuser -u p2pc -- sh -c 'cd / && exec p2pc-agent share set --memory available'
+```
+
+```powershell
+# Windows, from PowerShell
+wsl -d p2pc-node -u root --exec /usr/bin/env P2PC_AGENT_CONFIG=/var/lib/p2pc/agent.toml /usr/local/bin/p2pc-agent share set --memory available
+```
+
+`--memory fixed` goes back. `--memory` takes no figure: the share (the cap) is still `--memory-mb`. A running agent
+takes the change up within seconds, with no restart.
+
+In `available` mode the agent reads the machine every 5 seconds:
+
+- The offer **falls at once** when you start something that takes memory, and **rises again only after the memory has
+  stayed free for 30 seconds**.
+- Under memory pressure (the kernel's PSI figure `some avg10` above 20) the node offers **0** until the pressure has
+  stayed below 10 for 30 seconds. `memory_psi_high` and `memory_psi_low` under `[share]` change the two thresholds.
+- If the agent cannot read the machine's memory for 15 seconds, it offers 0, never the cap.
+- **Running jobs are never touched.** A job that started keeps its memory and finishes; only new jobs wait. A queued
+  job says why: `node_memory_low` ("the PCs that could run it are short of free memory right now").
+
+**On battery.** A node with a system battery takes no new job while it runs on battery, and shares again a minute
+after it is plugged in. This is the default in both modes, on laptops and on any machine whose UPS shows up as a
+system battery; running jobs continue. A queued job then says `node_on_battery`. To keep sharing on battery:
+
+```bash
+p2pc-agent share set --on-battery run     # `pause` is the default
+```
+
+**On Windows (WSL2)** the agent sees only the WSL VM's memory, and it never reads the VM's battery files. The P2PC
+desktop app reports Windows' free memory and whether the PC is on battery to it every few seconds, so **keep the app
+running**: while it is closed, the node follows the VM's memory alone and does not pause on battery.
+
+`p2pc-agent doctor` and `p2pc-agent status --json` show the mode, the cap, what the node offers now and what limits
+it, the margin, the free memory, the pressure, the power state and the age of the app's report. Doctor's notes here
+never make the node "not ready":
+
+| Doctor says | What it means | What to do |
+|---|---|---|
+| `psi_unavailable` | The kernel has no `/proc/pressure/memory`. | Nothing: the node follows the free memory alone. |
+| `meminfo_unreadable` | `/proc/meminfo` cannot be read, so the node offers 0. | Check that `/proc` is mounted and readable by the agent's user. |
+| `host_report_stale` | A WSL2 node has no fresh report from the desktop app. | Keep the P2PC app running. |
+
+`p2pc machines` shows each node's offer with its reason, for example `6.5 GiB of 12 GiB, free memory`
+([docs/cli.md](../docs/cli.md)).
+
 ### How to remove it
 
 Linux:

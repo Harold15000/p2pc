@@ -105,7 +105,7 @@ crash of the server.
 | `p2pc_logs` | Up to 64 KiB of log lines from `since_seq`, with `next_seq` and `done`. |
 | `p2pc_results` | The job's output files with their sha256. |
 | `p2pc_cancel` | Cancels a job. Cancelling a job that has ended, or was already cancelled, is not an error. |
-| `p2pc_machines` | Your machines: online or offline, draining, free vCPUs, memory and GPUs, and the job devices each one offers now (`devices`). Needs `nodes:read`. |
+| `p2pc_machines` | Your machines: online or offline, draining, free vCPUs, memory and GPUs, and the job devices each one offers now (`devices`). A machine that offers only the memory that is free right now also has `memory_cap_mb` (the most it offers) and `memory_limited_by` (why `offered.memory_mb` is what it is: `share`, `free_memory`, `windows_free_memory` or `memory_pressure`); `battery_paused` is true while a machine takes no new job because it runs on battery. Needs `nodes:read`. |
 
 ### `p2pc_run` and `p2pc_estimate`
 

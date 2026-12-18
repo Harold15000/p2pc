@@ -69,6 +69,11 @@ The app goes through these steps. You can stop at any step and come back later.
 5. **Add my phone.** Pair your phone now: see the next section.
 6. **Your cloud is ready.** Done.
 
+**Keep the P2PC app running while this PC shares**: its icon stays near the clock (do not choose **Quit**). The app
+tells P2PC how much memory Windows has free and whether the PC runs on battery, so that P2PC takes only memory you
+are not using and starts no new work on battery. Work that already runs is never stopped for this. While the app is
+closed, P2PC cannot see either.
+
 **The Windows firewall.** At some point Windows may show **"Windows Security"** with **"Windows Defender Firewall has
 blocked some features of this app"** for P2PC. P2PC works whichever answer you give: it adds no firewall rule, and its
 connections go out from your PC or through a relay. Please write down which answer you chose, and whether the network
