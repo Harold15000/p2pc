@@ -6,9 +6,9 @@
 #![allow(clippy::unwrap_used)]
 
 use p2pc_proto::api::{
-    Capacity, CpuInfo, Egress, GpuInfo, GpuStatus, GpuStatusKind, InputFile, Inventory, JobSpec, LogStream, OutputFile,
-    Outputs, Placement, Platform, Resources, Retry, SandboxCapability, SandboxClass, Sha256Digest, SmokeResult,
-    Wsl2Health,
+    Capacity, CpuInfo, Egress, GpuInfo, GpuStatus, GpuStatusKind, InputFile, Inventory, JobSpec, LogStream,
+    MemoryLimitedBy, OutputFile, Outputs, Placement, Platform, Resources, Retry, SandboxCapability, SandboxClass,
+    Sha256Digest, SmokeResult, Wsl2Health,
 };
 use p2pc_proto::auth::JoinToken;
 use p2pc_proto::ids::{AccountId, LeaseId, NodeId};
@@ -153,12 +153,18 @@ fn inventory() -> impl Strategy<Value = Inventory> {
             option::of(any::<u64>()),
             option::of(any::<bool>()),
         ),
+        (
+            option::of(any::<u64>()),
+            option::of(proptest::sample::select(MemoryLimitedBy::ALL.to_vec())),
+            option::of(any::<bool>()),
+        ),
     )
         .prop_map(
             |(
                 (model, cores, memory_mb, os, arch),
                 (gpus, sandbox, offered, agent_version, hostname),
                 ((platform, gpu_status, dxg, wsl2), disk_total_mb, volumes_mb, owner_paused),
+                (memory_cap_mb, memory_limited_by, battery_paused),
             )| Inventory {
                 hostname,
                 platform,
@@ -176,6 +182,9 @@ fn inventory() -> impl Strategy<Value = Inventory> {
                 agent_version,
                 volumes_mb,
                 owner_paused,
+                memory_cap_mb,
+                memory_limited_by,
+                battery_paused,
             },
         )
 }
@@ -299,6 +308,7 @@ fn agent_msg() -> impl Strategy<Value = AgentMsg> {
         Just(LeaseRejectReason::GpuSelectionUnsupported),
         Just(LeaseRejectReason::AgentNotReady),
         Just(LeaseRejectReason::DeadlinePassed),
+        Just(LeaseRejectReason::MemoryUnavailable),
     ];
     let outcome = prop_oneof![
         Just(Outcome::Exited),

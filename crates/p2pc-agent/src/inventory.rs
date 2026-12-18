@@ -775,6 +775,9 @@ impl Probe {
             // `share_update` (H2 §6.1): the session adds them when it declares the capability.
             volumes_mb: None,
             owner_paused: None,
+            memory_cap_mb: None,
+            memory_limited_by: None,
+            battery_paused: None,
         };
         validate_inventory(&inventory)?;
         Ok(Report {

@@ -1035,6 +1035,10 @@ pub mod reason_code {
     pub const GPU_BUSY: &str = "gpu_busy";
     /// The nodes that could run it are on, and too busy for it now (CPU, memory, disk or a volume in use).
     pub const NODE_BUSY: &str = "node_busy";
+    /// The nodes that could run it would fit it by their memory cap, but their owners use that memory now (H2 §8.10).
+    pub const NODE_MEMORY_LOW: &str = "node_memory_low";
+    /// The nodes that could run it are on, and paused only because they run on battery (H2 §8.10).
+    pub const NODE_ON_BATTERY: &str = "node_on_battery";
     /// A node would take it now, but refused or did not answer its offer a moment ago (§8 "Offer cap": a cooldown of
     /// the pair).
     pub const OFFER_COOLDOWN: &str = "offer_cooldown";
@@ -1042,7 +1046,7 @@ pub mod reason_code {
     pub const NOT_ACCEPTED: &str = "not_accepted";
 
     /// Every code.
-    pub const ALL: [&str; 12] = [
+    pub const ALL: [&str; 14] = [
         NO_MATCHING_NODE,
         PENDING_APPROVAL,
         MISSING_CAPABILITY,
@@ -1051,8 +1055,10 @@ pub mod reason_code {
         NO_GPU_NODE_ONLINE,
         NO_NODE_ONLINE,
         NODE_PAUSED,
+        NODE_ON_BATTERY,
         GPU_BUSY,
         NODE_BUSY,
+        NODE_MEMORY_LOW,
         OFFER_COOLDOWN,
         NOT_ACCEPTED,
     ];
@@ -1558,6 +1564,56 @@ pub struct SandboxCapability {
     pub problems: Vec<String>,
 }
 
+/// What sets a node's `offered.memory_mb` now, in the `available` memory mode (H2 §8.10). A closed list on the wire,
+/// read leniently: [`Inventory::memory_limited_by`] reads a value this version does not know as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLimitedBy {
+    /// The owner's cap: the machine has at least that much free.
+    Share,
+    /// The node's free memory, minus the owner's margin.
+    FreeMemory,
+    /// Windows' free memory, minus the owner's margin (a WSL2 node whose desktop app reports it).
+    WindowsFreeMemory,
+    /// Memory pressure: the offer is 0 until it passes.
+    MemoryPressure,
+}
+
+impl MemoryLimitedBy {
+    /// Every value, in the order of the spec.
+    pub const ALL: [MemoryLimitedBy; 4] = [
+        MemoryLimitedBy::Share,
+        MemoryLimitedBy::FreeMemory,
+        MemoryLimitedBy::WindowsFreeMemory,
+        MemoryLimitedBy::MemoryPressure,
+    ];
+
+    /// The wire value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MemoryLimitedBy::Share => "share",
+            MemoryLimitedBy::FreeMemory => "free_memory",
+            MemoryLimitedBy::WindowsFreeMemory => "windows_free_memory",
+            MemoryLimitedBy::MemoryPressure => "memory_pressure",
+        }
+    }
+
+    /// The value a wire string names, if this version knows it.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
+    }
+}
+
+/// Reads `memory_limited_by` leniently: a string this version does not know is absent (H2 §8.10 "Protocol").
+fn lenient_memory_limited_by<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MemoryLimitedBy>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .as_deref()
+        .and_then(MemoryLimitedBy::from_wire))
+}
+
 /// What a node has (§6 `Join`/`Hello`, §7 `GET /v1/nodes`). Reported by the agent; validate it with
 /// [`crate::protocol::validate_inventory`] when it comes from the network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1607,6 +1663,25 @@ pub struct Inventory {
     /// `share_update`; absent otherwise, which is not paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_paused: Option<bool>,
+    /// The owner's memory cap in MiB (H2 §8.10): what `offered.memory_mb` can reach when the machine's memory is
+    /// free. At most `memory_mb`, and `offered.memory_mb` is at most it (validated). Sent only by an agent in the
+    /// `available` memory mode that declared `live_capacity`; absent otherwise, and then `offered.memory_mb` is the
+    /// cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_cap_mb: Option<u64>,
+    /// What sets `offered.memory_mb` now (H2 §8.10). Sent with `memory_cap_mb`; a value this version does not know
+    /// reads as absent.
+    #[serde(
+        default,
+        deserialize_with = "lenient_memory_limited_by",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_limited_by: Option<MemoryLimitedBy>,
+    /// Whether the node paused itself for new jobs because it runs on battery (H2 §8.10): the scheduler treats it as
+    /// paused by its owner, and the agent refuses new leases with `draining`. Sent (true or false) only by an agent
+    /// that declared `live_capacity`; absent otherwise, which is not paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_paused: Option<bool>,
 }
 
 impl Inventory {
@@ -1614,6 +1689,27 @@ impl Inventory {
     #[must_use]
     pub fn is_owner_paused(&self) -> bool {
         self.owner_paused == Some(true)
+    }
+
+    /// Whether the node paused itself because it runs on battery (`battery_paused` is `true`, H2 §8.10). An agent
+    /// without `live_capacity` is never paused this way.
+    #[must_use]
+    pub fn is_battery_paused(&self) -> bool {
+        self.battery_paused == Some(true)
+    }
+
+    /// Whether the node takes no new job because of a pause: its owner's or the battery's (H2 §8.10 "Scheduler").
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.is_owner_paused() || self.is_battery_paused()
+    }
+
+    /// The most memory this node could ever offer, in MiB: `memory_cap_mb` when the node sent it, else
+    /// `offered.memory_mb` (H2 §8.10 "Scheduler"). Static eligibility goes by it; free capacity goes by
+    /// `offered.memory_mb`.
+    #[must_use]
+    pub fn memory_ceiling_mb(&self) -> u64 {
+        self.memory_cap_mb.unwrap_or(self.offered.memory_mb)
     }
 }
 
@@ -3981,6 +4077,10 @@ mod tests {
 
         assert_eq!(reason_code::NO_GPU_NODE_ONLINE, "no_gpu_node_online");
         assert_eq!(reason_code::PENDING_APPROVAL, "pending_approval");
+        // H2 §8.10 (SI-H2-24): the two codes of live capacity.
+        assert_eq!(reason_code::NODE_MEMORY_LOW, "node_memory_low");
+        assert_eq!(reason_code::NODE_ON_BATTERY, "node_on_battery");
+        assert!(reason_code::ALL.contains(&"node_memory_low") && reason_code::ALL.contains(&"node_on_battery"));
         let unique: std::collections::BTreeSet<&str> = reason_code::ALL.into_iter().collect();
         assert_eq!(unique.len(), reason_code::ALL.len());
         for code in reason_code::ALL {

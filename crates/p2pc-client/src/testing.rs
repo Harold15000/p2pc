@@ -772,6 +772,9 @@ pub mod fixtures {
                 agent_version: "0.1.0".into(),
                 volumes_mb: None,
                 owner_paused: None,
+                memory_cap_mb: None,
+                memory_limited_by: None,
+                battery_paused: None,
             },
             free: Capacity {
                 cpu: 3.5,

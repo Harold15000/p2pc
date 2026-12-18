@@ -138,8 +138,19 @@ pub mod capability {
     /// The agent understands `Welcome.pending_approval` and `NodeApproved` (informative: approval is enforced by the
     /// scheduler, never by the agent).
     pub const APPROVAL: &str = "approval";
+    /// The agent follows the machine's free memory and power (H2 §8.10), and sends `Inventory.memory_cap_mb`,
+    /// `memory_limited_by` and `battery_paused` (informative; no lease needs it).
+    pub const LIVE_CAPACITY: &str = "live_capacity";
     /// Every H2 capability, in the order of the spec's table.
-    pub const ALL: [&str; 6] = [SERVICE_JOBS, VOLUMES, BLOB_INPUTS, LEAVE, SHARE_UPDATE, APPROVAL];
+    pub const ALL: [&str; 7] = [
+        SERVICE_JOBS,
+        VOLUMES,
+        BLOB_INPUTS,
+        LEAVE,
+        SHARE_UPDATE,
+        APPROVAL,
+        LIVE_CAPACITY,
+    ];
 }
 
 /// `Cancel.reason` values added by H2 (H2 spec §6.1). Informative: the agent's behaviour is the H1 cancel sequence for
@@ -253,6 +264,9 @@ pub enum LeaseRejectReason {
     AgentNotReady,
     /// The lease's `deadline` has already passed when it arrives.
     DeadlinePassed,
+    /// The node's free memory fell below the job's since the offer it last sent (H2 §8.10 "Lease acceptance"): only
+    /// memory fails, against a fresh sample.
+    MemoryUnavailable,
     /// A reason this version does not know (from a newer peer): a generic rejection. Never send it.
     #[serde(other)]
     Unknown,
@@ -1087,6 +1101,18 @@ pub fn validate_inventory(inv: &Inventory) -> Result<(), ProtocolViolation> {
     if o.memory_mb > inv.memory_mb {
         return Err(violation("inventory.offered.memory_mb", "must not exceed memory_mb"));
     }
+    // The owner's memory cap (H2 §8.10): within the hardware, and the offer within it.
+    if let Some(cap) = inv.memory_cap_mb {
+        if cap > inv.memory_mb {
+            return Err(violation("inventory.memory_cap_mb", "must not exceed memory_mb"));
+        }
+        if o.memory_mb > cap {
+            return Err(violation(
+                "inventory.offered.memory_mb",
+                "must not exceed memory_cap_mb",
+            ));
+        }
+    }
     // Only offerable GPUs count: MIG disabled and VRAM known (§6 "GPU inventory").
     let offerable = inv.gpus.iter().filter(|g| g.is_offerable()).count();
     if usize::try_from(o.gpu).map_or(true, |g| g > offerable) {
@@ -1654,7 +1680,7 @@ impl LeaseRejectReason {
     /// Wire value of [`LeaseRejectReason::DeadlinePassed`].
     pub const DEADLINE_PASSED: &'static str = "deadline_passed";
     /// Every reason this version sends, as on the wire: exactly the list of spec §6.
-    pub const ALL: [LeaseRejectReason; 8] = [
+    pub const ALL: [LeaseRejectReason; 9] = [
         LeaseRejectReason::NotOwner,
         LeaseRejectReason::UnsupportedSandbox,
         LeaseRejectReason::InsufficientCapacity,
@@ -1663,6 +1689,7 @@ impl LeaseRejectReason {
         LeaseRejectReason::GpuSelectionUnsupported,
         LeaseRejectReason::AgentNotReady,
         LeaseRejectReason::DeadlinePassed,
+        LeaseRejectReason::MemoryUnavailable,
     ];
 }
 
@@ -1677,6 +1704,7 @@ impl fmt::Display for LeaseRejectReason {
             LeaseRejectReason::GpuSelectionUnsupported => "gpu_selection_unsupported",
             LeaseRejectReason::AgentNotReady => "agent_not_ready",
             LeaseRejectReason::DeadlinePassed => "deadline_passed",
+            LeaseRejectReason::MemoryUnavailable => "memory_unavailable",
             LeaseRejectReason::Unknown => "unknown",
         };
         f.write_str(s)
@@ -1687,8 +1715,8 @@ impl fmt::Display for LeaseRejectReason {
 pub(crate) mod tests {
     use super::*;
     use crate::api::{
-        Capacity, CpuInfo, GpuInfo, GpuStatus, GpuStatusKind, Platform, SandboxCapability, SandboxClass, SmokeResult,
-        Wsl2Health,
+        Capacity, CpuInfo, GpuInfo, GpuStatus, GpuStatusKind, MemoryLimitedBy, Platform, SandboxCapability,
+        SandboxClass, SmokeResult, Wsl2Health,
     };
     use serde_json::json;
     use time::macros::datetime;
@@ -1738,6 +1766,9 @@ pub(crate) mod tests {
             agent_version: "0.1.0".into(),
             volumes_mb: None,
             owner_paused: None,
+            memory_cap_mb: None,
+            memory_limited_by: None,
+            battery_paused: None,
         }
     }
 
@@ -1788,6 +1819,7 @@ pub(crate) mod tests {
             "deadline_passed",
             "unsupported_sandbox",
             "gpu_selection_unsupported",
+            "memory_unavailable",
         ]
         .iter()
         .map(ToString::to_string)
@@ -2958,6 +2990,111 @@ pub(crate) mod tests {
         assert_eq!(validate_inventory(&h2), Ok(()));
     }
 
+    /// H2 §8.10 (SI-H2-24): `memory_cap_mb`, `memory_limited_by` and `battery_paused` come with `live_capacity`. An
+    /// agent without it sends none: they are left out of the wire form and read as `None`, and such a node is not
+    /// paused.
+    #[test]
+    fn the_live_capacity_fields_are_left_out_without_the_capability() {
+        let h1 = inventory();
+        assert_eq!(
+            (h1.memory_cap_mb, h1.memory_limited_by, h1.battery_paused),
+            (None, None, None)
+        );
+        assert!(!h1.is_battery_paused() && !h1.is_paused());
+        assert_eq!(
+            h1.memory_ceiling_mb(),
+            h1.offered.memory_mb,
+            "no cap: the offer is the ceiling"
+        );
+        let json = serde_json::to_value(&h1).unwrap();
+        for field in ["memory_cap_mb", "memory_limited_by", "battery_paused"] {
+            assert!(json.get(field).is_none(), "{field}: {json}");
+        }
+        assert_eq!(serde_json::from_value::<Inventory>(json).unwrap(), h1);
+
+        let mut live = inventory();
+        live.offered.memory_mb = 6_656;
+        live.memory_cap_mb = Some(12_288);
+        live.memory_limited_by = Some(MemoryLimitedBy::FreeMemory);
+        live.battery_paused = Some(false);
+        let json = serde_json::to_value(&live).unwrap();
+        assert_eq!(json["memory_cap_mb"], 12_288);
+        assert_eq!(json["memory_limited_by"], "free_memory");
+        assert_eq!(
+            json["battery_paused"], false,
+            "sent even when false: it comes with the capability"
+        );
+        assert_eq!(serde_json::from_value::<Inventory>(json).unwrap(), live);
+        assert_eq!(validate_inventory(&live), Ok(()));
+        assert_eq!(live.memory_ceiling_mb(), 12_288, "eligibility goes by the cap");
+        assert!(!live.is_battery_paused() && !live.is_paused());
+        live.battery_paused = Some(true);
+        assert!(live.is_battery_paused() && live.is_paused() && !live.is_owner_paused());
+        live.battery_paused = Some(false);
+        live.owner_paused = Some(true);
+        assert!(live.is_paused() && !live.is_battery_paused());
+    }
+
+    /// H2 §8.10 (SI-H2-24): `memory_limited_by` is a closed list on the wire, read leniently: a value this version does
+    /// not know is absent, and never breaks the frame.
+    #[test]
+    fn an_unknown_memory_limited_by_reads_as_absent() {
+        for (reason, wire) in [
+            (MemoryLimitedBy::Share, "share"),
+            (MemoryLimitedBy::FreeMemory, "free_memory"),
+            (MemoryLimitedBy::WindowsFreeMemory, "windows_free_memory"),
+            (MemoryLimitedBy::MemoryPressure, "memory_pressure"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(wire));
+            assert_eq!(reason.as_str(), wire);
+            let mut json = serde_json::to_value(inventory()).unwrap();
+            json["memory_limited_by"] = json!(wire);
+            let inv: Inventory = serde_json::from_value(json).unwrap();
+            assert_eq!(inv.memory_limited_by, Some(reason));
+        }
+        assert_eq!(MemoryLimitedBy::ALL.len(), 4);
+        for unknown in [json!("swap_storm"), json!(""), serde_json::Value::Null] {
+            let mut json = serde_json::to_value(inventory()).unwrap();
+            json["memory_limited_by"] = unknown.clone();
+            let inv: Inventory = serde_json::from_value(json).unwrap();
+            assert_eq!(inv.memory_limited_by, None, "{unknown}");
+            assert_eq!(validate_inventory(&inv), Ok(()));
+        }
+    }
+
+    /// H2 §8.10 "Protocol" (SI-H2-24): the hub refuses a cap above the hardware and an offer above the cap, as it does
+    /// for `offered` (H1 §6).
+    #[test]
+    fn the_memory_cap_bounds_the_offer_and_is_bounded_by_the_hardware() {
+        let with = |f: &dyn Fn(&mut Inventory)| {
+            let mut inv = inventory();
+            f(&mut inv);
+            validate_inventory(&inv).map_err(|v| v.field)
+        };
+        // The fixture has 65 536 MiB and offers 32 768.
+        assert_eq!(with(&|i| i.memory_cap_mb = Some(65_536)), Ok(()));
+        assert_eq!(with(&|i| i.memory_cap_mb = Some(32_768)), Ok(()));
+        assert_eq!(
+            with(&|i| i.memory_cap_mb = Some(65_537)),
+            Err("inventory.memory_cap_mb")
+        );
+        assert_eq!(
+            with(&|i| i.memory_cap_mb = Some(32_767)),
+            Err("inventory.offered.memory_mb"),
+            "the offer never exceeds the cap"
+        );
+        assert_eq!(
+            with(&|i| {
+                i.offered.memory_mb = 0;
+                i.memory_cap_mb = Some(0);
+                i.memory_limited_by = Some(MemoryLimitedBy::MemoryPressure);
+                i.battery_paused = Some(true);
+            }),
+            Ok(()),
+            "an offer of 0 is a valid offer"
+        );
+    }
+
     /// `volumes_mb` is a share of the disk, apart from `offered.disk_mb` (H2 §11.3): never more than the filesystem
     /// the agent reports, nor than the absolute ceiling.
     #[test]
@@ -3392,7 +3529,8 @@ mod h2_tests {
                 "blob_inputs",
                 "leave",
                 "share_update",
-                "approval"
+                "approval",
+                "live_capacity"
             ]
         );
         let hello = AgentMsg::Hello {
