@@ -148,8 +148,8 @@ pub mod capability {
         BLOB_INPUTS,
         LEAVE,
         SHARE_UPDATE,
-        APPROVAL,
         LIVE_CAPACITY,
+        APPROVAL,
     ];
 }
 
@@ -3529,8 +3529,8 @@ mod h2_tests {
                 "blob_inputs",
                 "leave",
                 "share_update",
-                "approval",
-                "live_capacity"
+                "live_capacity",
+                "approval"
             ]
         );
         let hello = AgentMsg::Hello {
